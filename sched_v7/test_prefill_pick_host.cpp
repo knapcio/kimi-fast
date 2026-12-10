@@ -1,6 +1,7 @@
 // Host tests for the concurrent prefill slice choice (prefill_pick.h): order independence, determinism, short-first
 // behaviour, the aging bound and freedom from starvation under a simulated serving loop.
 #include "prefill_pick.h"
+#include "cold_prefix.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -275,7 +276,34 @@ static void test_refusals_order_independent_and_bounded() {
     }
 }
 
+#if KIMI_COALESCE_COLD_PREFIX
+static void test_shared_checkpoint() {
+    std::vector<uint32_t> producer(1600u, 42u), follower = producer;
+    auto boundary = [&](uint32_t count, uint32_t producer_count) {
+        return kimi::sched::shared_boundary(follower.data(), count, producer.data(), producer_count, 256u);
+    };
+    CHECK(boundary(0u, 512u) == 0u);
+    CHECK(boundary(256u, 512u) == 0u);
+    CHECK(boundary(257u, 255u) == 0u);
+    CHECK(boundary(265u, 256u) == 256u);
+    CHECK(boundary(512u, 512u) == 256u);
+    CHECK(boundary(513u, 512u) == 512u);
+    using kimi::sched::needs_serial_release;
+    CHECK(needs_serial_release(256u, 256u, 256u, 512u, 0u));
+    CHECK(needs_serial_release(256u, 256u, 0u, 256u, 0u));
+    CHECK(!needs_serial_release(256u, 4096u, 256u, 1024u, 0u));
+    CHECK(!needs_serial_release(256u, 256u, 0u, 256u, 256u));
+    follower[1024] = 17u;
+    CHECK(boundary(1600u, 1600u) == 1024u);
+    follower[255] = 19u;
+    CHECK(boundary(1600u, 1600u) == 0u);
+}
+#endif
+
 int main() {
+#if KIMI_COALESCE_COLD_PREFIX
+    test_shared_checkpoint();
+#endif
     test_empty_and_single();
     test_short_first();
     test_aging();

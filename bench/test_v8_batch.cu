@@ -19,6 +19,8 @@
 #include <memory>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -71,6 +73,45 @@ static bool run_single_seq(KimiFastHandle* h, const std::vector<uint32_t>& promp
     return (rrc == KIMI_BATCH_OK && out_gen.size() == max_toks);
 }
 
+static bool run_t_pair(KimiFastHandle* h, const std::vector<uint32_t>& prompt,
+                       uint64_t seed0, uint64_t seed1,
+                       std::vector<uint32_t>& out0, std::vector<uint32_t>& out1) {
+    uint32_t sids[2]{}, hit;
+    auto acquire = [&](uint64_t seed, uint32_t& sid) {
+        return kimi_fast_seq_acquire(h, prompt.data(), uint32_t(prompt.size()), seed, 0.85f, 1.0f, 6u,
+                                     &sid, &hit) == KIMI_BATCH_OK;
+    };
+    if (!acquire(seed0, sids[0])) return false;
+    if (!acquire(seed1, sids[1])) {
+        kimi_fast_seq_release(h, sids[0]);
+        return false;
+    }
+    out0.clear(); out1.clear();
+    std::vector<uint32_t>* outputs[] = {&out0, &out1};
+    bool ok = true;
+    for (int step = 0; step < 16 && ok; ++step) {
+        uint32_t ids[2], lanes[2], n = 0;
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (outputs[i]->size() < 6u) {
+                ids[n] = sids[i];
+                lanes[n++] = i;
+            }
+        }
+        if (!n) break;
+        KimiBatchSeqResult res[2]{};
+        ok = kimi_fast_batch_step(h, ids, n, res) == KIMI_BATCH_OK;
+        for (uint32_t k = 0; k < n && ok; ++k) {
+            auto& out = *outputs[lanes[k]];
+            ok = res[k].status == KIMI_BATCH_OK && res[k].seq_id == ids[k] &&
+                 res[k].num_tokens <= 6u - out.size();
+            if (ok) out.insert(out.end(), res[k].tokens, res[k].tokens + res[k].num_tokens);
+        }
+    }
+    const auto release0 = kimi_fast_seq_release(h, sids[0]);
+    const auto release1 = kimi_fast_seq_release(h, sids[1]);
+    return ok && !release0 && !release1 && out0.size() == 6u && out1.size() == 6u;
+}
+
 static int test_v8_1_to_4_real_engine() {
     setenv("KIMI_FAST_LAYERS", "4", 1);
     setenv("KIMI_FAST_DSPARK", get_dspark_dir(), 1);
@@ -88,7 +129,8 @@ static int test_v8_1_to_4_real_engine() {
     cfg.enable_dspark = 1u;
 
     KimiFastHandle* h = nullptr;
-    if (kimi_fast_init(&cfg, &h) != KIMI_FAST_OK || !h) {
+    const KimiFastInitOptions opts{sizeof(KimiFastInitOptions), 0, 1};
+    if (kimi_fast_init_v2(&cfg, &opts, &h) != KIMI_FAST_OK || !h) {
         fprintf(stderr, "[V8] kimi_fast_init FAILED\n");
         return 1;
     }
@@ -402,29 +444,9 @@ static int test_v8_1_to_4_real_engine() {
     if (!ok6) { kimi_fast_free(h); return 1; }
 
     // [V8-4] T > 0 Stochastic Sampling in Concurrent Batch (Seed Independence & Bit-Exact Repeatability!)
-    auto run_t_pair = [&](uint64_t seed0, uint64_t seed1,
-                          std::vector<uint32_t>& out0, std::vector<uint32_t>& out1) -> bool {
-        uint32_t sids[2] = {}, ph = 0u;
-        if (kimi_fast_seq_acquire(h, prompts[0].data(), uint32_t(prompts[0].size()),
-                                  seed0, 0.85f, 1.0f, 6u, &sids[0], &ph) != KIMI_BATCH_OK ||
-            kimi_fast_seq_acquire(h, prompts[0].data(), uint32_t(prompts[0].size()),
-                                  seed1, 0.85f, 1.0f, 6u, &sids[1], &ph) != KIMI_BATCH_OK) {
-            return false;
-        }
-        out0.clear(); out1.clear();
-        for (int step = 0; step < 16 && (out0.size() < 6u || out1.size() < 6u); step++) {
-            KimiBatchSeqResult res[2] = {};
-            if (kimi_fast_batch_step(h, sids, 2u, res) != KIMI_BATCH_OK) return false;
-            for (uint32_t t = 0u; t < res[0].num_tokens && out0.size() < 6u; t++) out0.push_back(res[0].tokens[t]);
-            for (uint32_t t = 0u; t < res[1].num_tokens && out1.size() < 6u; t++) out1.push_back(res[1].tokens[t]);
-        }
-        kimi_fast_seq_release(h, sids[0]);
-        kimi_fast_seq_release(h, sids[1]);
-        return (out0.size() == 6u && out1.size() == 6u);
-    };
     std::vector<uint32_t> s101_a, s202_a, s101_b, s202_b;
-    bool ok4 = run_t_pair(101ull, 202ull, s101_a, s202_a) &&
-               run_t_pair(101ull, 202ull, s101_b, s202_b);
+    bool ok4 = run_t_pair(h, prompts[0], 101ull, 202ull, s101_a, s202_a) &&
+               run_t_pair(h, prompts[0], 101ull, 202ull, s101_b, s202_b);
     bool diff_seeds = (s101_a != s202_a);
     bool exact_rep  = (s101_a == s101_b) && (s202_a == s202_b);
     ok4 = ok4 && diff_seeds && exact_rep;
@@ -1199,7 +1221,268 @@ static int test_short_suffix_mesh(uint32_t rank, const char* peers, const char* 
     return ok ? 0 : 1;
 }
 
+#if KIMI_PARTIAL_TIP_CACHE
+namespace {
+bool tip_read_bytes(std::vector<uint8_t>& dst, const void* src, size_t count) {
+    const size_t off = dst.size();
+    dst.resize(off + count);
+    return cudaMemcpy(dst.data() + off, src, count, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+// Use the engine mirror as the oracle. Read a restored scheduler slot before its first writable prepare.
+bool tip_state(kimi::KimiEngine& e, uint32_t slot, std::vector<uint8_t>& out) {
+    if (cudaDeviceSynchronize() != cudaSuccess || e.kda_states.empty()) return false;
+    out.clear();
+    for (size_t i = 0; i < e.kda_states.size(); ++i) {
+        const float* state = e.kda_states[i];
+        const __nv_bfloat16* conv = e.conv_hist[i];
+        if (slot != SCHED_INVALID_SLOT) {
+            const size_t layer = size_t(slot) * e.kda_states.size() + i;
+            state = sched_v7_get_kda_state_slab(e.sched) + layer * SCHED_KDA_STATE_FLOATS;
+            conv = sched_v7_get_kda_conv_slab(e.sched) + layer * SCHED_KDA_CONV_ELEMS;
+        }
+        if (!tip_read_bytes(out, state, SCHED_KDA_STATE_FLOATS * sizeof(*state)) ||
+            !tip_read_bytes(out, conv, SCHED_KDA_CONV_ELEMS * sizeof(*conv))) return false;
+    }
+    return true;
+}
+
+bool tip_first_token(KimiFastHandle* h, uint32_t sid, KimiBatchSeqResult& r) {
+    do {
+        if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status) return false;
+    } while (r.flags & KIMI_BATCH_RES_PREFILLING);
+    return r.num_tokens == 1;
+}
+
+// Produce one scalar decode commit beyond the prompt. all_tokens includes its still-uncommitted prediction.
+bool tip_seed_turn(KimiFastHandle* h, const std::vector<uint32_t>& prompt, uint32_t& sid,
+                   std::vector<uint32_t>& extension) {
+    auto& e = *h->eng;
+    sched_v7_prefix_cache_evict_lru(e.sched, UINT64_MAX);
+    uint32_t hit;
+    KimiBatchSeqResult r{};
+    if (kimi_fast_seq_acquire(h, prompt.data(), prompt.size(), 42, 0, 1, 8, &sid, &hit) || hit ||
+        !tip_first_token(h, sid, r) || !tip_first_token(h, sid, r) ||
+        e.c1_mirror_seq_id != sid || r.kv_pos != prompt.size() + 1u) return false;
+    extension = e.batch_seqs[sid].all_tokens;
+    return extension.size() == r.kv_pos + 1u;
+}
+
+bool tip_continuation(kimi::KimiEngine& e, std::vector<uint8_t>& out) {
+    return tip_state(e, SCHED_INVALID_SLOT, out) &&
+           tip_read_bytes(out, e.logits_local, e.vocab_count * sizeof(*e.logits_local));
+}
+
+bool tip_check_mirror(KimiFastHandle* h, const std::vector<uint32_t>& prompt) {
+    auto& e = *h->eng;
+    std::vector<uint32_t> extension;
+    std::vector<uint8_t> committed, reference, got;
+    uint32_t next = 0;
+    for (bool interleaved : {true, false}) {
+        uint32_t sid, hit;
+        SchedSeqInfo info{};
+        if (!tip_seed_turn(h, prompt, sid, extension) || !tip_state(e, SCHED_INVALID_SLOT, committed) ||
+            sched_v7_seq_info(e.sched, sid, &info) != SCHED_OK || !tip_state(e, info.kda_root_slot, got) ||
+            got == committed) return false;
+        const uint32_t prior = info.committed_pos;
+        if (interleaved) {
+            // Continue directly on the committed mirror. This independent single-session writer must first
+            // save the batch sequence, so releasing it later also exercises the non-mirrored path.
+            if (kimi_fast_prefill_chunk(h, sid + 1u, &extension.back(), 1, prior, &next) ||
+                !tip_continuation(e, reference)) return false;
+        }
+        if (kimi_fast_seq_release(h, sid) ||
+            kimi_fast_seq_acquire(h, extension.data(), extension.size(), 42, 0, 1, 8, &sid, &hit) || hit != prior ||
+            sched_v7_seq_info(e.sched, sid, &info) != SCHED_OK ||
+            !tip_state(e, info.kda_root_slot, got) || got != committed) return false;
+        KimiBatchSeqResult r{};
+        if (!tip_first_token(h, sid, r) || r.tokens[0] != next ||
+            !tip_continuation(e, got) || got != reference || kimi_fast_seq_release(h, sid)) return false;
+    }
+    return true;
+}
+
+bool tip_measure(KimiFastHandle* h, const std::vector<uint32_t>& prompt, bool tips, double& median) {
+    std::array<double, 15> samples{};
+    for (int rep = -3; rep < int(samples.size()); ++rep) {
+        uint32_t sid, hit;
+        std::vector<uint32_t> extension;
+        if (!tip_seed_turn(h, prompt, sid, extension)) return false;
+        // Leave the source's full checkpoints in place in both cases.
+        if (!tips && sched_v7_seq_disable_prefix_publish(h->eng->sched, sid) != SCHED_OK) return false;
+        const uint32_t prior = uint32_t(extension.size() - 1);
+        const uint32_t expected = tips ? prior : prior - prior % SCHED_PAGE_TOKENS;
+        KimiBatchSeqResult r{};
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        if (kimi_fast_seq_release(h, sid) ||
+            kimi_fast_seq_acquire(h, extension.data(), extension.size(), 42, 0, 1, 8, &sid, &hit) ||
+            hit != expected || !tip_first_token(h, sid, r)) return false;
+        const auto end = Clock::now();
+        if (rep >= 0) samples[rep] = std::chrono::duration<double, std::micro>(end - start).count();
+        if (kimi_fast_seq_release(h, sid)) return false;
+    }
+    std::sort(samples.begin(), samples.end());
+    median = samples[samples.size() / 2];
+    return true;
+}
+
+int test_partial_tip_engine() {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 2048;
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init(&cfg, &raw) != KIMI_FAST_OK) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    for (uint32_t tail : {1u, 127u, 255u}) {
+        std::vector<uint32_t> prompt(SCHED_PAGE_TOKENS + tail - 1u);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + (i * 73 + 17) % 40000;
+        double block_us = 0, tip_us = 0;
+        if (!tip_check_mirror(raw, prompt) || !tip_measure(raw, prompt, false, block_us) ||
+            !tip_measure(raw, prompt, true, tip_us)) {
+            std::fprintf(stderr, "[partial-tip-engine] failed at tail=%u\n", tail);
+            return 1;
+        }
+        std::printf("[partial-tip-engine] base=256 tail=%u layers=%u block_us=%.1f tip_us=%.1f byte_diff=0\n",
+                    tail, raw->eng->num_layers, block_us, tip_us);
+    }
+    return 0;
+}
+}  // namespace
+#endif
+
+#if KIMI_COALESCE_COLD_PREFIX
+struct PrefixRun {
+    std::vector<KimiTokenLogprob> tokens[2];
+    uint64_t rows[2]{};
+};
+
+static bool read_prefix_step(KimiFastHandle* h, uint32_t sid, std::vector<KimiTokenLogprob>& tokens) {
+    KimiBatchSeqResult r{};
+    if (kimi_fast_batch_step(h, &sid, 1u, &r) || r.status || r.seq_id != sid ||
+        r.num_tokens > KIMI_BATCH_MAX_STEP_TOKENS) return false;
+    KimiTokenLogprob lp[KIMI_BATCH_MAX_STEP_TOKENS]{};
+    uint32_t n = 0;
+    if (kimi_fast_seq_step_logprobs(h, sid, lp, KIMI_BATCH_MAX_STEP_TOKENS, &n) || n != r.num_tokens) return false;
+    for (uint32_t j = 0; j < n; ++j) {
+        if (lp[j].token_id != r.tokens[j] || lp[j].top_k != 4u || !std::isfinite(lp[j].logprob)) return false;
+        tokens.push_back(lp[j]);
+    }
+    return true;
+}
+
+static bool run_cold_prefix_engine(uint32_t leader_len, bool overlap, PrefixRun& run) {
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1u;
+    cfg.max_context = 1024u;
+    KimiFastHandle* h = nullptr;
+    if (kimi_fast_init(&cfg, &h) != KIMI_FAST_OK || !h) return false;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> owner(h, kimi_fast_free);
+    if (!h->eng->graphs_captured || !h->eng->use_prefill_v7) return false;
+    std::vector<uint32_t> leader(leader_len);
+    for (uint32_t i = 0; i < leader_len; ++i) leader[i] = 1000u + (i * 73u + 17u) % 40000u;
+    auto follower = leader;
+    if (leader_len == 256u) follower.resize(265u, 42u);
+    constexpr uint32_t samples = 3u;
+    auto acquire = [&](const std::vector<uint32_t>& prompt, uint32_t& sid, uint32_t& hit) {
+        return kimi_fast_seq_acquire(h, prompt.data(), uint32_t(prompt.size()), 42u, 0.0f, 1.0f, samples, &sid, &hit);
+    };
+
+    for (unsigned seq = 0; seq < 2; ++seq) {
+        const auto& prompt = seq ? follower : leader;
+        uint32_t sid, hit;
+        const uint32_t expected_hit = seq && (overlap || leader_len == 256u) ? 256u : 0u;
+        if (acquire(prompt, sid, hit) || hit != expected_hit || kimi_fast_seq_set_logprobs(h, sid, 4u)) return false;
+        for (unsigned step = 0; step < samples + 4 && run.tokens[seq].size() < samples; ++step) {
+            if (overlap && seq == 0) {
+                uint32_t producer = SCHED_INVALID_SEQ, unused_hit;
+                if (acquire(follower, producer, unused_hit) != KIMI_BATCH_ERR_PREFIX_WAIT || producer != sid)
+                    return false;
+            }
+            if (!read_prefix_step(h, sid, run.tokens[seq])) return false;
+            // Exercise the full 512-row producer launch, including its first sample.
+            if (seq == 0 && step == 0 && run.tokens[0].empty()) return false;
+        }
+        run.rows[seq] = h->eng->batch_seqs[sid].c1_prefill_rows;
+        if (run.rows[seq] != prompt.size() - expected_hit || run.tokens[seq].size() != samples ||
+            kimi_fast_seq_release(h, sid)) return false;
+    }
+    return true;
+}
+
+static bool test_cold_prefix_engine() {
+    unsetenv("KIMI_FAST_NVME_CACHE_DIR");
+    setenv("KIMI_FAST_LAYERS", "4", 1);
+    setenv("KIMI_FAST_PF_V7_CHUNK_M", "512", 1);
+    setenv("KIMI_FAST_PREFILL_V7", "1", 1);
+    for (uint32_t len : {512u, 256u}) {
+        PrefixRun serial, coalesced;
+        if (!run_cold_prefix_engine(len, false, serial) || !run_cold_prefix_engine(len, true, coalesced)) {
+            std::fprintf(stderr, "[cold-prefix] admission, forward row count or sampling failed for leader=%u\n", len);
+            return false;
+        }
+        for (unsigned seq = 0; seq < 2; ++seq) {
+            for (size_t j = 0; j < serial.tokens[seq].size(); ++j) {
+                const auto& a = serial.tokens[seq][j];
+                const auto& b = coalesced.tokens[seq][j];
+                if (a.token_id != b.token_id || std::memcmp(&a.logprob, &b.logprob, sizeof(float)) ||
+                    std::memcmp(a.top_token_ids, b.top_token_ids, a.top_k * sizeof(uint32_t)) ||
+                    std::memcmp(a.top_logprobs, b.top_logprobs, a.top_k * sizeof(float))) {
+                    std::fprintf(stderr, "[cold-prefix] output mismatch leader=%u seq=%u sample=%zu\n", len, seq, j);
+                    return false;
+                }
+            }
+        }
+        std::printf("[cold-prefix] leader=%u follower_rows=%llu serial_rows=%llu token_logprob_diffs=0\n", len,
+                    (unsigned long long)coalesced.rows[1], (unsigned long long)serial.rows[1]);
+    }
+    return true;
+}
+#endif
+
+// Two live handles each reserve half of the 16-page pool. Their initial pages alone leave ample room.
+static bool test_native_kv_admission() {
+    setenv("KIMI_FAST_LAYERS", "4", 1);
+    setenv("KIMI_FAST_KV_POOL_TOKENS", "4096", 1);
+    KimiFastConfig cfg{};
+    cfg.pack_path = get_model_dir();
+    cfg.world_size = 1;
+    cfg.max_context = 2048;
+    KimiFastInitOptions opts{sizeof(KimiFastInitOptions), 0, 1};
+    KimiFastHandle* raw = nullptr;
+    if (kimi_fast_init_v2(&cfg, &opts, &raw) != KIMI_FAST_OK) return false;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> h(raw, kimi_fast_free);
+    std::vector<uint32_t> prompt(cfg.max_context, 13);
+    auto acquire = [&](uint32_t len, uint32_t outputs, uint32_t& sid) {
+        uint32_t hit;
+        return kimi_fast_seq_acquire(raw, prompt.data(), len, 0, 0.0f, 1.0f, outputs, &sid, &hit);
+    };
+    uint32_t a, b, peer;
+    if (acquire(cfg.max_context, 2, peer) != KIMI_BATCH_ERR_KV_CAP ||
+        acquire(1, cfg.max_context, a) || acquire(1, 0, b) ||
+        acquire(1, 1, peer) != KIMI_BATCH_ERR_KV_CAP ||
+        kimi_fast_seq_release(raw, a) || acquire(1, 1, peer)) return false;
+    KimiBatchSeqResult result{};
+    return kimi_fast_batch_step(raw, &peer, 1, &result) == KIMI_BATCH_OK &&
+           result.status == KIMI_BATCH_OK && result.num_tokens == 1 && (result.flags & KIMI_BATCH_RES_FINISHED) &&
+           kimi_fast_batch_step(raw, &peer, 1, &result) == KIMI_BATCH_ERR_STATE &&
+           !kimi_fast_seq_release(raw, peer) && !kimi_fast_seq_release(raw, b);
+}
+
 int main(int argc, char** argv) {
+#if KIMI_COALESCE_COLD_PREFIX
+    if (argc == 2 && std::strcmp(argv[1], "--cold-prefix") == 0) return test_cold_prefix_engine() ? 0 : 1;
+#endif
+#if KIMI_PARTIAL_TIP_CACHE
+    if (argc == 2 && std::strcmp(argv[1], "--partial-tip") == 0) return test_partial_tip_engine();
+#endif
+    if (argc == 2 && std::strcmp(argv[1], "--kv-admission") == 0) {
+        const bool ok = test_native_kv_admission();
+        std::printf("Native KV admission: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (argc == 5 && std::strcmp(argv[1], "--short-suffix-mesh") == 0)
         return test_short_suffix_mesh(uint32_t(std::strtoul(argv[2], nullptr, 10)), argv[3], argv[4]);
     if (argc == 2 && std::strcmp(argv[1], "--longctx-ctrl") == 0) {

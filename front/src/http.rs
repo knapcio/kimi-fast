@@ -1,11 +1,12 @@
-use crate::chat::{ChatMessage, RenderOptions, ReservedMarkers, render_kimi_k3};
+use crate::chat::encoding::PromptError;
+use crate::chat::{ChatMessage, RenderOptions, render_kimi_k3};
 use crate::ffi::{
-    BatchEvent, BatchGenParams, CAPACITY_REJECTED, FastEngine, HOST_OOM_REJECTED, SpecStats,
+    BatchEvent, BatchGenParams, CAPACITY_REJECTED, FastEngine, HOST_OOM_REJECTED, KV_CAP_REJECTED, SpecStats,
     TokenLogprob,
 };
 use crate::metrics::Metrics;
 use crate::parser::{
-    ByteSpanQueue, ParseEvent, ResponseParser, ToolCallAccumulator, TrackedParseEvent,
+    ByteSpan, ByteSpanQueue, ParseEvent, ResponseParser, SpannedParseEvent, ToolCallAccumulator, span_ids,
 };
 use crate::tokenizer::{KimiTokenizer, StreamDecoder};
 use bytes::Bytes;
@@ -70,8 +71,6 @@ pub struct AppState {
     pub engine: FastEngine,
     pub tokenizer: KimiTokenizer,
     pub metrics: Metrics,
-    /// Markers neutralized in request data when a chat prompt is rendered.
-    reserved: ReservedMarkers,
     max_in_flight: usize,
     in_flight_permits: Arc<Semaphore>,
     infer_permits: Arc<Semaphore>,
@@ -114,14 +113,12 @@ impl AppState {
         };
         let prefix_counters = engine.prefix_counters();
         let graph_counters = engine.graph_counters();
-        let reserved = ReservedMarkers::new(tokenizer.reserved_markers());
         Self {
             model_id,
             max_model_len: effective_max_model_len,
             created,
             engine,
             tokenizer,
-            reserved,
             metrics: Metrics::with_engine_counters(
                 effective_kv_pool,
                 u64::from(max_c),
@@ -795,6 +792,12 @@ struct StepStats {
 #[derive(Serialize)]
 struct Usage {
     prompt_tokens: usize,
+    /// Ordinary generation counts IDs consumed up to max_tokens, including lookahead needed
+    /// to decode and recognize a stop string. The FFI excludes the tokenizer stop ID and later
+    /// accepted rows. Chat usage includes reasoning, tools and XTML. Closing response and
+    /// message takes three IDs per tag (close, name, separator). Only tokens contributing to
+    /// visible content receive content logprobs. Diagnostic forced_tokens counts each supplied
+    /// ID consumed, including stop IDs, and reports the model prediction at each position.
     completion_tokens: usize,
     total_tokens: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -874,11 +877,16 @@ fn error_type_for_status(status: StatusCode) -> &'static str {
 
 /// A request the engine rejected without harming its state is retryable (503); anything else is 500.
 fn engine_error_status(err: &str) -> StatusCode {
-    if err == HOST_OOM_REJECTED || err == CAPACITY_REJECTED {
+    if matches!(err, HOST_OOM_REJECTED | CAPACITY_REJECTED | KV_CAP_REJECTED) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     }
+}
+
+fn batch_stream_error(err: &str) -> Value {
+    let kind = if err == KV_CAP_REJECTED { "overloaded" } else { "server_error" };
+    json!({ "error": { "message": err, "type": kind } })
 }
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response<RespBody> {
@@ -935,7 +943,7 @@ impl StopFilter {
         Self {
             stops,
             pending: String::new(),
-            spans: ByteSpanQueue::new(false),
+            spans: ByteSpanQueue::default(),
             matched: false,
         }
     }
@@ -948,27 +956,31 @@ impl StopFilter {
         self.push_inner(piece, Vec::new(), false).0
     }
 
-    fn push_tracked(&mut self, piece: &str, ids: Vec<usize>) -> (String, Vec<usize>) {
-        self.push_inner(piece, ids, true)
+    fn push_tracked(&mut self, piece: &str, spans: Vec<ByteSpan>) -> (String, Vec<usize>) {
+        self.push_inner(piece, spans, true)
     }
 
-    fn push_inner(&mut self, piece: &str, ids: Vec<usize>, tracked: bool) -> (String, Vec<usize>) {
+    fn push_inner(
+        &mut self,
+        piece: &str,
+        spans: Vec<ByteSpan>,
+        tracked: bool,
+    ) -> (String, Vec<usize>) {
         if self.matched || piece.is_empty() {
             return (String::new(), Vec::new());
         }
         if self.stops.is_empty() {
-            return (piece.to_string(), if tracked { ids } else { Vec::new() });
+            return (piece.to_string(), span_ids(spans));
         }
         if tracked {
-            self.spans.enable();
-            self.spans.push_span(piece.len(), ids);
+            self.spans.extend(spans);
         }
         self.pending.push_str(piece);
         if let Some(cut) = find_stop(&self.pending, &self.stops) {
             self.matched = true;
             let emit = self.pending[..cut].to_string();
             let emit_ids = if tracked {
-                self.spans.take_front(cut)
+                span_ids(self.spans.take_front(cut))
             } else {
                 Vec::new()
             };
@@ -982,7 +994,7 @@ impl StopFilter {
         }
         let emit = self.pending[..safe].to_string();
         let emit_ids = if tracked {
-            self.spans.take_front(safe)
+            span_ids(self.spans.take_front(safe))
         } else {
             Vec::new()
         };
@@ -1015,7 +1027,7 @@ impl StopFilter {
             self.matched = true;
             let emit = self.pending[..cut].to_string();
             let emit_ids = if tracked {
-                self.spans.take_front(cut)
+                span_ids(self.spans.take_front(cut))
             } else {
                 Vec::new()
             };
@@ -1025,7 +1037,7 @@ impl StopFilter {
         }
         let emit = std::mem::take(&mut self.pending);
         let emit_ids = if tracked {
-            self.spans.take_front(emit.len())
+            span_ids(self.spans.take_front(emit.len()))
         } else {
             Vec::new()
         };
@@ -1637,22 +1649,21 @@ async fn handle_chat(
         .or(req.chat_template_kwargs.reasoning_effort.as_deref())
         .or(req.chat_template_kwargs.thinking_effort.as_deref());
     let render_started = Instant::now();
-    let rendered = match render_kimi_k3(
+    let (rendered, prompt_ids) = match state.tokenizer.chat_prompt(
         &req.messages,
-        &RenderOptions {
+        RenderOptions {
             think,
             reasoning_effort: effort,
             tools: &req.tools,
-            reserved: Some(&state.reserved),
             max_bytes: Some(max_prompt_bytes(max_ctx)),
+            ..Default::default()
         },
     ) {
-        Ok(r) => r,
-        Err(e) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
-    };
-    let prompt_ids = match state.tokenizer.encode(&rendered.text) {
-        Ok(ids) => ids,
-        Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
+        Ok(result) => result,
+        Err(PromptError::Render(e)) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
+        Err(PromptError::Tokenize(e)) => {
+            return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e));
+        }
     };
     let prompt_len = prompt_ids.len();
     // The new turn starts at a message tag, where tokenization splits anyway, so its token
@@ -1968,7 +1979,7 @@ struct ChatOutputPipeline<'a> {
     decoder: StreamDecoder<'a>,
     parser: ResponseParser,
     stop_filter: StopFilter,
-    events: Vec<TrackedParseEvent>,
+    events: Vec<SpannedParseEvent>,
     legacy_events: Vec<ParseEvent>,
     collect_lps: bool,
     next_seq: usize,
@@ -2032,7 +2043,7 @@ impl<'a> ChatOutputPipeline<'a> {
         }
         if !self.stop_filter.matched() {
             if self.collect_lps {
-                self.parser.finish_tracked(&mut self.events);
+                self.parser.finish_spanned(|ev| self.events.push(ev));
                 self.drain_tracked(out);
             } else {
                 self.parser.finish(&mut self.legacy_events);
@@ -2058,7 +2069,7 @@ impl<'a> ChatOutputPipeline<'a> {
     fn feed_piece(&mut self, piece: &str, out: &mut Vec<TrackedChatEvent>) {
         if self.collect_lps {
             let ids = std::mem::take(&mut self.pending_dec_ids);
-            self.parser.push_tracked(piece, ids, &mut self.events);
+            self.parser.push_spanned(piece, ids, |ev| self.events.push(ev));
             self.drain_tracked(out);
             self.retire_logprobs();
         } else {
@@ -2141,9 +2152,9 @@ impl<'a> ChatOutputPipeline<'a> {
         for idx in 0..self.events.len() {
             let tev = std::mem::replace(
                 &mut self.events[idx],
-                TrackedParseEvent {
+                SpannedParseEvent {
                     event: ParseEvent::Reasoning(String::new()),
-                    content_tokens: Vec::new(),
+                    spans: Vec::new(),
                 },
             );
             match tev.event {
@@ -2152,7 +2163,7 @@ impl<'a> ChatOutputPipeline<'a> {
                     out.push(TrackedChatEvent::Reasoning(r));
                 }
                 ParseEvent::Content(c) if !c.is_empty() => {
-                    let (emit, emit_ids) = self.stop_filter.push_tracked(&c, tev.content_tokens);
+                    let (emit, emit_ids) = self.stop_filter.push_tracked(&c, tev.spans);
                     if !emit.is_empty() {
                         let logprobs = self.take_entries(&emit_ids);
                         out.push(TrackedChatEvent::Content {
@@ -2625,7 +2636,7 @@ async fn run_chat_stream_batched(
         }
         Err(e) => {
             log.fail(StatusCode::OK);
-            let err_chunk = json!({ "error": { "message": e, "type": "server_error" } });
+            let err_chunk = batch_stream_error(&e);
             let _ = send_sse_async(&tx, sse_frame(&err_chunk)).await;
             let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
         }
@@ -3127,7 +3138,7 @@ async fn handle_completion(
                         log.fail(StatusCode::OK);
                         let _ = send_sse_async(
                             &tx,
-                            sse_frame(&json!({ "error": { "message": e, "type": "server_error" } })),
+                            sse_frame(&batch_stream_error(&e)),
                         )
                         .await;
                         let _ = send_sse_async(&tx, Bytes::from_static(b"data: [DONE]\n\n")).await;
@@ -3842,6 +3853,7 @@ mod tests {
 
     #[tokio::test]
     async fn err_resp_classifies_http_error_types() {
+        assert_eq!(engine_error_status(KV_CAP_REJECTED), StatusCode::SERVICE_UNAVAILABLE);
         for (status, expected_type) in [
             (StatusCode::BAD_REQUEST, "invalid_request_error"),
             (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),

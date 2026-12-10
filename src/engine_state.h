@@ -313,6 +313,9 @@ struct BatchSeqMeta {
     uint32_t              generated = 0u;
     uint32_t              prefix_hit_tokens = 0u;
     uint32_t              prefill_pos = 0u;
+#if KIMI_COALESCE_COLD_PREFIX
+    uint64_t              c1_prefill_rows = 0u;  // rows dispatched, including any redone pass
+#endif
     // Concurrent prefill slices granted to other sequences since this sequence's last prefill slice (identical on
     // every rank; sched_v7/prefill_pick.h).
     uint32_t              pf_waited = 0u;
@@ -322,6 +325,11 @@ struct BatchSeqMeta {
     uint32_t              next_input_token = 0u;
     uint32_t              top_logprobs = 0u;
     bool                  in_decode = false;
+#if KIMI_PARTIAL_TIP_CACHE
+    // A mirrored commit makes the scheduler snapshot stale until its writeback succeeds.
+    uint64_t              tip_mirror_gen = 0;
+    bool                  tip_root_current = true;
+#endif
     std::vector<uint32_t> prompt_tokens;
     std::vector<uint32_t> all_tokens;
     std::vector<KimiTokenLogprob> last_logprobs;
@@ -866,6 +874,7 @@ struct KimiEngine {
     spec_boost::SeqIrlsTable<SCHED_MAX_SEQS> irls_table;  // Used only with kIrlsPerSeq
     uint32_t       max_concurrency      = KIMI_BATCH_MAX_CONCURRENCY;
     uint32_t       kv_pool_tokens       = 262144u;
+    bool           kv_admission_cap = false;
     uint32_t       max_context_tokens   = 262144u;
     uint32_t       max_seq_pages        = 1024u;
     bool           sharded_kv           = false;
@@ -1230,6 +1239,10 @@ struct KimiEngine {
     // A C=1 decode step of `sid` committed in the scheduler and all_tokens holds its tokens: feed the staged SAM
     // observation and ingest the new tokens plus one C=1 slice of any older lag.
     void c1_step_committed(uint32_t sid) {
+#if KIMI_PARTIAL_TIP_CACHE
+        batch_seqs[sid].tip_mirror_gen = c1_work_gen;
+        batch_seqs[sid].tip_root_current = false;
+#endif
         auto* s = seq_sams.get(sid);
         KIMI_SEQ_SAM_CHECK(!s || c1_sam_sid == sid);
         KIMI_SEQ_SAM_CHECK(!pending_c1_sam.valid || spec_boost::sam_mask_in_tree(pending_c1_sam.mask,
@@ -1626,7 +1639,11 @@ struct KimiEngine {
 #if KIMI_TURBO_PREFILL_DYNK
                                        uint32_t prompt_remaining,
 #endif
-                                       uint32_t top_logprobs = 0u);
+                                       uint32_t top_logprobs = 0u
+#if KIMI_COALESCE_COLD_PREFIX
+                                       , const PrefillKdaCkpts* ckpts = nullptr
+#endif
+                                       );
     KimiFastStatus exec_prefill_chunk_v5(const uint32_t* tokens, uint32_t M, uint32_t start_pos,
                                          bool is_last_chunk, bool need_head, uint32_t* out_next_token,
 #if KIMI_TURBO_PREFILL_DYNK
@@ -1677,7 +1694,8 @@ struct KimiEngine {
 #endif
     KimiFastStatus attend_wide_gathered_mla(const __nv_bfloat16* pages, uint64_t stride,
         uint32_t local_pages, CtxV6BatchGatheredSeqDesc* descs, uint32_t seq, uint32_t seqs,
-        uint32_t first_row, uint32_t rows, uint32_t committed, uint32_t peak_tokens, bool dsa, cudaStream_t st);
+        uint32_t first_row, uint32_t rows, uint32_t committed, uint32_t peak_tokens, bool dsa, cudaStream_t st,
+        CtxV6MlaScratch* scratch);
     KimiFastStatus attend_c1_selected_mla(const __nv_bfloat16* pages, uint64_t stride, uint32_t layer,
                                          uint32_t rows, cudaStream_t st);
     void build_c1_sharded_descs(const uint32_t* ancestor_mask, uint32_t layers, cudaStream_t st
@@ -1743,7 +1761,11 @@ struct KimiEngine {
     // runtime cross-rank agreement passes its local status through this, so none can succeed on a rank whose
     // scheduler state may differ from its peers'.
     int32_t with_sched_fault(int32_t rc) const {
-        const bool soft = (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION);
+        const bool soft = (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION
+#if KIMI_COALESCE_COLD_PREFIX
+                           || rc == KIMI_BATCH_ERR_PREFIX_WAIT
+#endif
+                           );
         return (soft && sched && sched_v7_fault_status(sched) != SCHED_OK) ? int32_t(KIMI_BATCH_ERR_CUDA) : rc;
     }
     KimiFastStatus run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head);

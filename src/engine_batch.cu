@@ -2484,9 +2484,12 @@ void KimiEngine::launch_uu_and_compact_kv(
                              upper_keys_bound, kv_world, d_seq_row_starts != nullptr, out_unique_kv, st);
 }
 
+// `scratch`: the split-K scratch of the step (KIMI_REPL_HEAD_DEMOTE passes the batched latent scratch, which may be
+// null; otherwise mla_scratch).
 KimiFastStatus KimiEngine::attend_wide_gathered_mla(const __nv_bfloat16* pages, uint64_t stride,
     uint32_t local_pages, CtxV6BatchGatheredSeqDesc* descs, uint32_t seq, uint32_t seqs,
-    uint32_t first_row, uint32_t rows, uint32_t committed, uint32_t peak_tokens, bool dsa, cudaStream_t st) {
+    uint32_t first_row, uint32_t rows, uint32_t committed, uint32_t peak_tokens, bool dsa, cudaStream_t st,
+    CtxV6MlaScratch* scratch) {
     auto& ba = batch_arena;
     for (uint32_t off = 0; off < rows; off += CTX_V6_MAX_TREE_M) {
         const uint32_t n = std::min<uint32_t>(CTX_V6_MAX_TREE_M, rows - off);
@@ -2501,13 +2504,13 @@ KimiFastStatus KimiEngine::attend_wide_gathered_mla(const __nv_bfloat16* pages, 
 #if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
             turbo_mla_tc()
                 ? ctx_v6_mla_attend_gathered_batched_tc(descs, ba.d_row_seq_map + r, seqs, n, KIMI_IDX_KEEP,
-                      &mla_scratch, ba.mla_q_abs + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
+                      scratch, ba.mla_q_abs + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
                       ba.mla_q_pe + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_ROPE_DIM,
                       ba.mla_out + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT, st)
                 :
 #endif
             ctx_v6_mla_attend_gathered_batched(descs, ba.d_row_seq_map + r, seqs, n, KIMI_IDX_KEEP,
-            &mla_scratch, ba.mla_q_abs + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
+            scratch, ba.mla_q_abs + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT,
             ba.mla_q_pe + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_ROPE_DIM,
             ba.mla_out + uint64_t(r) * KIMI_HEADS_TP6 * KIMI_KV_LATENT, st);
         if (rc != KIMI_FAST_OK) return rc;
@@ -2980,6 +2983,9 @@ int32_t KimiEngine::flush_c1_mirror_to_sched(cudaStream_t st) {
         c1_mirror_seq_id = SCHED_INVALID_SEQ;
         return KIMI_BATCH_OK;
     }
+#if KIMI_PARTIAL_TIP_CACHE
+    if (batch_seqs[sid].tip_mirror_gen != c1_work_gen) return KIMI_BATCH_ERR_STATE;
+#endif
     uint32_t writable_slot = SCHED_INVALID_SLOT;
     SchedStatus wst = sched_v7_prepare_writable_kda_root(sched, sid, &writable_slot, st);
     if (wst != SCHED_OK || writable_slot == SCHED_INVALID_SLOT) {
@@ -2989,6 +2995,9 @@ int32_t KimiEngine::flush_c1_mirror_to_sched(cudaStream_t st) {
     if (!sync_engine_to_kda_slot(writable_slot, st)) {
         return KIMI_BATCH_ERR_CUDA;
     }
+#if KIMI_PARTIAL_TIP_CACHE
+    batch_seqs[sid].tip_root_current = true;
+#endif
     c1_mirror_seq_id = SCHED_INVALID_SEQ;
     return KIMI_BATCH_OK;
 }
@@ -6485,6 +6494,9 @@ struct BatchStep::Recorder {
         const CtxV6BatchDsaSeqDesc*      d_dd = ba.d_batch_dsa_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
         CtxV6BatchGatheredSeqDesc*       d_gd = ba.d_batch_gath_descs + uint64_t(mla_idx) * SCHED_MAX_SEQS;
 
+        const uint32_t batch_keys = step.batch.tree_log_decode ? std::max(eff_keys_arg, KIMI_IDX_KEEP) : eff_keys_arg;
+        auto* paged_scratch = step.batch.tree_log_decode && !step.use_decode_gemv && engine.kv_cap <= 256u ?
+            nullptr : &engine.mla_scratch;
         if (step.all_pages_replicated || !engine.sharded_kv || !engine.rdma_enabled) {
             if (layer_has_dsa) {
                 KimiFastStatus dsa_st =
@@ -6523,14 +6535,17 @@ struct BatchStep::Recorder {
 #endif
                 ctx_v6_tree_mla_attend_partial_batched(
                     mla_base, page_stride, d_md, ba.d_row_seq_map, S_grid, B_grid,
-                    step.batch.tree_log_decode ? std::max(eff_keys_arg, KIMI_IDX_KEEP) : eff_keys_arg,
-                    step.batch.tree_log_decode && !step.use_decode_gemv && engine.kv_cap <= 256u ?
-                        nullptr : &engine.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out,
+                    batch_keys, paged_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out,
                     nullptr, nullptr, st);
             if (mst != KIMI_FAST_OK) {
                 return fail_body("mla_attend_partial_batched", l, int32_t(mst));
             }
         } else {
+#if KIMI_REPL_HEAD_DEMOTE
+            auto* wave_scratch = ctx_v6_batched_latent_scratch(paged_scratch, B_grid, batch_keys);
+#else
+            auto* wave_scratch = &engine.mla_scratch;
+#endif
             if (layer_has_dsa) {
                 KimiFastStatus dsa_st =
 #if defined(KIMI_TURBO_DSA_TC) && KIMI_TURBO_DSA_TC
@@ -6608,12 +6623,12 @@ struct BatchStep::Recorder {
                     engine.turbo_mla_tc()
                         ? ctx_v6_mla_attend_gathered_batched_tc(
                               d_gd, ba.d_row_seq_map, S_grid, B_grid, KIMI_IDX_KEEP,
-                              &engine.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st)
+                              wave_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st)
                         :
 #endif
                     ctx_v6_mla_attend_gathered_batched(
                         d_gd, ba.d_row_seq_map, S_grid, B_grid, KIMI_IDX_KEEP,
-                        &engine.mla_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
+                        wave_scratch, ba.mla_q_abs, ba.mla_q_pe, ba.mla_out, st);
                 if (gst != KIMI_FAST_OK) {
                     return fail_body("mla_attend_gathered_graph", l, int32_t(gst));
                 }
@@ -6624,7 +6639,7 @@ struct BatchStep::Recorder {
                     if (seq_rc > CTX_V6_MAX_TREE_M) {
                         const auto gst = engine.attend_wide_gathered_mla(mla_base, page_stride,
                             step.max_local_kv_pages, d_gd, s0, step.S, step.batch.seqs[s0].row_start, seq_rc,
-                            step.seq_prev_pos[s0], step.peak_batch_own_toks, layer_has_dsa, st);
+                            step.seq_prev_pos[s0], step.peak_batch_own_toks, layer_has_dsa, st, wave_scratch);
                         if (gst != KIMI_FAST_OK) return fail_body("mla_attend_gathered_pf_subslice", l, int32_t(gst));
                         s0++;
                         continue;
@@ -6654,7 +6669,7 @@ struct BatchStep::Recorder {
                         engine.turbo_mla_tc()
                             ? ctx_v6_mla_attend_gathered_batched_tc(
                                   d_gd, ba.d_row_seq_map + r0, step.S, rw, KIMI_IDX_KEEP,
-                                  &engine.mla_scratch,
+                                  wave_scratch,
                                   ba.mla_q_abs + uint64_t(r0) * 16ull * 512ull,
                                   ba.mla_q_pe  + uint64_t(r0) * 16ull * 64ull,
                                   ba.mla_out   + uint64_t(r0) * 16ull * 512ull, st)
@@ -6662,7 +6677,7 @@ struct BatchStep::Recorder {
 #endif
                         ctx_v6_mla_attend_gathered_batched(
                             d_gd, ba.d_row_seq_map + r0, step.S, rw, KIMI_IDX_KEEP,
-                            &engine.mla_scratch,
+                            wave_scratch,
                             ba.mla_q_abs + uint64_t(r0) * 16ull * 512ull,
                             ba.mla_q_pe  + uint64_t(r0) * 16ull * 64ull,
                             ba.mla_out   + uint64_t(r0) * 16ull * 512ull, st);
@@ -7303,11 +7318,16 @@ bool BatchStep::record_batched_step_body(bool in_graph, uint32_t eff_keys_arg, u
 // Unified C=1..16 Continuous Batching Forward Pass (Batched MLA/DSA, UU Compact KV, CUDA Graph!)
 int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_t n_active,
                                             KimiBatchSeqResult* out_results) {
+#if !KIMI_PARTIAL_TIP_CACHE
     touch_c1_work();
+#endif
     if (!sched || !graphs_captured) return KIMI_BATCH_ERR_STATE;
     BatchStep step{*this, active_seqs, n_active, out_results};
     auto rc = step.prepare_arena_and_validate();
     if (rc != KIMI_BATCH_OK) return rc;
+#if KIMI_PARTIAL_TIP_CACHE
+    touch_c1_work();  // prepare has flushed the previous mirror.
+#endif
     // Only once the step goes ahead (agreed when prepare voted): a rejected step leaves the C=1 sequence's draft
     // prime as it was, so its next C=1 step drafts as it would have.
     invalidate_dspark_prime();

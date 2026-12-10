@@ -871,7 +871,8 @@ SchedStatus sched_v7_commit_staged_batch(
     CommitPlan plans[SCHED_MAX_SEQS] = {};
     bool seen_commit[SCHED_MAX_SEQS] = {};
     bool checkpoint_needs_sync = false;
-    uint32_t total_new_kv_pages = 0u, head_pages = 0u;
+    uint32_t total_new_kv_pages = 0u;
+    kimi::sched::HeadDemand head_pages = 0u;
 
     for (uint32_t ci = 0u; ci < num_commits; ci++) {
         const auto& cm = commits[ci];
@@ -1451,7 +1452,11 @@ SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, 
     auto& seq = eng->seqs[seq_id];
     *out_pages_before = static_cast<uint32_t>(seq.kv_pages.size());
     eng->reclaim_all(eng->completed_epoch);
-    const bool merge = n_ckpt > 0u && pass_end > chunk_end && seq.state == SCHED_SEQ_PREFILL &&
+    const bool merge = n_ckpt > 0u &&
+#if !KIMI_COALESCE_COLD_PREFIX
+                       pass_end > chunk_end &&
+#endif
+                       seq.state == SCHED_SEQ_PREFILL &&
                        seq.kda_root_slot < eng->kda_pool.total_slots && c1_merged_pass_fits(eng, seq, pass_end, n_ckpt);
     if (!merge) {
         return sched_v7_c1_prepare_step(eng, seq_id, chunk_end, 1u, 1u, out_kda_sync_slot, out_need_kda_sync, stream);

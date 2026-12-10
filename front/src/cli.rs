@@ -1,3 +1,4 @@
+use crate::tokenizer::IncrementalTokenize;
 use std::path::PathBuf;
 
 /// Command-line configuration for `kimi-serve`.
@@ -22,6 +23,8 @@ pub struct Args {
     /// Opt-in LOSSY W4A8 / W6A8 dense decode weights (`--turbo`; the mix is the library's compile-time
     /// KIMI_TURBO_PROFILE); every rank must use the same value.
     pub enable_turbo: bool,
+    pub kv_admission_cap: bool,
+    pub incremental_tokenize: IncrementalTokenize,
     pub nvme_cache_dir: Option<PathBuf>,
     pub nvme_cache_max_gib: u64,
 }
@@ -69,6 +72,8 @@ impl Args {
         let mut enable_ec_mxfp8 = false;
         let mut enable_l2_prefetch = true;
         let mut enable_turbo = false;
+        let mut kv_admission_cap = false;
+        let mut incremental_tokenize = IncrementalTokenize::Off;
         let mut nvme_cache_dir: Option<PathBuf> = None;
         let mut nvme_cache_max_gib: u64 = 200;
 
@@ -130,7 +135,18 @@ impl Args {
                 }
                 "--ec-mxfp8" => enable_ec_mxfp8 = true,
                 "--no-l2-prefetch" => enable_l2_prefetch = false,
+                "--incremental-tokenize" => {
+                    incremental_tokenize = match next(&mut i, arg)?.as_str() {
+                        "off" => IncrementalTokenize::Off,
+                        "on" => IncrementalTokenize::On,
+                        "check" => IncrementalTokenize::Check,
+                        v => return Err(format!(
+                            "invalid --incremental-tokenize: {v}; expected off, on or check"
+                        )),
+                    };
+                }
                 "--turbo" => enable_turbo = true,
+                "--kv-admission-cap" => kv_admission_cap = true,
                 "--nvme-cache-dir" => nvme_cache_dir = Some(PathBuf::from(next(&mut i, arg)?)),
                 "--nvme-cache-max-gib" => {
                     let v = next(&mut i, arg)?;
@@ -183,6 +199,8 @@ impl Args {
             enable_ec_mxfp8,
             enable_l2_prefetch,
             enable_turbo,
+            kv_admission_cap,
+            incremental_tokenize,
             nvme_cache_dir,
             nvme_cache_max_gib,
         })))
@@ -220,6 +238,8 @@ fn usage() -> String {
         "  --tree-budget <n>         Optional DSpark tree budget\n",
         "  --ec-mxfp8                [DEPRECATED, no-op] Ignored; engine uses raw L1 MXFP8\n",
         "  --no-l2-prefetch          Disable RDMA-wait L2 prefetch\n",
+        "  --kv-admission-cap        Guarantee KV capacity through each admitted output budget (all ranks)\n",
+        "  --incremental-tokenize <off|on|check>  Cache chat message text and IDs (default: off; check compares the full prompt)\n",
         "  --turbo                   Opt-in LOSSY W4A8/W6A8 dense decode weights (library build profile;\n",
         "                            MXFP4/MXFP6 x MXFP8; pass on every rank)\n",
         "  --nvme-cache-dir <path>   Opt-in L2 NVMe prefix cache directory (0700; default: disabled)\n",
@@ -231,6 +251,28 @@ fn usage() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_tokenize_is_opt_in_and_accepts_check_mode() {
+        let mut raw = vec!["--model".into(), "/tmp/model".into()];
+        assert_eq!(
+            Args::parse_from(&raw).unwrap().incremental_tokenize,
+            IncrementalTokenize::Off
+        );
+        raw.push("--incremental-tokenize".into());
+        assert!(Args::parse_from(&raw).is_err());
+        for (value, mode) in [
+            ("off", IncrementalTokenize::Off),
+            ("on", IncrementalTokenize::On),
+            ("check", IncrementalTokenize::Check),
+        ] {
+            raw.push(value.into());
+            assert_eq!(Args::parse_from(&raw).unwrap().incremental_tokenize, mode);
+            raw.pop();
+        }
+        raw.push("invalid".into());
+        assert!(Args::parse_from(&raw).is_err());
+    }
 
     #[test]
     fn defaults_host_to_loopback() {
@@ -298,13 +340,16 @@ mod tests {
     fn turbo_is_off_by_default_and_opt_in() {
         let args = Args::parse_from(&["--model".into(), "/tmp/model".into()]).unwrap();
         assert!(!args.enable_turbo);
+        assert!(!args.kv_admission_cap);
         let args = Args::parse_from(&[
             "--model".into(),
             "/tmp/model".into(),
             "--turbo".into(),
+            "--kv-admission-cap".into(),
         ])
         .unwrap();
         assert!(args.enable_turbo);
+        assert!(args.kv_admission_cap);
         match Args::parse_from_outcome(&["--help".into()]) {
             Ok(ParseOutcome::Help(text)) => assert!(text.contains("--turbo")),
             other => panic!("expected Help outcome, got {other:?}"),

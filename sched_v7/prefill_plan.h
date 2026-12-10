@@ -98,6 +98,20 @@ static inline uint32_t sched_v7_c1_prefill_chunk(uint32_t pos, uint32_t n_prompt
     return chunk;
 }
 
+// A concurrent slice honors its workspace cap and stops at a crossed checkpoint boundary.
+static inline uint32_t sched_v7_concurrent_prefill_chunk(uint32_t pos, uint32_t n_prompt, uint32_t max_chunk) {
+    const uint32_t page = SCHED_V7_PLAN_PAGE_TOKENS;
+    const uint32_t rem = n_prompt - pos;
+    if (rem >= page) return sched_v7_c1_prefill_chunk(pos, n_prompt, n_prompt, max_chunk, true);
+    const uint32_t chunk = rem < max_chunk ? rem : max_chunk;
+#if KIMI_PARTIAL_TIP_CACHE
+    const uint32_t to_block = page - (pos % page);
+    return chunk < to_block ? chunk : to_block;
+#else
+    return chunk;
+#endif
+}
+
 // One C=1 prefill forward pass: `len` tokens from the position it was planned at, and the page boundaries strictly
 // inside it (absolute positions, ascending) whose KDA state is checkpointed during the pass. `chunk` is the chunk
 // plan's next chunk at that position (equal to `len` when nothing was merged): the pass to take instead when the merge

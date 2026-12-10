@@ -14,10 +14,11 @@ NVCCFLAGS := -O3 -std=c++17 $(ARCH) -I. -I../include -I../ctx_v6 --expt-relaxed-
 CXXFLAGS  := -O3 -std=c++17 -I. -I../include -I../ctx_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lpthread
 
-# The top-level EXTRA_CXXFLAGS reach every object and test: the Tree-DFS schedule switches (-DKIMI_KDA_LINEAR_FAST*,
-# ../include/kimi_kda_tree_dfs.cuh) change batched_kda_swap.o, KIMI_TURBO_PREFILL_DYNK (../include/kimi_prefill_dynk.h)
-# changes prefix_cache.o, the prefill scheduler switches the C++ objects. The stamp is rewritten only when the flags
-# differ from the last build, so the objects rebuild exactly then.
+# The top-level EXTRA_CXXFLAGS reach every object and every test binary of this directory: the Tree-DFS schedule
+# switches (-DKIMI_KDA_LINEAR_FAST*, ../include/kimi_kda_tree_dfs.cuh) change batched_kda_swap.o,
+# KIMI_TURBO_PREFILL_DYNK (../include/kimi_prefill_dynk.h) changes prefix_cache.o, the scheduler switches
+# (sched_v7.h, sched_policy_version.h) change the host objects and the host tests. The stamp is rewritten only when the
+# flags differ from the last build, so everything that reads them rebuilds exactly then.
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)
 CXXFLAGS  += $(EXTRA_CXXFLAGS)
@@ -35,6 +36,9 @@ FORCE:
 $(OBJS): $(FLAGS_STAMP)
 
 all: lib test
+
+# sched_v7.h includes cold_prefix.h and sched_policy_version.h.
+$(OBJS) test_sched_v7 test_onepass_sched_host test_repl_head_sched_host: cold_prefix.h sched_policy_version.h
 
 lib: libkimi_sched_v7.a
 
@@ -67,16 +71,16 @@ test_sched_v7: test_sched_v7.cu libkimi_sched_v7.a $(CTX_LIB) $(FLAGS_STAMP)
 # Host-only unit tests of the concurrent prefill slice choice (prefill_pick.h) and the C=1 prefill chunk plan
 # (prefill_plan.h); they need no CUDA toolkit.
 HOST_CXX      ?= $(CXX)
-HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror
+HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror $(EXTRA_CXXFLAGS)
 
-test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h $(FLAGS_STAMP)
-	$(HOST_CXX) $(HOST_CXXFLAGS) $(EXTRA_CXXFLAGS) $< -o $@
+test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h cold_prefix.h $(FLAGS_STAMP)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
 
 # KIMI_PACKED_PREFILL: the plan test also covers the packed KDA root planning (packed_roots.h -> sched_internal.h,
 # which includes the CUDA runtime header), so it builds against the host stubs.
 PACKED_HOST_FLAGS := $(if $(filter -DKIMI_PACKED_PREFILL=1,$(EXTRA_CXXFLAGS)),-I../spec_boost_v7/host_stubs -D__host__= -D__device__=)
 test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm_v5/prefill_reservation.h ../src/packed_prefill.h ../src/short_suffix.h ../include/kimi_fast.h packed_roots.h $(FLAGS_STAMP)
-	$(HOST_CXX) $(HOST_CXXFLAGS) $(PACKED_HOST_FLAGS) $(EXTRA_CXXFLAGS) $< -o $@
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(PACKED_HOST_FLAGS) $< -o $@
 
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
 # cudart) but no GPU.
@@ -88,11 +92,24 @@ test_onepass_sched_host: test_onepass_sched_host.cpp prefill_plan.h libkimi_sche
 test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
 
+ifeq ($(HOST_STUBS),1)
+# Compile the production page allocator, radix cache and scheduler with device calls trapped.
+test_kv_admission_cpu: test_repl_head_sched_host.cpp seq_pool.cpp prefix_cache.cpp batch_sched.cpp \
+                       test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -I../spec_boost_v7/host_stubs -D__host__= -D__device__= \
+	    -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@
+
+test_host: test_kv_admission_cpu
+endif
+
 test_host: test_prefill_pick_host test_prefill_plan_host
 	./test_prefill_pick_host
 	./test_prefill_plan_host
+ifeq ($(HOST_STUBS),1)
+	./test_kv_admission_cpu --kv-admission
+endif
 
 
 clean:
 	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host test_onepass_sched_host \
-	      test_repl_head_sched_host $(FLAGS_STAMP)
+	      test_repl_head_sched_host test_kv_admission_cpu $(FLAGS_STAMP)

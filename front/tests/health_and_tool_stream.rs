@@ -289,6 +289,7 @@ int32_t kimi_fast_seq_acquire(KimiFastHandle* handle, const uint32_t* prompt, ui
     if (strncmp(mode, "error", 5) == 0) return KIMI_BATCH_ERR_STATE;
     if (strncmp(mode, "fatal", 5) == 0) return KIMI_BATCH_ERR_CUDA;
     if (strncmp(mode, "hostoom", 7) == 0) return KIMI_BATCH_ERR_HOST_OOM;
+    if (strncmp(mode, "kvcap", 5) == 0) return KIMI_BATCH_ERR_KV_CAP;
     h->calls++;
     write_stats(h);
     {
@@ -1160,11 +1161,11 @@ async fn stop_parameter_count_and_length_are_bounded() {
 }
 
 #[tokio::test]
-async fn host_oom_acquire_rejects_one_request_and_keeps_the_engine_healthy() {
+async fn acquire_overload_rejects_one_request_and_keeps_the_engine_healthy() {
     let (dir, state) = batched_state("host_oom");
     let chat = json!({"messages": [{"role": "user", "content": "Hi"}]});
-    set_mode(&dir, "hostoom");
-    for _ in 0..2 {
+    for mode in ["hostoom", "kvcap"] {
+        set_mode(&dir, mode);
         let (st, body) = post_chat(&state, &chat).await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         let v: Value = serde_json::from_str(&body).unwrap();
@@ -1172,6 +1173,16 @@ async fn host_oom_acquire_rejects_one_request_and_keeps_the_engine_healthy() {
         let raw = serde_json::to_vec(&json!({"prompt": "Hi"})).unwrap();
         let resp = dispatch(Method::POST, "/v1/completions", &raw, state.clone()).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    for (path, body) in [
+        ("/v1/chat/completions", json!({"stream": true, "messages": [{"role": "user", "content": "Hi"}]})),
+        ("/v1/completions", json!({"stream": true, "prompt": "Hi"})),
+    ] {
+        let resp = dispatch(Method::POST, path, &serde_json::to_vec(&body).unwrap(), state.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&sse).unwrap();
+        assert!(text.contains(r#""type":"overloaded""#) && text.ends_with("data: [DONE]\n\n"), "{text}");
     }
     assert_eq!(get(&state, "/health").await.0, StatusCode::OK);
     assert_eq!(stat(&dir, "acquires"), 0, "no sequence was acquired");
@@ -1397,6 +1408,25 @@ async fn health_generate_reports_busy_when_every_slot_is_taken_but_the_engine_st
     wait_for_no_live_slots(&dir).await;
     let (st, v) = get(&state, "/health_generate").await;
     assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("ok")), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_probe_kv_refusal_waits_for_incumbent_progress() {
+    let (dir, state) = batched_state_with_slots("health_kvcap", Some(2));
+    set_mode(&dir, "hang");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut rx = submit_long(&state, cancel.clone());
+    assert!(matches!(rx.recv().await, Some(BatchEvent::Admitted { .. })));
+    set_mode(&dir, "kvcap");
+    let (status, body) = get(&state, "/health_generate?timeout_ms=300").await;
+    cancel.store(true, Ordering::Release);
+    drop(rx);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "busy");
+    wait_for_no_live_slots(&dir).await;
+    let (status, _) = get(&state, "/health_generate").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

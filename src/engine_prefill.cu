@@ -278,13 +278,55 @@ bool KimiEngine::reserve_packed_prefill() {
 }
 #endif
 
+// Each interior checkpoint's destination: its scheduler KDA slot (all KDA layers, the slab's slot layout). `rows`:
+// the pass's row count (KIMI_PREFILL_SUPERCHUNK passes above one MoE slice trace their fallback flags per slice).
+static void set_prefill_kda_ckpts(KimiEngine& engine, const PrefillKdaCkpts* kda_ckpts,
+                                  kimi_prefill_v7::PrefillV7RunArgs& pargs, cudaStream_t st, uint32_t rows) {
+#if !KIMI_PREFILL_SUPERCHUNK
+    (void)rows;
+#endif
+    static_assert(PrefillKdaCkpts::kMax == kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptMax &&
+                      kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptStateFloats == SCHED_KDA_STATE_FLOATS &&
+                      kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptConvElems == SCHED_KDA_CONV_ELEMS,
+                  "interior KDA checkpoints use the scheduler's KDA slot layout");
+    if (!kda_ckpts || kda_ckpts->n == 0u) return;
+    float* st_slab = sched_v7_get_kda_state_slab(engine.sched);
+    __nv_bfloat16* cv_slab = sched_v7_get_kda_conv_slab(engine.sched);
+    const uint64_t nk = engine.kda_states.size();
+    pargs.kda_ckpt_count = kda_ckpts->n;
+    // The pass is kept only if no row-coupled fallback ran in it: trace the MoE fallback flags and the MLA paths.
+    engine.pf_row_coupled = 0u;
+#if KIMI_PREFILL_SUPERCHUNK
+    engine.pf_segmented_flags = rows > kimi_v7::MOE_V7_MAX_M;
+#endif
+    pargs.out_row_coupled = &engine.pf_row_coupled;
+    if (engine.pf_v7_ws.moe_sign_trace &&
+        cudaMemsetAsync(engine.pf_v7_ws.moe_sign_trace, 0, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t),
+                        st) == cudaSuccess) {
+        pargs.moe_sign_trace = engine.pf_v7_ws.moe_sign_trace;
+    } else {
+        engine.pf_row_coupled = 1u;  // untraced: counts as coupled, so the pass is redone
+    }
+    for (uint32_t i = 0u; i < kda_ckpts->n; i++) {
+        pargs.kda_ckpt_rows[i]  = kda_ckpts->rows[i];
+        pargs.kda_ckpt_state[i] = st_slab ? st_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_STATE_FLOATS
+                                          : nullptr;
+        pargs.kda_ckpt_conv[i]  = cv_slab ? cv_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_CONV_ELEMS
+                                          : nullptr;
+    }
+}
+
 // High-throughput v7 Chunked Prefill (M <= 4096) via kimi_prefill_v7::exec_prefill_chunk_v7!
 KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t num_tokens, uint32_t start_pos,
                                                bool need_head_last, uint32_t* out_next_token,
 #if KIMI_TURBO_PREFILL_DYNK
                                                uint32_t prompt_remaining,
 #endif
-                                               uint32_t top_logprobs) {
+                                               uint32_t top_logprobs
+#if KIMI_COALESCE_COLD_PREFIX
+                                               , const PrefillKdaCkpts* ckpts
+#endif
+                                               ) {
     auto abort_dist_v7 = [&]() {
         if (rdma_enabled && comm) {
             kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
@@ -295,6 +337,9 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
         return KIMI_FAST_ERR_OOM;
     }
     kimi_prefill_v7::PrefillV7RunArgs pargs{};
+#if KIMI_COALESCE_COLD_PREFIX
+    if (ckpts) set_prefill_kda_ckpts(*this, ckpts, pargs, stream_main, num_tokens);
+#endif
     pargs.layers              = layers.data();
     pargs.num_layers          = num_layers;
     pargs.embed_table         = static_cast<const __nv_bfloat16*>(embed_buf.ptr);
@@ -1658,39 +1703,6 @@ struct ShardedPrefillStep {
     }
 
 #ifdef KIMI_HAS_PREFILL_V7
-    // Each interior checkpoint's destination: its scheduler KDA slot (all KDA layers, the slab's slot layout).
-    void set_kda_ckpt_args(kimi_prefill_v7::PrefillV7RunArgs& pargs) const {
-        static_assert(PrefillKdaCkpts::kMax == kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptMax &&
-                          kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptStateFloats == SCHED_KDA_STATE_FLOATS &&
-                          kimi_prefill_v7::PrefillV7RunArgs::kKdaCkptConvElems == SCHED_KDA_CONV_ELEMS,
-                      "interior KDA checkpoints use the scheduler's KDA slot layout");
-        if (!kda_ckpts || kda_ckpts->n == 0u) return;
-        float* st_slab = sched_v7_get_kda_state_slab(engine.sched);
-        __nv_bfloat16* cv_slab = sched_v7_get_kda_conv_slab(engine.sched);
-        const uint64_t nk = engine.kda_states.size();
-        pargs.kda_ckpt_count = kda_ckpts->n;
-        // The pass is kept only if no row-coupled fallback ran in it: trace the MoE fallback flags and the MLA paths.
-        engine.pf_row_coupled = 0u;
-#if KIMI_PREFILL_SUPERCHUNK
-        engine.pf_segmented_flags = M > kimi_v7::MOE_V7_MAX_M;
-#endif
-        pargs.out_row_coupled = &engine.pf_row_coupled;
-        if (engine.pf_v7_ws.moe_sign_trace &&
-            cudaMemsetAsync(engine.pf_v7_ws.moe_sign_trace, 0, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t),
-                            st) == cudaSuccess) {
-            pargs.moe_sign_trace = engine.pf_v7_ws.moe_sign_trace;
-        } else {
-            engine.pf_row_coupled = 1u;  // untraced: counts as coupled, so the pass is redone
-        }
-        for (uint32_t i = 0u; i < kda_ckpts->n; i++) {
-            pargs.kda_ckpt_rows[i]  = kda_ckpts->rows[i];
-            pargs.kda_ckpt_state[i] = st_slab ? st_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_STATE_FLOATS
-                                              : nullptr;
-            pargs.kda_ckpt_conv[i]  = cv_slab ? cv_slab + uint64_t(kda_ckpts->slots[i]) * nk * SCHED_KDA_CONV_ELEMS
-                                              : nullptr;
-        }
-    }
-
     // A final pass with logprobs ends with rank 0's logprob finalizer and its status exchange. Every rank that passed
     // prepare()'s agreement takes part, whatever its own outcome since (a failed rank brings its failure into the same
     // exchange), so all ranks run the same control rounds and a local failure becomes an agreed stop.
@@ -1775,7 +1787,7 @@ struct ShardedPrefillStep {
         pargs.opt_moe_postwht_4pass = engine.opt_moe_postwht_4pass ? 1 : 0;
         pargs.moe_turbo_fp8         = engine.turbo_prefill_fp8();
         pargs.kda_turbo_fp16        = engine.turbo_kda_fp16();
-        set_kda_ckpt_args(pargs);
+        set_prefill_kda_ckpts(engine, kda_ckpts, pargs, st, M);
 
         const bool do_head = (is_last_chunk && need_head && engine.w_lm_head && engine.final_norm);
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(

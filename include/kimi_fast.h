@@ -164,6 +164,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
 typedef struct KimiFastInitOptions {
     uint32_t struct_size;   // sizeof(KimiFastInitOptions)
     uint32_t enable_turbo;  // 1 = opt-in LOSSY W4A8/W6A8 dense decode weights (--turbo; build profile); 0 = MXFP8
+    uint32_t kv_admission_cap;  // 1 = guarantee serving KV budgets at acquire, default 0
 } KimiFastInitOptions;
 
 // kimi_fast_init plus explicit options. kimi_fast_init(cfg, out) behaves exactly like

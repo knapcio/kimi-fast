@@ -235,7 +235,12 @@ constexpr uint32_t kStartupSwitchDownCheck           = 1u << 8;
 constexpr uint32_t kStartupSwitchCompactRouterRows   = 1u << 9;
 constexpr uint32_t kStartupSwitchRouterRowsCheck     = 1u << 10;
 constexpr uint32_t kStartupSwitchShortSuffixDecode   = 1u << 11;
-constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode;
+// Package p151-serving:
+//   bit 12 KIMI_PARTIAL_TIP_CACHE                 separates the RAM-only tip policy from ordinary builds and from caches
+//                                                 that admitted tip-derived shards: fingerprint
+constexpr uint32_t kStartupSwitchPartialTip          = 1u << 12;
+constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
+                                                       kStartupSwitchPartialTip;
 
 constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
     return (compact ? kStartupSwitchCompactRouterRows : 0u) | (check ? kStartupSwitchRouterRowsCheck : 0u);
@@ -249,7 +254,7 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchShortUnfusedCheck, kStartupSwitchMlaMirror, kStartupSwitchMlaMirrorCheck,
     kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
-    kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode};
+    kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 

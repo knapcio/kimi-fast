@@ -18,9 +18,9 @@
 //   4d. switch_flags: every package switch outside config_flags has its own bit; the wire-only switches keep the
 //      fingerprint, the arithmetic ones (kStartupSwitchFingerprintMask) each move it, also together.
 //   5. Mismatch report: names exactly the differing fields.
-//   6. Switch bit table: every build switch with a StartupDigest bit has its own bit (no overlap with another switch
-//      or with a bit the default build sets), its NVMe-fingerprint property, the all-off helpers leave the default
-//      bytes unchanged, and every combination of the scheduling switches has its own decision-policy version.
+//   6. Switch tables: every build switch with a StartupDigest bit has its own bit (no overlap with another switch or
+//      with a bit the default build sets) and its NVMe-fingerprint property, the all-off build keeps its bytes and its
+//      fingerprint, and every decision-policy switch has its own bit, so any two settings give different versions.
 //
 // Build: make build/test_startup_digest_host (no CUDA toolkit required).
 #include "startup_digest.h"
@@ -392,6 +392,16 @@ void test_fingerprint_invariance() {
              d.horizon_turbo_step_ms_bits = fbits(69.4f);
              d.horizon_turbo_row_ms_bits = fbits(3.3f);
          }},
+        {"cold-prefix admission", [](StartupDigest& d) {
+             d.sched_policy_version = SCHED_V7_POLICY_VERSION(1u, SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX);
+         }},
+        {"cold-prefix admission without wide copy gate", [](StartupDigest& d) {
+             d.sched_policy_version = SCHED_V7_POLICY_VERSION(0u, SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX);
+         }},
+        {"head demotion and KV admission cap", [](StartupDigest& d) {
+             d.sched_policy_version = SCHED_V7_POLICY_VERSION(
+                 1u, SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP);
+         }},
         {"scheduler policy 2", [](StartupDigest& d) { d.sched_policy_version = 2u; }},
         {"logical context 1M", [](StartupDigest& d) {
              d.max_context_tokens = 1048576u;
@@ -429,6 +439,9 @@ void test_fingerprint_invariance() {
               "%s: variant changes the NVMe fingerprint", v.name);
     }
     // Arithmetic that changes stored prefill state still separates fingerprints.
+    StartupDigest tips = base;
+    tips.switch_flags |= kimi::kStartupSwitchPartialTip;
+    CHECK(!same_fingerprint_input(tips, base), "partial-tip builds must use a separate NVMe cache key");
     StartupDigest no_prewht = base;
     no_prewht.sched_ready &= ~(1u << 13u);
     CHECK(!same_fingerprint_input(no_prewht, base), "MoE pre-WHT FC1 (sched_ready bit 13) left the fingerprint");

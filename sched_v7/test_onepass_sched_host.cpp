@@ -51,12 +51,13 @@ constexpr SchedV7C1MergeLimits kLimits = {2048u, 16384u, 262144u};
 
 using EnginePtr = std::unique_ptr<SchedEngine, decltype(&sched_v7_free)>;
 
-EnginePtr make_engine(uint32_t kda_slots) {
+EnginePtr make_engine(uint32_t kda_slots, uint32_t world = 1u, uint32_t rank = 0u) {
     SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
-    cfg.world_size = 1;
+    cfg.world_size = world;
+    cfg.rank = rank;
     cfg.allocate_gpu_slabs = 0;
     cfg.kv_phys_pages = 2048;
-    cfg.repl_kv_pages = 0;
+    cfg.repl_kv_pages = world > 1u ? 8u : 0u;
     cfg.max_seq_pages = 1024;
     cfg.num_kda_layers = 1;
     cfg.num_mla_layers = 1;
@@ -423,6 +424,178 @@ void test_staged_interval() {
 }
 #endif
 
+#if KIMI_PARTIAL_TIP_CACHE
+void test_partial_tips() {
+    auto owner = make_engine(16);
+    auto* e = owner.get();
+    CHECK(e);
+    if (!e) return;
+    sched_v7_set_lockstep_reclaim(e, 1u);
+    auto reclaim = [&] { sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e)); };
+    auto acquire = [&](const std::vector<uint32_t>& tokens, uint32_t len, uint32_t hit) {
+        uint32_t sid = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e, tokens.data(), len, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == hit && pm.matched_blocks == hit / kPage);
+        return sid;
+    };
+    auto release = [&](uint32_t sid) { CHECK(sched_v7_seq_release(e, sid, nullptr) == SCHED_OK); reclaim(); };
+    auto tokens = make_prompt(530, 123);
+    const uint32_t seed = acquire(tokens, 510, 0);
+    CHECK(chunk_step(e, seed, 0, 256) && chunk_step(e, seed, 256, 254));
+    // Reserve across a boundary for speculation, then commit a single decode input.
+    uint32_t slot = SCHED_INVALID_SLOT, sync = 0;
+    CHECK(sched_v7_c1_prepare_step(e, seed, 516, 0, 1, &slot, &sync, nullptr) == SCHED_OK);
+    CHECK(sched_v7_c1_finalize_step(e, seed, tokens.data() + 510, 1, 0, 0, slot, nullptr) == SCHED_OK);
+    const auto src = e->seqs[seed].kv_pages[1];
+    const auto root = e->seqs[seed].kda_root_slot;
+    CHECK(sched_v7_seq_release_with_tip(e, seed, nullptr) == SCHED_OK);
+    // The device release event hasn't been explicitly reclaimed on any rank.
+    release(acquire(tokens, 512, 256));
+    release(acquire(tokens, 511, 256));  // exact prompt still needs a logit
+    tokens[510] ^= 1u;
+    release(acquire(tokens, 512, 256));
+    tokens[510] ^= 1u;
+    tokens[0] ^= 1u;
+    release(acquire(tokens, 512, 0));
+    tokens[0] ^= 1u;
+    const auto a = acquire(tokens, 513, 511);
+    const auto b = acquire(tokens, 530, 511);
+    CHECK(e->seqs[a].kv_pages.back() != src && e->seqs[b].kv_pages.back() != src);
+    CHECK(e->seqs[a].kv_pages.back() != e->seqs[b].kv_pages.back());
+    CHECK(e->seqs[a].kda_root_slot == root && e->seqs[b].kda_root_slot == root);
+    CHECK(chunk_step(e, a, 511, 1) && chunk_step(e, a, 512, 1));
+    CHECK(e->seqs[a].kda_root_slot != root && e->seqs[b].kda_root_slot == root);
+    CHECK(sched_v7_seq_tip_derived(e, a));
+    release(a);
+    release(b);
+    uint32_t full = 0, disk_limit = 2;
+    CHECK(sched_v7_probe_restore(e, tokens.data(), 514, &full, &disk_limit) == 512);
+    CHECK(full == 2 && disk_limit == 1);  // disk may not extend the RAM-only second page
+    const auto descendant = acquire(tokens, 514, 512);
+    CHECK(sched_v7_seq_tip_derived(e, descendant));
+    release(descendant);  // full checkpoint beats the shorter tip
+
+    auto publish = [&](uint32_t n, uint32_t hit, bool taint) {
+        const auto sid = acquire(tokens, n, hit);
+        CHECK(chunk_step(e, sid, hit, n - hit));
+        if (taint) CHECK(sched_v7_seq_disable_prefix_publish(e, sid) == SCHED_OK);
+        CHECK(sched_v7_seq_release_with_tip(e, sid, nullptr) == SCHED_OK);
+        reclaim();
+    };
+    publish(1, 0, false);
+    publish(3, 1, false);
+    publish(5, 3, false);
+    publish(7, 5, true);
+    release(acquire(tokens, 8, 5));
+    release(acquire(tokens, 2, 1));  // refresh the shortest root tip
+    publish(9, 5, false);  // evicts the older 511-token tip
+    publish(10, 9, false); // evicts the 3-token tip
+    release(acquire(tokens, 4, 1));
+    release(acquire(tokens, 8, 5));
+    // Fill the KDA slab. The exclusive, fenced 5-token tip transfers its references without a copy.
+    std::vector<uint32_t> held;
+    while (!e->kda_pool.free_list.empty()) held.push_back(e->kda_pool.alloc_slot());
+    const uint32_t used = e->kv_pool.used_pages;
+    const auto handoff = acquire(tokens, 8, 5);
+    CHECK(e->kv_pool.used_pages == used && e->kda_pool.refcount[e->seqs[handoff].kda_root_slot] == 1u);
+    CHECK(e->kda_pool.in_prefix_cache[e->seqs[handoff].kda_root_slot] == 0u);
+    release(handoff);
+    for (auto slot_id : held) e->kda_pool.release_immediate(slot_id);
+    release(acquire(tokens, 8, 1));
+    CHECK(sched_v7_prefix_cache_evict_lru(e, UINT64_MAX) > 0);
+    CHECK(e->kda_pool.used_slots == 0 && e->kv_pool.used_pages == 0 && e->prefix_cache.nodes.empty());
+
+    // A KV-only parent supplies the full page while the partial tip supplies the recurrent snapshot.
+    owner = make_engine(2);
+    e = owner.get();
+    CHECK(e);
+    if (!e) return;
+    const auto kv_only = acquire(tokens, 511, 0);
+    CHECK(chunk_step(e, kv_only, 0, 256) && chunk_step(e, kv_only, 256, 255));
+    CHECK(sched_v7_seq_release_with_tip(e, kv_only, nullptr) == SCHED_OK);
+    reclaim();
+    const auto held_slot = e->kda_pool.alloc_slot();
+    CHECK(held_slot != SCHED_INVALID_SLOT && e->kda_pool.free_list.empty());
+    disk_limit = 2;
+    CHECK(sched_v7_probe_restore(e, tokens.data(), 513, &full, &disk_limit) == 511);
+    CHECK(full == 0 && disk_limit == 2);  // only disk block 2 could improve the exclusive handoff
+    release(acquire(tokens, 513, 511));
+    e->kda_pool.release_immediate(held_slot);
+}
+
+void test_tip_registration_collision() {
+    auto e = make_engine(24);
+    CHECK(e);
+    if (!e) return;
+    auto tokens = make_prompt(770, 353);
+    SchedPrefixMatch pm{};
+    uint32_t sid = SCHED_INVALID_SEQ;
+    auto start = [&](uint32_t len, uint32_t hit) {
+        return sched_v7_seq_create(e.get(), tokens.data(), len, 16, 1, 1, &sid, &pm) == SCHED_OK &&
+               pm.matched_tokens == hit;
+    };
+    auto release = [&]() {
+        CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    };
+    CHECK(start(768, 0) && chunk_step(e.get(), sid, 0, 256) && chunk_step(e.get(), sid, 256, 512));
+    release();  // 512 is KV-only
+    CHECK(start(383, 256) && chunk_step(e.get(), sid, 256, 127));
+    release();
+    CHECK(start(639, 383) && chunk_step(e.get(), sid, 383, 129) && chunk_step(e.get(), sid, 512, 127));
+    CHECK(!sched_v7_seq_prefix_publish_allowed(e.get(), sid));
+    release();
+    CHECK(start(640, 383));  // neither a 512 checkpoint nor a 639 tip was attached to the older page
+    release();
+}
+
+void test_concurrent_tip_crossing() {
+    auto e = make_engine(16);
+    CHECK(e);
+    if (!e) return;
+    const auto tokens = make_prompt(640, 511);
+    uint32_t sid = SCHED_INVALID_SEQ;
+    SchedPrefixMatch pm{};
+    for (const uint32_t len : {511u, 639u, 640u}) {
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), len, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        const uint32_t expected = len == 511 ? 0u : (len == 639 ? 511u : 639u);
+        CHECK(pm.matched_tokens == expected);
+        for (uint32_t pos = pm.matched_tokens; pos < len;) {
+            const uint32_t chunk = sched_v7_concurrent_prefill_chunk(pos, len, 2048);
+            CHECK(chunk && chunk <= len - pos);
+            if (!chunk || !chunk_step(e.get(), sid, pos, chunk)) { CHECK(false); return; }
+            pos += chunk;
+        }
+        CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    }
+}
+
+void test_long_tip_destination() {
+    const auto tokens = make_prompt(2050, 177);
+    for (uint32_t rank = 0; rank < 6; ++rank) {
+        auto e = make_engine(16, 6, rank);
+        CHECK(e);
+        if (!e) return;
+        uint32_t sid = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), 255, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        CHECK(chunk_step(e.get(), sid, 0, 255));
+        CHECK(e->seqs[sid].kv_pages[0] & SCHED_PAGE_REPL_BIT);
+        CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+        const auto free_repl = e->kv_pool.repl_free.size();
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), 2050, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == 255 && e->kv_pool.repl_free.size() == free_repl);
+        CHECK(!(e->seqs[sid].kv_pages[0] & SCHED_PAGE_REPL_BIT));
+        CHECK(e->seqs[sid].kv_pages[0] % 6u == 0u);
+        CHECK(sched_v7_seq_release(e.get(), sid, nullptr) == SCHED_OK);
+    }
+}
+
+#endif
+
 }  // namespace
 
 int main() {
@@ -440,6 +613,12 @@ int main() {
         CHECK(ref.max_pass <= kMaxChunk && wide.max_pass > kMaxChunk);
         CHECK(wide.done && same_outcome(ref, wide) && wide.passes < ref.passes);
     }
+#endif
+#if KIMI_PARTIAL_TIP_CACHE
+    test_partial_tips();
+    test_tip_registration_collision();
+    test_long_tip_destination();
+    test_concurrent_tip_crossing();
 #endif
     test_tight_pools();
     test_follow_ups();

@@ -157,7 +157,13 @@ SchedStatus SchedEngine::record_epoch_event(uint64_t epoch, cudaStream_t stream)
     return SCHED_OK;
 }
 
-bool SchedEngine::admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages) const {
+bool SchedEngine::admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand) const {
+#if KIMI_REPL_HEAD_DEMOTE
+    const uint32_t head_pages = demand.replicas;
+    if (demand.deficient_owner(kv_pool) != SCHED_INVALID_SLOT) return false;
+#else
+    const uint32_t head_pages = demand;
+#endif
     const uint32_t free_repl = static_cast<uint32_t>(kv_pool.repl_free.size());
     const uint32_t use_repl = std::min(head_pages, free_repl);
     if (need_kv_pages - use_repl > kv_pool.free_count() - free_repl) return false;
@@ -174,7 +180,12 @@ bool SchedEngine::admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots
     return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
 }
 
-bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages) {
+bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand) {
+#if KIMI_REPL_HEAD_DEMOTE
+    const uint32_t head_pages = demand.replicas;
+#else
+    const uint32_t head_pages = demand;
+#endif
     // 1) Poll GPU completion events & reclaim any completed KV/KDA/seq retirements
     reclaim_all(completed_epoch);
 
@@ -184,24 +195,101 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
     // Runs again after every LRU eviction below: evicting a sharded tail for total room can leave its replicated
     // parent an eligible leaf.
     auto top_up_replicas = [&]() {
+#if KIMI_REPL_HEAD_DEMOTE
+        if (demand.deficient_owner(kv_pool) != SCHED_INVALID_SLOT ||
+            need_kv_pages - head_pages > kv_pool.free_count() - kv_pool.repl_free.size()) return;
+#endif
         if (repl_head_evict && head_pages > kv_pool.repl_free.size()) {
             kimi::sched::prefix_cache_evict_repl_leaves(this, head_pages);
         }
     };
-    auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, head_pages); };
+    auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, demand); };
 
     top_up_replicas();
     if (fits()) return true;
 
     // 2) Evict unreferenced LRU prefix-cache leaf blocks one by one until admission succeeds!
     while (!fits()) {
+#if KIMI_REPL_HEAD_DEMOTE
+        const uint32_t free_repl = static_cast<uint32_t>(kv_pool.repl_free.size());
+        const uint32_t owner = demand.deficient_owner(kv_pool);
+        const bool short_sharded = owner != SCHED_INVALID_SLOT ||
+            need_kv_pages - std::min(head_pages, free_repl) > kv_pool.free_count() - free_repl;
+        uint64_t freed = short_sharded ? kimi::sched::evict_for_sharded_page(this, owner)
+                                      : sched_v7_prefix_cache_evict_lru(this, 1ull);
+#else
         uint64_t freed = sched_v7_prefix_cache_evict_lru(this, 1ull);
+#endif
         reclaim_all(completed_epoch);
         if (freed == 0ull) break;
         top_up_replicas();
     }
     return fits();
 }
+
+#if KIMI_REPL_HEAD_DEMOTE
+void SchedEngine::mark_long_heads(const kimi::sched::SequenceState& seq) {
+    if (seq.committed_pos <= kimi::sched::kHeadPages * SCHED_PAGE_TOKENS) return;
+    const size_t n = std::min<size_t>(seq.pinned_prefix_nodes.size(), kimi::sched::kHeadPages);
+    for (uint32_t lp = 0; lp < n; ++lp) {
+        const auto& node = *prefix_cache.nodes.at(seq.pinned_prefix_nodes[lp]);
+        if (node.kv_phys_page & SCHED_PAGE_REPL_BIT) {
+            const uint32_t i = kv_pool.index(node.kv_phys_page) - kv_pool.sharded_pages;
+            demotions[i] = Demotion{node.node_id, lp};
+            has_marked_heads = true;
+        }
+    }
+}
+
+// Explicit reclaim has fenced every former reader up to completed_epoch. Reserve in replica-slot order,
+// and keep both pages owned until all local copies finish. Busy nodes and exhausted owners retry at a later explicit reclaim.
+void SchedEngine::demote_reclaimed_heads() {
+    if (!has_marked_heads || fault != SCHED_OK) return;
+    has_marked_heads = false;
+    bool pending = false;
+    for (uint32_t i = 0; i < demotions.size(); ++i) {
+        auto& move = demotions[i];
+        if (!move.node) continue;
+        const auto it = prefix_cache.nodes.find(move.node);
+        const uint32_t src = kv_pool.repl_base + i;
+        if (it == prefix_cache.nodes.end() || it->second->kv_phys_page != (SCHED_PAGE_REPL_BIT | src)) {
+            move = {};
+            continue;
+        }
+        const auto& node = *it->second;
+        if (node.pin_count || node.last_use_epoch > completed_epoch || kv_pool.refcount[kv_pool.sharded_pages + i] != 1u) {
+            has_marked_heads = true;
+            continue;
+        }
+        move.destination = kv_pool.alloc_page_for_owner(move.logical, true);
+        if (move.destination == SCHED_INVALID_SLOT) {
+            has_marked_heads = true;
+            continue;
+        }
+        pending = true;
+        if (cfg.allocate_gpu_slabs && move.logical % kv_pool.world_size == cfg.rank &&
+            !copy_head_page(src, move.destination / kv_pool.world_size)) {
+            note_fault(SCHED_ERR_CUDA);
+            return;
+        }
+    }
+    if (!pending) return;
+    if (cfg.allocate_gpu_slabs && cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        note_fault(SCHED_ERR_CUDA);
+        return;
+    }
+    for (auto& move : demotions) {
+        if (move.destination == SCHED_INVALID_SLOT) continue;
+        auto& node = *prefix_cache.nodes.at(move.node);
+        const uint32_t src = node.kv_phys_page;
+        node.kv_phys_page = move.destination;
+        kv_pool.in_prefix_cache[move.destination] = 1u;
+        // The last reader and the copy have both completed.
+        kv_pool.release_immediate(src, true);
+        move = {};
+    }
+}
+#endif
 
 // The ids of `drops` whose reference count reaches zero when each occurrence drops one reference, in the order
 // release_safe queues them (at the occurrence that drops the last one). Allocates; changes nothing.
@@ -270,6 +358,9 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
 
     // 3) Unpin prefix-cache nodes (stamping last_use_epoch = retire_ep!) &
     //    retire ALL sequence KV pages safely behind retire_ep!
+#if KIMI_REPL_HEAD_DEMOTE
+    eng->mark_long_heads(seq);
+#endif
     kimi::sched::prefix_cache_unpin_seq(eng, seq, retire_ep);
     for (uint32_t p : seq.kv_pages) {
         kv.release_safe(p, retire_ep, false, false);
@@ -284,6 +375,9 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
     seq.all_pages_replicated = true;
     seq.sharded_heads = false;
     seq.prefix_cached_tokens = 0u;
+#if KIMI_PARTIAL_TIP_CACHE
+    seq.tip_derived = false;
+#endif
     seq.no_prefix_publish = false;
     seq.retire_epoch = retire_ep;
     seq.state = SCHED_SEQ_RETIRED;
@@ -385,6 +479,11 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
     return SCHED_OK;
 }
 
+uint32_t sched_v7_decision_policy_version(uint32_t kv_admission_cap) {
+    return SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS |
+                                   (kv_admission_cap ? SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP : 0u));
+}
+
 SchedConfig sched_v7_default_config(uint32_t kv_precision) {
     SchedConfig c{};
     c.max_seqs               = 16u;
@@ -438,6 +537,9 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
     eng->kda_slot_bytes = plan.kda_slot_bytes;
     try {
         eng->kv_pool.init(cfg->kv_phys_pages, plan.world_size, eng->cfg.repl_kv_pages);
+#if KIMI_REPL_HEAD_DEMOTE
+        eng->demotions.resize(eng->cfg.repl_kv_pages);
+#endif
         eng->kda_pool.init(cfg->kda_slab_slots);
         eng->seqs.resize(cfg->max_seqs);
         for (uint32_t i = 0; i < cfg->max_seqs; i++) {
@@ -446,6 +548,10 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
             // Full capacity up front: sequence creation and page growth then never allocate.
             eng->seqs[i].kv_pages.reserve(cfg->max_seq_pages);
             eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
+        }
+        if (cfg->admission_context) {
+            eng->prefix_cache.known_pins.resize(eng->kv_pool.sharded_pages);
+            eng->prefix_cache.pin_visits.reserve(eng->kv_pool.total_pages);
         }
         eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
         eng->prefix_cache.reclaim_scan.reserve(eng->kv_pool.total_pages);
@@ -635,8 +741,15 @@ SchedStatus sched_v7_seq_create(
     eng->reclaim_all(eng->completed_epoch);
 
     // Check max_seq_pages bound
-    uint32_t total_max_pages = (prompt_len + max_new_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
-    if (total_max_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
+    if (eng->cfg.admission_context) {
+        const auto status = sched_v7_check_acquire_capacity(eng, prompt_tokens, prompt_len, max_new_tokens,
+                                                            enable_prefix_cache);
+        if (status != SCHED_OK) return status;
+        max_new_tokens = sched_v7_serving_max_tokens(prompt_len, max_new_tokens, eng->cfg.admission_context);
+    } else {
+        uint32_t total_max_pages = (prompt_len + max_new_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
+        if (total_max_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
+    }
 
     // Find a FREE sequence slot (SCHED_SEQ_RETIRED slots stay unavailable until GPU completion!)
     uint32_t sid = SCHED_INVALID_SEQ;
@@ -652,6 +765,9 @@ SchedStatus sched_v7_seq_create(
     }
     seq.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     seq.prompt_len = prompt_len;
+#if KIMI_COALESCE_COLD_PREFIX
+    seq.cold_boundary = 0u;
+#endif
     seq.max_new_tokens = max_new_tokens;
     seq.generated_tokens = 0u;
     seq.all_pages_replicated = true;
@@ -663,6 +779,9 @@ SchedStatus sched_v7_seq_create(
     seq.prefix_tip_node = 0ull;
     seq.prefix_cached_blocks = 0u;
     seq.prefix_cached_tokens = 0u;
+#if KIMI_PARTIAL_TIP_CACHE
+    seq.tip_derived = false;
+#endif
     seq.no_prefix_publish = false;
     seq.pinned_prefix_nodes.clear();
     seq.pending_spec_kda_slots.clear();
@@ -674,20 +793,26 @@ SchedStatus sched_v7_seq_create(
     // 1) Optional Exact Prefix-Tree Cache Lookup (zero-copy KV pages + exact KDA checkpoint!)
     SchedPrefixMatch pm{};
     pm.kda_ckpt_slot = SCHED_INVALID_SLOT;
-    if (enable_prefix_cache && prompt_len >= SCHED_PAGE_TOKENS) {
+    constexpr uint32_t min_lookup = KIMI_PARTIAL_TIP_CACHE ? 2u : SCHED_PAGE_TOKENS;
+    if (enable_prefix_cache && prompt_len >= min_lookup) {
         pm = kimi::sched::prefix_cache_lookup_and_pin(eng, seq, prompt_tokens, prompt_len);
     }
 
+#if KIMI_PARTIAL_TIP_CACHE
+    if (eng->fault != SCHED_OK) return eng->fault;
+#endif
     // 2) Admission check for 1 KDA root slot (if no prefix KDA checkpoint was matched)
     //    plus 1 initial KV page if we have uncached tokens beyond matched_tokens!
     bool need_fresh_kda = (pm.kda_ckpt_slot == SCHED_INVALID_SLOT);
     uint32_t uncached_prompt = prompt_len - pm.matched_tokens;
-    uint32_t need_init_pages = (uncached_prompt > 0u) ? 1u : 0u;
+    const bool partial_hit = KIMI_PARTIAL_TIP_CACHE && pm.matched_tokens % SCHED_PAGE_TOKENS != 0u;
+    uint32_t need_init_pages = (uncached_prompt > 0u && !partial_hit) ? 1u : 0u;
 
     // Short of a KDA slot only: detach a cache-owned checkpoint (its KV pages stay cached) before
     // ensure_admission would evict whole LRU leaves, as the decode planner does.
     if (need_fresh_kda && eng->kda_pool.free_list.empty()) sched_v7_prefix_cache_reclaim_kda_slots(eng, 1u);
-    if (!eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u,
+    if (!partial_hit &&
+        !eng->ensure_admission(need_init_pages, need_fresh_kda ? 1u : 0u,
                                kimi::sched::repl_head_pages(seq, pm.matched_blocks, need_init_pages))) {
         // Roll back any pinned prefix pages cleanly (never exposed to GPU!)
         kimi::sched::prefix_cache_unpin_seq(eng, seq, eng->completed_epoch);
@@ -700,7 +825,9 @@ SchedStatus sched_v7_seq_create(
 
     // 3) Bind KDA root slot (zero-copy retain of prefix checkpoint OR freshly zeroed slot!)
     if (!need_fresh_kda) {
-        eng->kda_pool.retain(pm.kda_ckpt_slot, false);
+        // A tip handed off under pressure already transferred its cache reference to this sequence.
+        if (!KIMI_PARTIAL_TIP_CACHE || seq.kda_root_slot == SCHED_INVALID_SLOT)
+            eng->kda_pool.retain(pm.kda_ckpt_slot, false);
         seq.kda_root_slot = pm.kda_ckpt_slot;
         seq.kda_root_gen  = eng->kda_pool.generation[pm.kda_ckpt_slot];
     } else {
@@ -858,7 +985,13 @@ SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqI
 
 uint32_t sched_v7_reclaim_retired_slots(SchedEngine* eng, uint64_t completed_epoch) {
     if (!eng) return 0u;
+#if KIMI_REPL_HEAD_DEMOTE
+    uint32_t reclaimed = eng->reclaim_explicit(completed_epoch);
+    eng->demote_reclaimed_heads();
+    return reclaimed;
+#else
     return eng->reclaim_explicit(completed_epoch);
+#endif
 }
 
 SchedStatus sched_v7_fault_status(const SchedEngine* eng) {

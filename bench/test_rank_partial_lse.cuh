@@ -147,7 +147,7 @@ struct Rank {
         if (rows > CTX_V6_MAX_TREE_M) {
             require(!e.uses_rank_partial_lse(rows), "wide gather dispatch");
             require(e.attend_wide_gathered_mla(base, stride, local_pages, gd, 0, 1, 0, rows,
-                a.h_staging->meta.prev_pos[0], peak_tokens, true, st) == KIMI_FAST_OK, "wide gather");
+                a.h_staging->meta.prev_pos[0], peak_tokens, true, st, &e.mla_scratch) == KIMI_FAST_OK, "wide gather");
         } else if (partial) {
             require(e.uses_rank_partial_lse(rows), "narrow partial dispatch");
             require(e.attend_c1_selected_mla(base, stride, layer, rows, st) == KIMI_FAST_OK, "owner partials");

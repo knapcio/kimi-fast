@@ -4001,7 +4001,7 @@ static bool t10_kda_call(const kimi::LoadedLayer& l1, const T10KdaInputs& in, T1
         in.q + o, in.k + o, in.v + o, in.g + o, in.fb + o, in.b + size_t(r0) * 16u,
         l1.conv_q, l1.conv_k, l1.conv_v, l1.dt_bias, l1.a_log, l1.o_norm,
         run.hist, run.hist + 3u * 2048u, run.hist + 6u * 2048u, run.state,
-        run.out + o, run.fq + o, run.fs + size_t(r0) * 64u, rows, sc, stream, inter48, ck
+        run.out + o, run.fq + o, run.fs + size_t(r0) * 64u, rows, sc, stream, inter48, ck, 0u
 #if KIMI_PREFILL_KDA_L2
         , range
 #endif

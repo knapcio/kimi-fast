@@ -55,6 +55,9 @@ struct PrefixNode {
     uint32_t tokens[SCHED_PAGE_TOKENS] = {};
     uint32_t kv_phys_page = SCHED_INVALID_SLOT;
     uint32_t kda_ckpt_slot = SCHED_INVALID_SLOT;
+#if KIMI_PARTIAL_TIP_CACHE
+    bool tip_derived = false;  // This execution resumed inside a KV page. RAM-only lineage.
+#endif
     uint32_t pin_count = 0;      // Live sequences holding this block or descendants
     uint64_t lru_tick = 0;
     uint64_t last_use_epoch = 0; // Highest GPU epoch that may still read kv_phys_page / kda_ckpt_slot
@@ -91,7 +94,32 @@ struct KdaReclaimScan {
     }
 };
 
+#if KIMI_PARTIAL_TIP_CACHE
+struct PartialTip {
+    uint64_t parent = 0;
+    uint64_t ready_epoch = 0;
+    uint64_t tick = 0;
+    uint32_t blocks = 0;
+    uint32_t length = 0;  // zero marks an empty entry
+    uint32_t tokens[SCHED_PAGE_TOKENS - 1u]{};
+    uint32_t page = SCHED_INVALID_SLOT;
+    uint32_t slot = SCHED_INVALID_SLOT;
+};
+#endif
+
+struct PinVisit {
+    const PrefixNode* node;
+    uint32_t remaining;
+    uint32_t pins;
+};
+
 struct PrefixTreeCache {
+#if KIMI_PARTIAL_TIP_CACHE
+    PartialTip tips[4]{};
+#endif
+    // Admission scratch, sized at initialization for a full radix tree.
+    std::vector<uint8_t> known_pins;
+    std::vector<PinVisit> pin_visits;
     uint64_t next_node_id = 1;
     uint64_t tick = 0;
     uint64_t last_thinned_node_id = 0;
@@ -271,7 +299,7 @@ struct KvPagePool {
         }
     }
 
-    // Immediate release ONLY for never-launched rollback pages (never exposed to any GPU kernel!).
+    // Immediate release for rollback or a cache page whose GPU uses have completed.
     void release_immediate(uint32_t page, bool from_prefix = false) {
         uint32_t p = index(page);
         if (p >= total_pages || refcount[p] == 0u) return;
@@ -370,7 +398,7 @@ struct KdaSlabPool {
         if (as_prefix) in_prefix_cache[s] = 1u;
     }
 
-    // Immediate release ONLY for never-launched rollback slots.
+    // Immediate release for rollback or a cache slot whose GPU uses have completed.
     void release_immediate(uint32_t s, bool from_prefix = false) {
         if (s >= total_slots || refcount[s] == 0u) return;
         if (from_prefix) in_prefix_cache[s] = 0u;
@@ -430,6 +458,9 @@ struct SequenceState {
     std::vector<uint32_t> tokens;      // Full token history (prompt + generated)
     uint32_t prompt_len = 0;
     uint32_t prefill_done = 0;
+#if KIMI_COALESCE_COLD_PREFIX
+    uint32_t cold_boundary = 0;  // next requested interior snapshot
+#endif
     uint32_t committed_pos = 0;
     uint32_t max_new_tokens = 0;
     uint32_t generated_tokens = 0;
@@ -464,6 +495,9 @@ struct SequenceState {
     uint32_t prefix_cached_blocks = 0;  // Number of 256-token blocks already registered/pinned in prefix cache
     // Sticky until release: no further prefix-cache (RAM radix / NVMe) publication of this sequence's KV pages or
     // KDA checkpoints (sched_v7_seq_disable_prefix_publish; --turbo Foveated-EDV draft rows committed).
+#if KIMI_PARTIAL_TIP_CACHE
+    bool tip_derived = false;  // This execution resumed inside a KV page. RAM-only lineage.
+#endif
     bool no_prefix_publish = false;
     std::vector<uint64_t> pinned_prefix_nodes;
 
@@ -475,15 +509,46 @@ struct SequenceState {
     uint64_t retire_epoch = 0ull;
 };
 
-// Head pages among the sequence's logical pages [first, first + count) that it takes from the replicated pool.
+// Head-page demand for a logical range or a batch of ranges.
+#if KIMI_REPL_HEAD_DEMOTE
+struct HeadDemand {
+    uint32_t replicas;
+    uint32_t strict[kHeadPages]{};
+    HeadDemand(uint32_t n = 0u) : replicas(n) {}
+    HeadDemand& operator+=(const HeadDemand& rhs) {
+        replicas += rhs.replicas;
+        for (uint32_t i = 0; i < kHeadPages; ++i) strict[i] += rhs.strict[i];
+        return *this;
+    }
+    uint32_t deficient_owner(const KvPagePool& pool) const {
+        for (uint32_t r = 0; r < std::min(pool.world_size, kHeadPages); ++r) {
+            uint32_t need = strict[r];
+            for (uint32_t lp = r + pool.world_size; lp < kHeadPages; lp += pool.world_size) need += strict[lp];
+            if (need > pool.free_count_for_owner(r)) return r;
+        }
+        return SCHED_INVALID_SLOT;
+    }
+};
+inline HeadDemand repl_head_pages(const SequenceState& seq, uint32_t first, uint32_t count) {
+    const uint32_t n = KvPagePool::head_pages(first, count);
+    HeadDemand demand(seq.sharded_heads ? 0u : n);
+    if (seq.sharded_heads) {
+        for (uint32_t i = 0; i < n; ++i) demand.strict[first + i] = 1u;
+    }
+    return demand;
+}
+#else
+using HeadDemand = uint32_t;
 inline uint32_t repl_head_pages(const SequenceState& seq, uint32_t first, uint32_t count) {
     return seq.sharded_heads ? 0u : KvPagePool::head_pages(first, count);
 }
 
+#endif
+
 // Allocates the page for logical page `lp` of `seq`: a sharded_heads sequence's head pages from the owner buckets.
 inline uint32_t alloc_seq_page(KvPagePool& pool, const SequenceState& seq, uint32_t lp) {
     if (!seq.sharded_heads || lp >= kHeadPages) return pool.alloc_page_for_logical(lp);
-    const uint32_t p = pool.alloc_page_for_owner(lp);
+    const uint32_t p = pool.alloc_page_for_owner(lp, KIMI_REPL_HEAD_DEMOTE != 0);
     if (p != SCHED_INVALID_SLOT && pool.total_pages > pool.sharded_pages) ++pool.head_long_prompt;
     return p;
 }
@@ -555,6 +620,9 @@ bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id);
 // An unpinned leaf with no GPU use after `safe_ep` whose KV page is replicated and referenced by the cache alone, so
 // its eviction returns that page to the replicated pool at once.
 bool prefix_cache_repl_leaf_evictable(const SchedEngine* eng, const PrefixNode* nd, uint64_t safe_ep);
+#if KIMI_REPL_HEAD_DEMOTE
+bool evict_for_sharded_page(SchedEngine* eng, uint32_t owner);
+#endif
 // Evicts eligible leaves (prefix_cache_repl_leaf_evictable) oldest first (lru_tick, then node id) until `want_free`
 // replicated pages are free or none is left, and returns how many it evicted. A leaf holding a sharded page is never
 // taken, so a cached prefix longer than the 8 head pages keeps its head pages (they are interior nodes) until its
@@ -598,6 +666,19 @@ struct SchedEngine {
     // the slot sched_v7_seq_create picks, so creating a sequence does not allocate for its prompt.
     std::vector<uint32_t> prompt_stage;
 
+#if KIMI_REPL_HEAD_DEMOTE
+    struct Demotion {
+        uint64_t node = 0;
+        uint32_t logical = 0;
+        uint32_t destination = SCHED_INVALID_SLOT;
+    };
+    std::vector<Demotion> demotions;  // Indexed by replica slot, sized at initialization.
+    bool has_marked_heads = false;
+    void mark_long_heads(const kimi::sched::SequenceState& seq);
+    void demote_reclaimed_heads();
+    bool copy_head_page(uint32_t src, uint32_t dst);
+#endif
+
     // Real GPU slabs (allocated when cfg.allocate_gpu_slabs != 0, matching physical_plan!)
     uint32_t         gpu_kv_pages_allocated = 0;
     float*           d_kda_state_slab = nullptr;   // [kda_slab_slots, num_kda_layers, 16, 128, 128]
@@ -620,7 +701,7 @@ struct SchedEngine {
         return replicas * physical_plan.local_total_page_bytes + (kv_pool.used_pages - replicas) * kv_page_bytes;
     }
 
-    bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages = 0u);
+    bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand = 0u);
     // The admission inequality as it stands, without reclaiming or evicting anything.
-    bool admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, uint32_t head_pages = 0u) const;
+    bool admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand = 0u) const;
 };
