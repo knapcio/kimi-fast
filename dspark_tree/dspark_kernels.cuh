@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "kimi_dspark_tree.h"
+#include "../include/kimi_w6a8_reg80.cuh"
 
 namespace kimi::dspark {
 
@@ -34,6 +35,11 @@ void launch_dspark_taps5_quant(
     uint32_t tap_col_offset,
     uint32_t total_k,
     cudaStream_t stream);
+
+#if KIMI_W6A8_REG80
+void launch_dspark_w6_reference(const uint8_t* xq, const uint8_t* xs, const Mxfp8Seg* segs, uint32_t num_segs,
+                                uint32_t M, uint32_t K, cudaStream_t stream, const uint32_t* M_dev = nullptr);
+#endif
 
 // 2. Standalone BF16 -> MXFP8 act_quant for arbitrary [M, K] (K multiple of 32)
 void launch_dspark_act_quant(

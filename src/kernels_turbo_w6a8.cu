@@ -131,6 +131,13 @@ struct W6SegPack {
     uint32_t num;
 };
 
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+__device__ W6CheckCounts w6_counts;
+
+template <int MT, int WN, int WK, int KU, int TILES, W6Store Store>
+__device__ __forceinline__ void w6_body(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+    W6SegPack segs, uint32_t K, const KimiStepState* __restrict__ d_state, uint32_t explicit_m, uint16_t* ref)
+#else
 template <int MT, int WN, int WK, int KU, int OCC, int TILES>
 __global__ __launch_bounds__(WN * WK * 32, (TILES > 1 && OCC > 2) ? 2 : OCC)
 void kimi_w6a8_gemv_kernel(
@@ -140,6 +147,7 @@ void kimi_w6a8_gemv_kernel(
     uint32_t K,
     const KimiStepState* __restrict__ d_state,
     uint32_t explicit_m)
+#endif
 {
     constexpr int ROWS_CTA = WN * 8 * MT;
     constexpr uint32_t MAX_ROWS = 16u * TILES;
@@ -257,6 +265,17 @@ void kimi_w6a8_gemv_kernel(
         }
     };
 
+#if KIMI_W6A8_REG80
+    // The 512-thread, two-CTA budget is only 64 registers. Consume one packed
+    // tile before loading its successor to keep the second bank out of the loop.
+    if constexpr (WK == 16 && KU == 1 && TILES == 1) {
+#pragma unroll 1
+        for (uint32_t p = p0; p < p1; ++p) {
+            load_w(la, ha, p);
+            compute(la, ha, p);
+        }
+    } else
+#endif
     if (p0 < p1) {
         load_w(la, ha, p0);
         uint32_t p = p0;
@@ -296,12 +315,47 @@ void kimi_w6a8_gemv_kernel(
             float sum = sm_red[0][r][lc];
 #pragma unroll
             for (int k = 1; k < WK; k++) sum += sm_red[k][r][lc];
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+            w6_store<Store>(w6_counts, ref, idx, Y + uint64_t(r) * N + col, __float2bfloat16_rn(sum));
+#else
             Y[uint64_t(r) * N + col] = __float2bfloat16_rn(sum);
+#endif
         }
     }
 }
 
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+template <int MT, int WN, int WK, int KU, int OCC, int TILES>
+__global__ __launch_bounds__(WN * WK * 32, (TILES > 1 && OCC > 2) ? 2 : OCC)
+void kimi_w6a8_gemv_kernel(
+    const uint8_t* __restrict__ xq,
+    const uint8_t* __restrict__ xs,
+    W6SegPack segs,
+    uint32_t K,
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m)
+{
+    w6_body<MT, WN, WK, KU, TILES, W6Store::output>(xq, xs, segs, K, d_state, explicit_m, nullptr);
+}
+#endif
+
+#if KIMI_W6A8_REG80
+#if KIMI_W6A8_REG80_CHECK
+template <int MT, int WN, int WK, int KU>
+__global__ __launch_bounds__(WN * WK * 32)
+void w6_checked(const uint8_t* xq, const uint8_t* xs, W6SegPack sp, uint32_t K,
+                const KimiStepState* state, uint32_t m) {
+    __shared__ uint16_t ref[16 * WN * 8 * MT];
+    w6_body<MT, WN, WK, KU, 1, W6Store::reference>(xq, xs, sp, K, state, m, ref);
+    __syncthreads();
+    w6_body<MT, WN, WK, 1, 1, W6Store::compare>(xq, xs, sp, K, state, m, ref);
+}
+#endif
+
+template <int MT, int WN, int WK, int KU, int OCC, bool Original = false>
+#else
 template <int MT, int WN, int WK, int KU, int OCC>
+#endif
 cudaError_t launch_w6a8_chunk(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
                               uint32_t K, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
 {
@@ -337,6 +391,17 @@ cudaError_t launch_w6a8_chunk(const uint8_t* xq, const uint8_t* xs, const W6Seg*
         kimi_w6a8_gemv_kernel<MT, WN, WK, KU_4, OCC, 4><<<grid, block, 0, stream>>>(xq, xs, sp, K, nullptr, explicit_m);
         break;
     default:
+#if KIMI_W6A8_REG80
+        if constexpr (!Original) {
+#if KIMI_W6A8_REG80_CHECK
+            w6_checked<MT, WN, WK, KU><<<grid, block, 0, stream>>>(xq, xs, sp, K, d_state, explicit_m);
+#else
+            kimi_w6a8_gemv_kernel<MT, WN, WK, 1, w6_reg80_min_blocks(WN * WK * 32), 1>
+                <<<grid, block, 0, stream>>>(xq, xs, sp, K, d_state, explicit_m);
+#endif
+            break;
+        }
+#endif
         kimi_w6a8_gemv_kernel<MT, WN, WK, KU, OCC, 1><<<grid, block, 0, stream>>>(xq, xs, sp, K, d_state, explicit_m);
         break;
     }
@@ -349,17 +414,27 @@ struct W6Cfg {
     const char* name;
     W6ChunkFn   fn;
     int         wk;
+#if KIMI_W6A8_REG80
+    W6ChunkFn reference;
+#endif
 };
+#if KIMI_W6A8_REG80
+#define W6_CFG(name, wn, wk, ku, occ) {name, &launch_w6a8_chunk<1, wn, wk, ku, occ>, wk, \
+    &launch_w6a8_chunk<1, wn, wk, ku, occ, true>}
+#else
+#define W6_CFG(name, wn, wk, ku, occ) {name, &launch_w6a8_chunk<1, wn, wk, ku, occ>, wk}
+#endif
 // The WK=4 entries share the MXFP8 kernel's split-K order (its large-shape <1,2,4,4,2> and small-N <1,1,4,2,4>
 // dispatches) and are 0-ULP parity references against the MXFP8 GEMV on the expanded weights.
 const W6Cfg kW6Cfgs[] = {
-    {"MT1_WN1_WK8_KU2_OCC2",  &launch_w6a8_chunk<1, 1, 8, 2, 2>,  8},
-    {"MT1_WN1_WK8_KU4_OCC2",  &launch_w6a8_chunk<1, 1, 8, 4, 2>,  8},
-    {"MT1_WN1_WK16_KU2_OCC1", &launch_w6a8_chunk<1, 1, 16, 2, 1>, 16},
-    {"MT1_WN2_WK4_KU4_OCC2",  &launch_w6a8_chunk<1, 2, 4, 4, 2>,  4},
-    {"MT1_WN1_WK4_KU2_OCC4",  &launch_w6a8_chunk<1, 1, 4, 2, 4>,  4},
-    {"MT1_WN1_WK4_KU4_OCC4",  &launch_w6a8_chunk<1, 1, 4, 4, 4>,  4},
+    W6_CFG("MT1_WN1_WK8_KU2_OCC2",  1,  8, 2, 2),
+    W6_CFG("MT1_WN1_WK8_KU4_OCC2",  1,  8, 4, 2),
+    W6_CFG("MT1_WN1_WK16_KU2_OCC1", 1, 16, 2, 1),
+    W6_CFG("MT1_WN2_WK4_KU4_OCC2",  2,  4, 4, 2),
+    W6_CFG("MT1_WN1_WK4_KU2_OCC4",  1,  4, 2, 4),
+    W6_CFG("MT1_WN1_WK4_KU4_OCC4",  1,  4, 4, 4),
 };
+#undef W6_CFG
 constexpr int kNumW6Cfgs = int(sizeof(kW6Cfgs) / sizeof(kW6Cfgs[0]));
 
 // Tuned on GB10 with cold L2 (bench/test_turbo_w6a8 on rank2.kimi, results/turbo_w6a8/):
@@ -410,6 +485,17 @@ bool launch_turbo_expand_w6_to_l1(const uint8_t* w6, uint8_t* w8, uint32_t N, ui
     turbo_expand_w6_to_l1_kernel<<<uint32_t(blocks), 256, 0, stream>>>(w6, w8, total);
     return cudaGetLastError() == cudaSuccess;
 }
+
+#if KIMI_W6A8_REG80
+cudaError_t turbo_w6_reference_chunk(const uint8_t* xq, const uint8_t* xs, const W6Seg* segs, uint32_t num_segs,
+                                     uint32_t K, const KimiStepState* state, uint32_t m, cudaStream_t stream, int cfg) {
+    if (cfg < 0 || cfg >= kNumW6Cfgs || num_segs == 0 || num_segs > 8) return cudaErrorInvalidValue;
+    return kW6Cfgs[cfg].reference(xq, xs, segs, num_segs, K, state, m, stream);
+}
+#if KIMI_W6A8_REG80_CHECK
+cudaError_t turbo_w6_check_counts(W6CheckCounts* h) { return cudaMemcpyFromSymbol(h, w6_counts, sizeof(*h)); }
+#endif
+#endif
 
 int turbo_w6a8_gemv_num_cfgs() { return kNumW6Cfgs; }
 

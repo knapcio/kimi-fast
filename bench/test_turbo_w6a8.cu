@@ -41,6 +41,10 @@
 #include "kimi_loader.h"
 #include "kimi_turbo.cuh"
 #include "kimi_turbo_w6a8.cuh"
+#if KIMI_W6A8_REG80
+#include <cuda.h>
+#include "dspark_kernels.cuh"
+#endif
 #ifdef KIMI_HAS_PREFILL_V7  // built with KIMI_PREFILL_V7=1 (Makefile default)
 #include "dense_mxfp8_v7.cuh"
 #endif
@@ -629,10 +633,10 @@ struct Timer {
     }
     // `launch` returns false when it did not enqueue its kernel; then (or on any CUDA error) the timing is
     // reported as a failure and -1 is returned instead of a time for work that never ran.
-    template <typename F>
+    template <int Warmups = 2, typename F>
     double median_us(cudaStream_t st, int iters, const std::string& what, F&& launch) {
         std::vector<double> t;
-        for (int i = 0; i < iters + 2; i++) {
+        for (int i = 0; i < iters + Warmups; i++) {
             l2_flush_read_kernel<<<192, 512, 0, st>>>(reinterpret_cast<const uint4*>(flush), flush_bytes / 16u, sink);
             if (!launched(true, "L2 flush launch", what)) return -1.0;
             CK(cudaEventRecord(e0, st));
@@ -645,7 +649,7 @@ struct Timer {
             CK(cudaEventSynchronize(e1));
             float ms = 0.f;
             CK(cudaEventElapsedTime(&ms, e0, e1));
-            if (i >= 2) t.push_back(double(ms) * 1000.0);
+            if (i >= Warmups) t.push_back(double(ms) * 1000.0);
         }
         std::sort(t.begin(), t.end());
         return t[t.size() / 2];
@@ -1279,6 +1283,238 @@ void full_pack(const PackFile& pf, cudaStream_t st) {
     cudaEventDestroy(e2);
 }
 
+#if KIMI_W6A8_REG80
+struct RegShape {
+    const char* name;
+    uint32_t K;
+    std::vector<uint32_t> cols;
+    bool draft = false;
+    bool residual = false;
+};
+
+// Every packed W6 bit pattern is a legal weight. Keep the UE8M0 scales close to one.
+__global__ void fill_reg_weights(uint8_t* p, size_t count, bool scales) {
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        uint32_t v = uint32_t(i) + 0x9e3779b9u;
+        v = (v ^ (v >> 16)) * 0x85ebca6bu;
+        v = (v ^ (v >> 13)) * 0xc2b2ae35u;
+        v ^= v >> 16;
+        p[i] = scales ? uint8_t(124u + (v & 7u)) : uint8_t(v);
+    }
+}
+
+struct RegBuffers {
+    static constexpr uint32_t rows = 65;  // includes a trailing canary row after the widest launch
+    uint8_t *weights, *scales;
+    __nv_bfloat16* out[2];
+    KimiStepState* state;
+    Acts a;
+    uint32_t cols = 0;
+    explicit RegBuffers(const RegShape& s) {
+        for (auto n : s.cols) cols += n;
+        size_t nk = size_t(cols) * s.K;
+        CK(cudaMalloc(&weights, nk * 3 / 4));
+        CK(cudaMalloc(&scales, nk / 32));
+        fill_reg_weights<<<256, 256, 0, g_st>>>(weights, nk * 3 / 4, false);
+        CK(cudaGetLastError());
+        fill_reg_weights<<<256, 256, 0, g_st>>>(scales, nk / 32, true);
+        CK(cudaGetLastError());
+        for (auto& y : out) CK(cudaMalloc(&y, size_t(cols) * rows * sizeof(*y)));
+        CK(cudaMalloc(&state, sizeof(*state)));
+        a = make_acts(rows - 1, s.K, 0x287a32u, g_st);
+    }
+    ~RegBuffers() {
+        for (auto y : out) CK(cudaFree(y));
+        CK(cudaFree(a.xq));
+        CK(cudaFree(a.xs));
+        CK(cudaFree(state));
+        CK(cudaFree(weights));
+        CK(cudaFree(scales));
+    }
+};
+
+bool reg_launch(const RegShape& s, const RegBuffers& b, uint32_t width, int cfg, bool reference, bool dynamic) {
+    W6Seg turbo[8]{};
+    dspark::Mxfp8Seg draft[3]{};
+    const uint32_t count = uint32_t(s.cols.size());
+    size_t col = 0;
+    for (uint32_t j = 0; j < count; ++j) {
+        const size_t nk = col * s.K;
+        turbo[j] = {b.weights + nk * 3 / 4, b.scales + nk / 32, b.out[reference ? 0 : 1] + col * b.rows, s.cols[j]};
+        if (s.draft) draft[j] = {turbo[j].w6, turbo[j].s6, turbo[j].out, s.cols[j], uint32_t(s.residual)};
+        col += s.cols[j];
+    }
+    const KimiStepState* state = dynamic ? b.state : nullptr;
+    if (s.draft) {
+        auto fn = reference ? dspark::launch_dspark_w6_reference : dspark::launch_dspark_w6a8_gemv;
+        fn(b.a.xq, b.a.xs, draft, count, width, s.K, g_st, state ? &state->active_rows : nullptr);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (reference) {
+        if (cfg < 0) cfg = turbo_w6a8_gemv_default_cfg(b.cols, s.K, width);
+        return turbo_w6_reference_chunk(b.a.xq, b.a.xs, turbo, count, s.K, state, width, g_st, cfg) == cudaSuccess;
+    }
+    return launch_w6a8_gemv_multi(b.a.xq, b.a.xs, turbo, count, s.K, state, width, g_st, cfg);
+}
+
+void reg_driver_check(CUresult rc) {
+    if (rc == CUDA_SUCCESS) return;
+    const char* message = nullptr;
+    cuGetErrorString(rc, &message);
+    std::fprintf(stderr, "[reg80] graph inspection failed (%d): %s\n", int(rc), message ? message : "unknown error");
+    std::exit(2);
+}
+
+struct RegResources { int threads, regs, blocks, shared, local; };
+
+RegResources reg_resources(cudaGraph_t graph) {
+    size_t count = 0;
+    reg_driver_check(cuGraphGetNodes(graph, nullptr, &count));
+    if (!count) {
+        std::fprintf(stderr, "[reg80] GEMV capture has no nodes\n");
+        std::exit(1);
+    }
+    std::vector<CUgraphNode> nodes(count);
+    reg_driver_check(cuGraphGetNodes(graph, nodes.data(), &count));
+    CUfunction kernel = nullptr;
+    RegResources r{};
+    unsigned dynamic_bytes = 0;
+    // Wide DSpark emits several 16-row chunks, all with the same kernel and block geometry.
+    for (auto node : nodes) {
+        CUDA_KERNEL_NODE_PARAMS p{};
+        reg_driver_check(cuGraphKernelNodeGetParams(node, &p));
+        CUfunction func = p.func;
+        if (!func) reg_driver_check(cuKernelGetFunction(&func, p.kern));
+        const int threads = int(p.blockDimX * p.blockDimY * p.blockDimZ);
+        if (kernel && (func != kernel || threads != r.threads || dynamic_bytes != p.sharedMemBytes)) {
+            std::fprintf(stderr, "[reg80] inconsistent kernels across GEMV chunks\n");
+            std::exit(1);
+        }
+        kernel = func;
+        r.threads = threads;
+        dynamic_bytes = p.sharedMemBytes;
+    }
+    reg_driver_check(cuFuncGetAttribute(&r.regs, CU_FUNC_ATTRIBUTE_NUM_REGS, kernel));
+    reg_driver_check(cuFuncGetAttribute(&r.shared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernel));
+    reg_driver_check(cuFuncGetAttribute(&r.local, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel));
+    reg_driver_check(cuOccupancyMaxActiveBlocksPerMultiprocessor(&r.blocks, kernel, r.threads, dynamic_bytes));
+    return r;
+}
+
+struct RegGraph {
+    cudaGraphExec_t exec{};
+    RegResources resources{};
+    RegGraph(const RegShape& s, const RegBuffers& b, uint32_t width, int cfg, bool reference, bool dynamic) {
+        CK(cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal));
+        const bool ok = reg_launch(s, b, width, cfg, reference, dynamic);
+        cudaGraph_t graph{};
+        CK(cudaStreamEndCapture(g_st, &graph));
+        if (!launched(ok, "capture W6 GEMV", s.name)) std::exit(1);
+        resources = reg_resources(graph);
+        CK(cudaGraphInstantiate(&exec, graph, 0));
+        CK(cudaGraphDestroy(graph));
+    }
+    ~RegGraph() { CK(cudaGraphExecDestroy(exec)); }
+    bool replay() const { return cudaGraphLaunch(exec, g_st) == cudaSuccess; }
+};
+
+struct RegComparison { size_t bad_bytes = 0; bool stores_ok = true; };
+
+struct RegPair {
+    RegGraph old, now;
+    RegPair(const RegShape& s, const RegBuffers& b, uint32_t width, int cfg, bool dynamic)
+        : old(s, b, width, cfg, true, dynamic), now(s, b, width, cfg, false, dynamic) {}
+
+    void compare(const RegShape& s, const RegBuffers& b, uint32_t m, RegComparison& diff) const {
+        const size_t bytes = size_t(b.cols) * b.rows * sizeof(__nv_bfloat16);
+        CK(cudaMemsetAsync(b.out[0], 0x3f, bytes, g_st));
+        CK(cudaMemsetAsync(b.out[1], s.residual ? 0x3f : 0x51, bytes, g_st));
+        if (!launched(old.replay(), "original W6 replay", s.name) ||
+            !launched(now.replay(), "reg80 W6 replay", s.name)) std::exit(1);
+        const auto ref = dev_download(reinterpret_cast<const uint8_t*>(b.out[0]), bytes);
+        const auto out = dev_download(reinterpret_cast<const uint8_t*>(b.out[1]), bytes);
+        size_t off = 0;
+        for (auto n : s.cols) {
+            const size_t active = size_t(m) * n * 2, capacity = size_t(b.rows) * n * 2;
+            if (s.residual && std::all_of(out.begin() + off, out.begin() + off + active,
+                                         [](uint8_t v) { return v == 0x3f; })) diff.stores_ok = false;
+            for (size_t i = 0; i < active; ++i) diff.bad_bytes += ref[off + i] != out[off + i];
+            for (size_t i = active; i < capacity; ++i)
+                diff.bad_bytes += ref[off + i] != 0x3f || out[off + i] != (s.residual ? 0x3f : 0x51);
+            off += capacity;
+        }
+    }
+};
+
+void reg_row(const RegShape& s, RegBuffers& b, Timer& tm, uint32_t m, int cfg, const RegPair* dynamic) {
+    RegPair fixed(s, b, m, cfg, false);
+    RegComparison diff;
+    fixed.compare(s, b, m, diff);
+    if (dynamic) {
+        KimiStepState state{};
+        state.active_rows = m;
+        CK(cudaMemcpyAsync(b.state, &state, sizeof(state), cudaMemcpyHostToDevice, g_st));
+        dynamic->compare(s, b, m, diff);
+    }
+    const RegPair& timed = dynamic && !s.draft ? *dynamic : fixed;
+    const auto& before = timed.old.resources;
+    const auto& after = timed.now.resources;
+    const double t0 = tm.median_us<3>(g_st, 15, s.name, [&] { return timed.old.replay(); });
+    const double t1 = tm.median_us<3>(g_st, 15, s.name, [&] { return timed.now.replay(); });
+    const bool check_budget = (s.draft || m <= 16) && !KIMI_W6A8_REG80_CHECK;
+    const int goal = after.threads == 512 ? 2 : 768 / after.threads;
+    const bool ok = !diff.bad_bytes && diff.stores_ok && (!check_budget || (after.regs <= 80 && after.blocks >= goal))
+                    && t0 > 0 && t1 > 0;
+    if (!s.draft && cfg < 0) cfg = turbo_w6a8_gemv_default_cfg(b.cols, s.K, dynamic ? KIMI_MAX_DECODE_M : m);
+    std::printf("[reg80] %s %-18s M=%u N=%u K=%u cfg=%d threads=%d bad_bytes=%zu stores_ok=%d regs=%d/%d "
+                "blocks_per_sm=%d/%d smem_B=%d/%d local_B=%d/%d median_us=%.2f/%.2f\n",
+                ok ? "PASS" : "FAIL", s.name, m, b.cols, s.K, cfg, after.threads, diff.bad_bytes, int(diff.stores_ok),
+                before.regs, after.regs, before.blocks, after.blocks, before.shared, after.shared, before.local,
+                after.local, t0, t1);
+    if (!ok) ++g_fail;
+}
+
+void run_reg80() {
+#if KIMI_W6A8_REG80_CHECK
+    std::puts("[reg80] CHECK timing includes the reference replay and device counters");
+#endif
+    const RegShape shapes[] = {
+        {"draft-qkv", 7168, {1152, 192, 192}, true}, {"draft-qkv", 7168, {768, 128, 128}, true},
+        {"draft-kv", 7168, {192, 192}, true}, {"draft-kv", 7168, {128, 128}, true},
+        {"draft-o", 1152, {7168}, true}, {"draft-o", 768, {7168}, true},
+        {"draft-gate-up", 7168, {2432, 2432}, true}, {"draft-gate-up", 7168, {2304, 2304}, true},
+        {"draft-down", 2432, {7168}, true}, {"draft-down", 2304, {7168}, true},
+        {"draft-residual", 1152, {7168}, true, true},
+        {"turbo-qkvg", 7168, {2048, 2048, 2048, 2048}}, {"turbo-o", 2048, {7168}}, {"turbo-mla-in", 7168, {1536, 576, 2048}},
+        {"turbo-q", 1536, {3072, 4096}}, {"turbo-q-b", 1536, {3072}}, {"turbo-kv-b", 512, {4096}},
+        {"turbo-dense-gate/up", 7168, {5632}}, {"turbo-dense-gate-up", 7168, {5632, 5632}}, {"turbo-dense-down", 5632, {7168}},
+        {"turbo-down", 7168, {608}}, {"turbo-down", 7168, {576}}, {"turbo-up", 3584, {1184}}, {"turbo-up", 3584, {1216}},
+        {"turbo-head", 7168, {27312}}, {"turbo-head", 7168, {27296}}, {"split-k-tail", 704, {8, 24}}
+    };
+    Timer tm;
+    for (const auto& s : shapes) {
+        RegBuffers b(s);
+        if (!b.a.ok) continue;
+        RegPair dynamic(s, b, KIMI_MAX_DECODE_M, -1, true);
+        for (uint32_t m = 1; m <= KIMI_MAX_DECODE_M; ++m) reg_row(s, b, tm, m, -1, &dynamic);
+        for (uint32_t m : {17u, 32u, 33u, 48u, 49u, 64u}) reg_row(s, b, tm, m, -1, nullptr);
+        if (s.K == 704) {
+            for (int cfg = 0; cfg < turbo_w6a8_gemv_num_cfgs(); ++cfg) {
+                RegPair split(s, b, KIMI_MAX_DECODE_M, cfg, true);
+                reg_row(s, b, tm, 11, cfg, &split);
+            }
+        }
+    }
+#if KIMI_W6A8_REG80_CHECK
+    W6CheckCounts draft{}, turbo{};
+    CK(dspark::draft_w6_check_counts(&draft));
+    CK(turbo_w6_check_counts(&turbo));
+    check(draft.outputs && !draft.mismatches, "DSpark runtime BF16 check", "");
+    check(turbo.outputs && !turbo.mismatches, "turbo runtime BF16 check", "");
+#endif
+}
+#endif
+
 void print_summary(const std::vector<Summary>& v) {
     std::printf("\n=== summary (cold L2, default configs; accuracy vs MXFP8) ===\n");
     std::printf("  %-16s %13s %21s %21s | %-28s %-28s %s\n", "tensor", "shape", "W6 w rel_L2 / cos",
@@ -1299,6 +1535,14 @@ void print_summary(const std::vector<Summary>& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if KIMI_W6A8_REG80
+    if (argc == 2 && std::strcmp(argv[1], "--reg80") == 0) {
+        CK(cudaStreamCreateWithFlags(&g_st, cudaStreamNonBlocking));
+        run_reg80();
+        CK(cudaStreamDestroy(g_st));
+        return g_fail ? 1 : 0;
+    }
+#endif
     std::string pack;
     int iters = 20;
     bool full = false;

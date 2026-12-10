@@ -81,10 +81,33 @@ KimiFastStatus KimiEngine::shortlist_check_report(bool release) {
 }
 #endif
 
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+bool KimiEngine::w6_check_report(bool release) {
+    if (!release && ++w6_check_steps != 1 && w6_check_steps % 64 != 0) return true;
+    W6CheckCounts draft{}, turbo{};
+    auto rc = cudaStreamSynchronize(stream_main);
+    if (rc == cudaSuccess && stream_side) rc = cudaStreamSynchronize(stream_side);
+    if (rc == cudaSuccess) rc = ::kimi::dspark::draft_w6_check_counts(&draft);
+    if (rc == cudaSuccess) rc = turbo_w6_check_counts(&turbo);
+    if (rc != cudaSuccess) {
+        std::fprintf(stderr, "[w6a8-check] r%u counters unavailable: %s\n", cfg.rank, cudaGetErrorString(rc));
+        return false;
+    }
+    if (cfg.rank != 0u && !draft.mismatches && !turbo.mismatches) return true;
+    std::fprintf(stderr, "[w6a8-check] r%u %s steps=%llu draft_outputs=%llu draft_mismatches=%llu "
+                 "turbo_outputs=%llu turbo_mismatches=%llu\n", cfg.rank, release ? "release" : "step",
+                 (unsigned long long)w6_check_steps, draft.outputs, draft.mismatches, turbo.outputs, turbo.mismatches);
+    return true;
+}
+#endif
+
 KimiEngine::~KimiEngine() {
     if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
     if (stream_main) cudaStreamSynchronize(stream_main);
     if (stream_side) cudaStreamSynchronize(stream_side);
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+    if (stream_main) w6_check_report(true);
+#endif
 #if KIMI_UU_OVERLAP_PROBE
     uu_overlap_probe_shutdown(cfg.rank);
 #endif
@@ -6877,6 +6900,9 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+    if (!eng->w6_check_report(true)) return KIMI_BATCH_ERR_CUDA;
+#endif
 #if KIMI_MOE_DOWN_PIPELINED_CHECK
     if (!eng->report_pipeline(true))
         return KIMI_BATCH_ERR_CUDA;
@@ -7086,6 +7112,10 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     KimiFastStatus rc = run_verify_ares_checked<true>(eng, [&] { return exec_verify_local(
         eng, host_state, out_accepted_tokens, out_num_accepted, &draft_ms,
         nullptr, nullptr, true, false, nullptr, 0u, nullptr, eng->single_top_logprobs); }, true);
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+    if (rc == KIMI_FAST_OK && !eng->w6_check_report(false))
+        return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
+#endif
     if (eng->timing_on && eng->cfg.rank == 0 && rc == KIMI_FAST_OK) {
         auto t2 = std::chrono::steady_clock::now();
         float gpu_ms = 0.0f;
@@ -7296,6 +7326,10 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                 return exec_verify_local(eng, &s, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          true, false, nullptr, 0u, nullptr, eng->single_top_logprobs);
             }, true);
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+            if (vrc == KIMI_FAST_OK && !eng->w6_check_report(false))
+                return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
+#endif
             if (vrc != KIMI_FAST_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_VERIFY failed: vrc=%d (rows=%u kv_len=%u)\n",
                              eng->cfg.rank, int(vrc), s.active_rows, s.kv_len);
@@ -7373,6 +7407,10 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             int32_t brc = step_status_after_fault(eng, exec_batch_step_local(eng, sids, n_act, nullptr));
 #if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
             if (brc == KIMI_BATCH_OK && eng->decode_check_report("step", false) != KIMI_FAST_OK) brc = KIMI_BATCH_ERR_CUDA;
+#endif
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+            if (brc == KIMI_BATCH_OK && !eng->w6_check_report(false))
+                return single_stream_exception_status(h, KIMI_FAST_ERR_CUDA);
 #endif
             if (brc != KIMI_BATCH_OK && brc != KIMI_BATCH_ERR_ADMISSION) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_BATCH_STEP failed: brc=%d (n_act=%u s0=%u cuda=%s)\n",
@@ -7552,6 +7590,10 @@ int32_t kimi_fast_batch_step_wide(
     int32_t rc = step_status_after_fault(eng, exec_batch_step_local(eng, active_seqs, n_active, out_results));
 #if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
     if (rc == KIMI_BATCH_OK && eng->decode_check_report("step", false) != KIMI_FAST_OK) rc = KIMI_BATCH_ERR_CUDA;
+#endif
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+    if (rc == KIMI_BATCH_OK && !eng->w6_check_report(false))
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
 #endif
     if (rc == KIMI_BATCH_OK && tail) {
         for (uint32_t i = 0; i < n_active; ++i) {

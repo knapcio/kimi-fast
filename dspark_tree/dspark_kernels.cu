@@ -410,6 +410,13 @@ __device__ __forceinline__ uint32_t w6_merge(uint32_t lo, uint32_t hi) {
     return (lo & 0x0F0F0F0Fu) | (hi & 0xF0F0F0F0u);
 }
 
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+__device__ W6CheckCounts draft_w6_counts;
+
+template <int MT, int WN, int WK, int KU, bool kW6, W6Store Store>
+__device__ __forceinline__ void draft_a8_body(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+    Mxfp8SegPack segs, uint32_t M, uint32_t K, const uint32_t* __restrict__ M_dev, uint16_t* ref)
+#else
 template <int MT, int WN, int WK, int KU, int OCC, bool kW6>
 __global__ __launch_bounds__(WN * WK * 32, OCC)
 void dspark_a8_gemv_kernel(
@@ -419,6 +426,7 @@ void dspark_a8_gemv_kernel(
     uint32_t M,
     uint32_t K,
     const uint32_t* __restrict__ M_dev)
+#endif
 {
     constexpr int ROWS_CTA = WN * 8 * MT;
     if (M_dev) {
@@ -577,10 +585,39 @@ void dspark_a8_gemv_kernel(
             for (int k = 1; k < WK; k++) sum += sm_red[k][r][lc];
             uint64_t oidx = uint64_t(r) * N + col;
             if (add_res) sum += __bfloat162float(Y[oidx]);
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+            w6_store<Store>(draft_w6_counts, ref, idx, Y + oidx, __float2bfloat16_rn(sum));
+#else
             Y[oidx] = __float2bfloat16_rn(sum);
+#endif
         }
     }
 }
+
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+template <int MT, int WN, int WK, int KU, int OCC, bool kW6>
+__global__ __launch_bounds__(WN * WK * 32, OCC)
+void dspark_a8_gemv_kernel(
+    const uint8_t* __restrict__ xq,
+    const uint8_t* __restrict__ xs,
+    Mxfp8SegPack segs,
+    uint32_t M,
+    uint32_t K,
+    const uint32_t* __restrict__ M_dev)
+{
+    draft_a8_body<MT, WN, WK, KU, kW6, W6Store::output>(xq, xs, segs, M, K, M_dev, nullptr);
+}
+
+// Both epilogues read the same residual. Only the second pass writes the caller's output.
+__global__ __launch_bounds__(256)
+void draft_w6_checked(const uint8_t* xq, const uint8_t* xs, Mxfp8SegPack sp, uint32_t m,
+                      uint32_t K, const uint32_t* m_dev) {
+    __shared__ uint16_t ref[16 * 16];
+    draft_a8_body<1, 2, 4, 4, true, W6Store::reference>(xq, xs, sp, m, K, m_dev, ref);
+    __syncthreads();
+    draft_a8_body<1, 2, 4, 2, true, W6Store::compare>(xq, xs, sp, m, K, m_dev, ref);
+}
+#endif
 
 // Strided-K L1-MXFP8 GEMV for incremental w_fc tap slices (K_slice = 7168, K_full = 35840).
 // Preserves exact register footprint of dspark_a8_gemv_kernel (0 B spills).
@@ -2259,7 +2296,11 @@ cudaError_t draft_int4_head_local_bytes(size_t* bytes) {
 
 namespace {
 
+#if KIMI_W6A8_REG80
+template <bool kW6, bool Original = false>
+#else
 template <bool kW6>
+#endif
 void launch_dspark_a8_gemv(
     const uint8_t* xq, const uint8_t* xs,
     const Mxfp8Seg* segs, uint32_t num_segs,
@@ -2289,6 +2330,16 @@ void launch_dspark_a8_gemv(
         if (use_fine) {
             dspark_a8_gemv_kernel<1, 1, 4, 2, 4, kW6><<<grid_x, 128, 0, stream>>>(
                 xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K, mdev_chunk);
+#if KIMI_W6A8_REG80
+        } else if constexpr (kW6 && !Original) {
+            // Halve the two packed-weight buffers from 24 to 12 words per lane.
+#if KIMI_W6A8_REG80_CHECK
+            draft_w6_checked<<<grid_x, 256, 0, stream>>>(
+#else
+            dspark_a8_gemv_kernel<1, 2, 4, 2, w6_reg80_min_blocks(256), true><<<grid_x, 256, 0, stream>>>(
+#endif
+                xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K, mdev_chunk);
+#endif
         } else {
             dspark_a8_gemv_kernel<1, 2, 4, 4, 2, kW6><<<grid_x, 256, 0, stream>>>(
                 xq + uint64_t(m0) * K, xs + uint64_t(m0) * kb, sp, mc, K, mdev_chunk);
@@ -2313,6 +2364,17 @@ void launch_dspark_w6a8_gemv(
 {
     launch_dspark_a8_gemv<true>(xq, xs, segs, num_segs, M, K, stream, M_dev);
 }
+
+#if KIMI_W6A8_REG80
+void launch_dspark_w6_reference(const uint8_t* xq, const uint8_t* xs, const Mxfp8Seg* segs, uint32_t num_segs,
+                                uint32_t M, uint32_t K, cudaStream_t stream, const uint32_t* M_dev) {
+    launch_dspark_a8_gemv<true, true>(xq, xs, segs, num_segs, M, K, stream, M_dev);
+}
+
+#if KIMI_W6A8_REG80_CHECK
+cudaError_t draft_w6_check_counts(W6CheckCounts* h) { return cudaMemcpyFromSymbol(h, draft_w6_counts, sizeof(*h)); }
+#endif
+#endif
 
 void launch_dspark_mxfp8_gemv_kslice(
     const uint8_t* xq,

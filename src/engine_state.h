@@ -19,6 +19,7 @@
 #include "longctx_ctrl.h"
 #include "mla_local_mirror.h"
 #include "kimi_turbo.cuh"
+#include "kimi_w6a8_reg80.cuh"
 #include "kimi_dspark_tree.h"
 #if KIMI_TREE_DEEP_CHAIN
 #include "../dspark_tree/deep_chain.hpp"
@@ -944,6 +945,10 @@ struct KimiEngine {
     // C=1 decode, wide and isolated copies, the concurrent prefill slice, decode bursts and batched steps. These run
     // in lockstep, so whether the stamp moved since a run paused is the same on every rank.
     uint64_t c1_work_gen = 0u;
+#if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
+    uint64_t w6_check_steps = 0;
+    bool w6_check_report(bool release);
+#endif
 #if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR || KIMI_MLA_RANK_PARTIAL_LSE
     // C=1 sharded pass state across consecutive C=1 decode steps of one sequence with no other writer of the working
     // state in between (remote_kv_cache.h): the KV cache ticket (which also keys the KIMI_MLA_LOCAL_MIRROR contents),
