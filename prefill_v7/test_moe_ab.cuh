@@ -35,6 +35,7 @@ struct MoeAbApi {
     const char* name;
     uint32_t    tile_reuse;      // KIMI_PREFILL_TILE_REUSE of this copy
     uint32_t    down_transposed; // KIMI_PREFILL_DOWN_TRANSPOSED of this copy
+    uint32_t    down_local_agg;  // KIMI_PREFILL_DOWN_LOCAL_AGG of this copy
     bool      (*alloc)();        // scratch of this copy (MoeV7Scratch, no tile_out)
     void      (*free)();
     bool      (*run)(const MoeAbCall& call, cudaStream_t stream);
@@ -42,7 +43,8 @@ struct MoeAbApi {
     size_t    (*down_pre_btab_bytes)();
 };
 
-namespace moe_ab_off   { MoeAbApi moe_ab_api(); }  // 0 / 0
-namespace moe_ab_reuse { MoeAbApi moe_ab_api(); }  // 1 / 0
-namespace moe_ab_rowt  { MoeAbApi moe_ab_api(); }  // 0 / 1
-namespace moe_ab_both  { MoeAbApi moe_ab_api(); }  // 1 / 1
+namespace moe_ab_off   { MoeAbApi moe_ab_api(); }  // 0 / 0 / 0
+namespace moe_ab_reuse { MoeAbApi moe_ab_api(); }  // 1 / 0 / 0
+namespace moe_ab_rowt  { MoeAbApi moe_ab_api(); }  // 0 / 1 / 0
+namespace moe_ab_both  { MoeAbApi moe_ab_api(); }  // 1 / 1 / 0
+namespace moe_ab_lagg  { MoeAbApi moe_ab_api(); }  // 0 / 0 / 1

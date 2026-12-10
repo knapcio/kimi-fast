@@ -37,6 +37,12 @@
 #ifndef KIMI_PREFILL_GROUP_PARALLEL_CHECK
 #define KIMI_PREFILL_GROUP_PARALLEL_CHECK 0
 #endif
+// 1 = post-WHT BM=80 MoE Down aggregates Q14.17 updates per-CTA into private non-atomic shard buffers (zero
+// global red.add atomics) with a 512 B SMEM touched-token bitmap and a fused coalesced shard-reduce + WHT finalize;
+// byte-identical to 0. Default 0 = compiled out (identical ptxas).
+#ifndef KIMI_PREFILL_DOWN_LOCAL_AGG
+#define KIMI_PREFILL_DOWN_LOCAL_AGG 0
+#endif
 static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_GROUP_PARALLEL)>>::value &&
                   (KIMI_PREFILL_GROUP_PARALLEL == 0 || KIMI_PREFILL_GROUP_PARALLEL == 1),
               "KIMI_PREFILL_GROUP_PARALLEL must be the integer constant 0 or 1");
@@ -45,6 +51,9 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_GROUP_PARA
               "KIMI_PREFILL_GROUP_PARALLEL_CHECK must be the integer constant 0 or 1");
 static_assert(KIMI_PREFILL_GROUP_PARALLEL_CHECK == 0 || KIMI_PREFILL_GROUP_PARALLEL == 1,
               "KIMI_PREFILL_GROUP_PARALLEL_CHECK requires KIMI_PREFILL_GROUP_PARALLEL=1");
+static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_DOWN_LOCAL_AGG)>>::value &&
+                  (KIMI_PREFILL_DOWN_LOCAL_AGG == 0 || KIMI_PREFILL_DOWN_LOCAL_AGG == 1),
+              "KIMI_PREFILL_DOWN_LOCAL_AGG must be the integer constant 0 or 1");
 
 namespace kimi_v7 {
 
@@ -89,6 +98,11 @@ struct MoeV7Scratch {
     float*       tile_out      = nullptr;  // optional [sb_rows, 512] FP32 (0 B when bridge passes ws.ms_in_f32!)
 #if KIMI_PREFILL_GROUP_PARALLEL
     uint32_t*    group_part    = nullptr;  // [32, 896] per-CTA expert counts, then each CTA's first list slot
+#endif
+#if KIMI_PREFILL_DOWN_LOCAL_AGG
+    static constexpr uint32_t DOWN_AGG_MAX_CTAS = 48u;
+    int32_t*     down_agg      = nullptr;  // [48, 4096, 128] int32 private per-CTA Q14.17 shard accumulators (96 MiB)
+    uint32_t*    down_agg_mask = nullptr;  // [48, 128] uint32 touched-token bitmaps (24 KiB)
 #endif
 #if KIMI_PREFILL_GROUP_PARALLEL_CHECK
     // Outputs of the single-CTA reference grouping, compared with the multi-CTA outputs on every launch.

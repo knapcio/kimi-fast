@@ -103,11 +103,15 @@ size_t MoeV7Scratch::calc_total_bytes(bool alloc_tile_out, uint32_t sb_rows) {
                 + (4ull + size_t(MAX_WORK_CTRS)) * sizeof(uint32_t);
     size_t dnb  = 4ull * size_t(MOE_V7_SUB_STRIDE_U32) * sizeof(uint32_t);
     size_t tout = alloc_tile_out ? (size_t(sb_rows) * 512ull * sizeof(float)) : 0ull;
+    size_t total = meta + dnb + tout;
 #if KIMI_PREFILL_GROUP_PARALLEL
-    return meta + dnb + tout + group_scratch_bytes();
-#else
-    return meta + dnb + tout;
+    total += group_scratch_bytes();
 #endif
+#if KIMI_PREFILL_DOWN_LOCAL_AGG
+    total += size_t(DOWN_AGG_MAX_CTAS) * size_t(MOE_V7_MAX_M) * 128ull * sizeof(int32_t)
+           + size_t(DOWN_AGG_MAX_CTAS) * 128ull * sizeof(uint32_t);
+#endif
+    return total;
 }
 
 bool MoeV7Scratch::alloc(bool alloc_tile_out, uint32_t sb_rows) {
@@ -135,6 +139,15 @@ bool MoeV7Scratch::alloc(bool alloc_tile_out, uint32_t sb_rows) {
         return false;
     }
 #endif
+#if KIMI_PREFILL_DOWN_LOCAL_AGG
+    const size_t agg_b  = size_t(DOWN_AGG_MAX_CTAS) * size_t(MOE_V7_MAX_M) * 128ull * sizeof(int32_t);
+    const size_t mask_b = size_t(DOWN_AGG_MAX_CTAS) * 128ull * sizeof(uint32_t);
+    if (cudaMalloc(&down_agg, agg_b) != cudaSuccess ||
+        cudaMalloc(&down_agg_mask, mask_b) != cudaSuccess) {
+        free();
+        return false;
+    }
+#endif
     tile_out_rows = alloc_tile_out ? sb_rows : 0u;
     total_bytes   = calc_total_bytes(alloc_tile_out, sb_rows);
     return true;
@@ -154,6 +167,10 @@ void MoeV7Scratch::free() {
     sf(tile_out);
 #if KIMI_PREFILL_GROUP_PARALLEL
     sf(group_part);
+#endif
+#if KIMI_PREFILL_DOWN_LOCAL_AGG
+    sf(down_agg);
+    sf(down_agg_mask);
 #endif
 #if KIMI_PREFILL_GROUP_PARALLEL_CHECK
     sf(ref_sorted_tok);
@@ -2755,6 +2772,256 @@ void moe_v7_down_bm80_2ob_512_kernel(
     }
 }
 
+#if KIMI_PREFILL_DOWN_LOCAL_AGG
+// Stage 3E (KIMI_PREFILL_DOWN_LOCAL_AGG=1): Zero-Global-Atomic OB-Partitioned Local-Aggregated BM=80 Down.
+// Grid: (n_shards, ob_cnt) <= 48 CTAs (256 threads / 8 warps each). Every CTA owns a private [M, 128] int32
+// Q14.17 accumulator shard and a 512 B SMEM touched-token bitmap (zero DRAM zeroing; first touch is a pure
+// int4 store, subsequent touches are plain non-atomic int4 load-add-store). All ob_cnt CTAs of the same shard
+// step through bt = shard, shard + n_shards, ... in lockstep so down_pre_btab stays L2-resident across obs.
+// Duplicate tokens within an 8-row subtile (possible on synthetic skewed routes) are folded in SMEM before write.
+// Integer addition is associative/commutative -> bit-identical to red.global.add.s32.
+struct alignas(16) MoeDownLocalAggSmem {
+    uint32_t btab[4u * 5120u];  // 81,920 B (all 4 kb x 10 subtiles)
+    uint32_t wt[2][768];        //  6,144 B (double-buffered trellis codes for 1 ob)
+    int32_t  rowt[8][136];      //  4,352 B (8 rows of 1 subtile x 128 cols, stride 136 -> 0 bank conflicts)
+    float    gates[80u];        //    320 B
+    uint32_t toks[80u];         //    320 B
+    uint32_t touched[128u];     //    512 B (4,096-bit touched-token bitmap)
+};
+static_assert(sizeof(MoeDownLocalAggSmem) == 93568u, "MoeDownLocalAggSmem must be 93,568 B");
+static_assert(sizeof(MoeDownLocalAggSmem) <= 101376u, "MoeDownLocalAggSmem must fit <= 101,376 B SM121a opt-in SMEM");
+
+template <bool COMPACT>
+__global__ __launch_bounds__(256, 1)
+void moe_v7_down_bm80_local_agg_kernel(
+    const uint32_t* __restrict__ down_pre_btab,
+    uint32_t sub_stride_u32,
+    const uint8_t* __restrict__ moe_blobs,
+    MoeV7SignMeta* __restrict__ meta,
+    const uint32_t* __restrict__ sorted_tok,
+    const float* __restrict__ sorted_gate,
+    const MoeV7Tile* __restrict__ tiles80,
+    const uint32_t* __restrict__ d_counts,
+    uint32_t ob0,
+    uint32_t M,
+    int32_t* __restrict__ down_agg,
+    uint32_t* __restrict__ down_agg_mask)
+{
+    __shared__ uint32_t s_sign_ok;
+    if (threadIdx.x == 0u) s_sign_ok = atomicAdd(&meta->sign_out_ok, 0u);
+    __syncthreads();
+    if (s_sign_ok == 0u) return;
+
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    MoeDownLocalAggSmem& sm = *reinterpret_cast<MoeDownLocalAggSmem*>(smem_raw);
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t j        = tid >> 5u;    // 0..7
+    const uint32_t lane     = tid & 31u;
+    const uint32_t col0     = (j << 4u) + (lane >> 2u);
+    const uint32_t col1     = col0 + 8u;
+    const uint32_t r2       = (lane & 3u) << 1u;
+    const uint64_t pol      = kimi::l2_evict_first_policy();
+    const kimi::WordMap wm  = kimi::map_word_pair<3u>(lane);
+    const uint32_t tot_tiles = d_counts[1];
+
+    const uint32_t shard    = blockIdx.x;
+    const uint32_t n_shards = gridDim.x;
+    const uint32_t ob_r     = blockIdx.y;
+    const uint32_t ob       = ob0 + ob_r;
+    const uint32_t cta_id   = ob_r * n_shards + shard;
+    int32_t* const shard_base = down_agg + uint64_t(cta_id) * M * 128u;
+    uint32_t* const mask_dst  = down_agg_mask + uint64_t(cta_id) * 128u;
+
+    if (tid < 128u) sm.touched[tid] = 0u;
+    __syncthreads();
+
+    bool clipped_local = false;
+    auto check_q14 = [&](float v) -> int32_t {
+        if (!isfinite(v) || fabsf(v) > Q14_17_MAX_PER_EXPERT) {
+            clipped_local = true;
+            return 0;
+        }
+        return f32_to_q14_17(v);
+    };
+
+    for (uint32_t bt = shard; bt < tot_tiles; bt += n_shards) {
+        const MoeV7Tile td = tiles80[bt];
+        const uint32_t nr  = td.nr;
+        const uint32_t ati = (nr + 7u) >> 3u;  // BM=80 -> ati in [1..10]
+        const uint32_t nv4 = ati * 128u;
+        if (tid < nr) {
+            sm.gates[tid] = sorted_gate[td.start_off + tid];
+            sm.toks[tid]  = sorted_tok[td.start_off + tid];
+        }
+
+        const uint8_t*  blob  = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
+        const __half*   dsv_p = kimi::moe_full_scale_ptr<COMPACT>(
+            reinterpret_cast<const __half*>(blob + OFF_SCALES_F16), SC_DOWN_SV);
+        const uint32_t* xbase = down_pre_btab + uint64_t(td.sub_off) * 512u;
+        const uint8_t*  wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
+
+        for (uint32_t kb = 0u; kb < 4u; kb++) {
+            const uint32_t* src = xbase + uint64_t(kb) * sub_stride_u32;
+            uint32_t* dst = sm.btab + kb * 5120u;
+            for (uint32_t i = tid; i < nv4; i += 256u) {
+                kimi::cp_async16(dst + (i << 2u), src + (i << 2u));
+            }
+        }
+        kimi::cp_async_commit();
+
+        uint4 rw0{};
+        if (tid < 192u) rw0 = kimi::ld_evict_v4(wbase + uint64_t(tid) * 16u, pol);
+        kimi::cp_async_wait<0>();
+        if (tid < 192u) reinterpret_cast<uint4*>(sm.wt[0])[tid] = rw0;
+        __syncthreads();
+
+        float acc_lo[8][4], acc_hi[2][4];
+#pragma unroll
+        for (uint32_t ti = 0u; ti < 8u; ti++) {
+            acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
+        }
+#pragma unroll
+        for (uint32_t ti = 0u; ti < 2u; ti++) {
+            acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
+        }
+
+        uint4 rw{};
+        for (uint32_t kb = 0u; kb < 4u; kb++) {
+            const uint32_t cur = kb & 1u, nxt = cur ^ 1u;
+            if (kb + 1u < 4u && tid < 192u) {
+                rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
+            }
+            pf_mma_k1p5_le10_dispatch(ati, sm.wt[cur], sm.btab + kb * 5120u, j, lane, wm, acc_lo, acc_hi);
+            if (kb + 1u < 4u) {
+                if (tid < 192u) reinterpret_cast<uint4*>(sm.wt[nxt])[tid] = rw;
+                __syncthreads();
+            }
+        }
+
+        const float d_sv0_mul1 = __half2float(pf_load_down_sv_b0<COMPACT>(blob, dsv_p, ob)) * kimi::MUL1_SCALE;
+
+        auto agg_sub = [&](uint32_t ti, const float a[4]) {
+            const uint32_t base_r = ti << 3u;
+            const uint32_t r_even = base_r + r2;
+            const uint32_t r_odd  = r_even + 1u;
+            if (r_even < nr) {
+                const float s0 = sm.gates[r_even] * d_sv0_mul1;
+                sm.rowt[r2][col0] = check_q14(a[0] * s0);
+                sm.rowt[r2][col1] = check_q14(a[2] * s0);
+            }
+            if (r_odd < nr) {
+                const float s1 = sm.gates[r_odd] * d_sv0_mul1;
+                sm.rowt[r2 + 1u][col0] = check_q14(a[1] * s1);
+                sm.rowt[r2 + 1u][col1] = check_q14(a[3] * s1);
+            }
+            __syncthreads();
+
+            const uint32_t my_rr = base_r + j;
+            if (my_rr < nr) {
+                const uint32_t tok = sm.toks[my_rr];
+                bool is_dup_later = false;
+                uint32_t match_mask = 0u;
+#pragma unroll
+                for (uint32_t p = 0u; p < 8u; p++) {
+                    if (base_r + p < nr && sm.toks[base_r + p] == tok) {
+                        if (p < j) is_dup_later = true;
+                        else if (p > j) match_mask |= (1u << p);
+                    }
+                }
+                if (!is_dup_later) {
+                    int4 v = *reinterpret_cast<const int4*>(&sm.rowt[j][lane << 2u]);
+                    if (match_mask != 0u) {
+#pragma unroll
+                        for (uint32_t p = 0u; p < 8u; p++) {
+                            if ((match_mask >> p) & 1u) {
+                                const int4 u = *reinterpret_cast<const int4*>(&sm.rowt[p][lane << 2u]);
+                                v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w;
+                            }
+                        }
+                    }
+                    const uint32_t word_idx = tok >> 5u;
+                    const uint32_t bit_mask = 1u << (tok & 31u);
+                    const bool first = ((sm.touched[word_idx] & bit_mask) == 0u);
+                    int4* dst4 = reinterpret_cast<int4*>(shard_base + uint64_t(tok) * 128u) + lane;
+                    if (first) {
+                        *dst4 = v;
+                        if (lane == 0u) atomicOr(&sm.touched[word_idx], bit_mask);
+                    } else {
+                        const int4 prev = *dst4;
+                        *dst4 = make_int4(prev.x + v.x, prev.y + v.y, prev.z + v.z, prev.w + v.w);
+                    }
+                }
+            }
+            __syncthreads();
+        };
+
+#pragma unroll
+        for (uint32_t ti = 0u; ti < 8u; ti++) {
+            if (ti >= ati) break;
+            agg_sub(ti, acc_lo[ti]);
+        }
+        if (ati > 8u) {
+            agg_sub(8u, acc_hi[0]);
+            if (ati > 9u) agg_sub(9u, acc_hi[1]);
+        }
+    }
+
+    if (tid < 128u) mask_dst[tid] = sm.touched[tid];
+    if (__any_sync(0xFFFFFFFFu, clipped_local)) {
+        if (lane == 0u) atomicExch(&meta->sign_out_ok, 0u);
+    }
+}
+
+// Coalesced shard reduction (+ fused Post-WHT finalize when fused_pack == 0) over touched shards only.
+// When meta->sign_out_ok == 0 (clip/NaN fallback), writes zeros so BM=128 fallback starts from a clean slice.
+__global__ __launch_bounds__(256, 4)
+void moe_v7_reduce_shards_kernel(
+    const int32_t* __restrict__ down_agg,
+    const uint32_t* __restrict__ down_agg_mask,
+    const MoeV7SignMeta* __restrict__ meta,
+    float* __restrict__ out_f32,
+    uint32_t M,
+    uint32_t ob0,
+    uint32_t ob_cnt,
+    uint32_t n_shards,
+    uint32_t fused_pack)
+{
+    const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
+    if (wid >= M * ob_cnt) return;
+    const uint32_t tok  = wid / ob_cnt;
+    const uint32_t ob_r = wid - tok * ob_cnt;
+    const uint32_t ob   = ob0 + ob_r;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    float* dst_ptr = out_f32 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + (ob << 7u) + (lane << 2u);
+    if (meta->sign_out_ok == 0u) {
+        st_cs_f4(dst_ptr, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+        return;
+    }
+
+    const uint32_t word_idx = tok >> 5u;
+    const uint32_t bit_mask = 1u << (tok & 31u);
+    int4 acc = make_int4(0, 0, 0, 0);
+    for (uint32_t s = 0u; s < n_shards; s++) {
+        const uint32_t cta_id = ob_r * n_shards + s;
+        if ((down_agg_mask[uint64_t(cta_id) * 128u + word_idx] & bit_mask) != 0u) {
+            const int4 v = reinterpret_cast<const int4*>(
+                down_agg + (uint64_t(cta_id) * M + tok) * 128u)[lane];
+            acc.x += v.x;
+            acc.y += v.y;
+            acc.z += v.z;
+            acc.w += v.w;
+        }
+    }
+    if (fused_pack != 0u) {
+        *reinterpret_cast<int4*>(dst_ptr) = acc;
+    } else {
+        st_cs_f4(dst_ptr, kimi::finalize_down_q14(acc, meta->sign_out_mask, ob));
+    }
+}
+#endif  // KIMI_PREFILL_DOWN_LOCAL_AGG
+
 // Stage 4C (MODE=3 Finalize): Vectorized in-place int4 (Q14.17) -> float4 convert on L2-hot out_f32 slice
 __global__ __launch_bounds__(256, 4)
 void moe_v7_i32_to_f32_inplace_kernel(
@@ -3155,10 +3422,18 @@ static bool moe_prefill_v7_run(
     const uint32_t dn_blocks_1cta = (M < 64u) ? 24u : 48u;
 
     if (use_postwht_4pass) {
+#if KIMI_PREFILL_DOWN_LOCAL_AGG
+        if (!sc.down_agg || !sc.down_agg_mask) return false;
+        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_local_agg_kernel<COMPACT>),
+                                   sizeof(MoeDownLocalAggSmem))) {
+            return false;
+        }
+#else
         if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_2ob_512_kernel<COMPACT>),
                                    sizeof(MoeDownPostWht512Smem))) {
             return false;
         }
+#endif
     }
     constexpr size_t smem_b = sizeof(MoeDownSmemBtab4);
     if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true, COMPACT>), smem_b)) return false;
@@ -3186,9 +3461,25 @@ static bool moe_prefill_v7_run(
         const uint32_t cvt_blocks = (M * (ob_cnt << 5u) + 255u) / 256u;
 
         if (!whole_memset) {
+#if KIMI_PREFILL_DOWN_LOCAL_AGG
+            if (!use_postwht_4pass)
+#endif
             moe_v7_zero_slice_kernel<<<cvt_blocks, 256, 0, stream>>>(out_accum, M, ob0, ob_cnt);
         }
         if (use_postwht_4pass) {
+#if KIMI_PREFILL_DOWN_LOCAL_AGG
+            const uint32_t n_shards = (dn_blocks_1cta >= ob_cnt) ? (dn_blocks_1cta / ob_cnt) : 1u;
+            constexpr size_t smem_agg = sizeof(MoeDownLocalAggSmem);
+            dim3 g_agg(n_shards, ob_cnt);
+            moe_v7_down_bm80_local_agg_kernel<COMPACT><<<g_agg, 256, smem_agg, stream>>>(
+                sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sign_meta,
+                sc.sorted_tok, sc.sorted_gate, tiles_down, sc.d_num_tiles,
+                ob0, M, sc.down_agg, sc.down_agg_mask);
+            const uint32_t wht_blocks = (M * ob_cnt + 7u) >> 3u;
+            moe_v7_reduce_shards_kernel<<<wht_blocks, 256, 0, stream>>>(
+                sc.down_agg, sc.down_agg_mask, sign_meta, out_accum,
+                M, ob0, ob_cnt, n_shards, fused_pack ? 1u : 0u);
+#else
             constexpr size_t smem_pw = sizeof(MoeDownPostWht512Smem);
             moe_v7_down_bm80_2ob_512_kernel<COMPACT><<<dn_blocks_1cta, 512, smem_pw, stream>>>(
                 sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sign_meta,
@@ -3197,6 +3488,7 @@ static bool moe_prefill_v7_run(
             const uint32_t wht_blocks = (M * ob_cnt + 7u) >> 3u;
             moe_v7_i32_to_f32_wht_kernel<<<wht_blocks, 256, 0, stream>>>(
                 out_accum, sign_meta, M, ob0, ob_cnt, fused_pack ? 1u : 0u);
+#endif
         }
 
         moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true, COMPACT><<<dn_blocks_1cta, 256, smem_b, stream>>>(

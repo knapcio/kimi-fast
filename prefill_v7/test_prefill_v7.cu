@@ -4786,7 +4786,7 @@ void ab_diff_bytes_kernel(const uint32_t* __restrict__ a, const uint32_t* __rest
 }
 
 struct AbCtx {
-    MoeAbApi v[4];                           // off, reuse, rowt, both
+    MoeAbApi v[5];                           // off, reuse, rowt, both, lagg
     std::vector<kimi::LoadedLayer> shards;   // TP ranks 0..5 of layer 1 ([0] = shallow view of the caller's)
     uint8_t* compact = nullptr;              // rank 0 blobs, compact expert-scale layout
     uint8_t* clip    = nullptr;              // one rank's full blobs, down_sv blocks 22-23 at +-65504
@@ -5022,6 +5022,7 @@ static bool ab_setup(AbCtx& c, const std::string& model_dir, const kimi::LoadedL
     c.v[1] = moe_ab_reuse::moe_ab_api();
     c.v[2] = moe_ab_rowt::moe_ab_api();
     c.v[3] = moe_ab_both::moe_ab_api();
+    c.v[4] = moe_ab_lagg::moe_ab_api();
     for (const MoeAbApi& v : c.v) {
         if (!v.alloc()) return false;
     }
@@ -5118,21 +5119,23 @@ static bool test_moe_switch_ab(AbCtx& c, uint32_t id, uint32_t arm, uint32_t sta
     return exact;
 }
 
-// `which`: "12", "13", "14" or "ab" (all three).
+// `which`: "12", "13", "14", "16" or "ab" (all four).
 static bool run_moe_switch_tests(const std::string& which, const std::string& model_dir, const kimi::LoadedLayer& l1,
                                  cudaStream_t stream) {
     AbCtx c{};
     bool ok = ab_setup(c, model_dir, l1, stream);
-    if (!ok) fprintf(stderr, "  [FAIL] tests 12-14 setup failed\n");
+    if (!ok) fprintf(stderr, "  [FAIL] tests 12-14/16 setup failed\n");
     const bool all = (which == "ab");
-    bool ok12 = true, ok13 = true, ok14 = true;
+    bool ok12 = true, ok13 = true, ok14 = true, ok16 = true;
     if (ok && (all || which == "12")) ok12 = test_moe_switch_ab(c, 12u, 1u, 0u, "KIMI_PREFILL_TILE_REUSE=1");
     if (ok && (all || which == "13")) ok13 = test_moe_switch_ab(c, 13u, 2u, 1u, "KIMI_PREFILL_DOWN_TRANSPOSED=1");
     if (ok && (all || which == "14")) ok14 = test_moe_switch_ab(c, 14u, 3u, 2u, "both switches (stacked)");
+    if (ok && (all || which == "16")) ok16 = test_moe_switch_ab(c, 16u, 4u, 1u, "KIMI_PREFILL_DOWN_LOCAL_AGG=1");
     ab_teardown(c);
-    printf("\nSUMMARY: [12] tile_reuse=%s  [13] down_transposed=%s  [14] stacked=%s (byte equality; speed above)\n",
-           ok && ok12 ? "PASS" : "FAIL", ok && ok13 ? "PASS" : "FAIL", ok && ok14 ? "PASS" : "FAIL");
-    return ok && ok12 && ok13 && ok14;
+    printf("\nSUMMARY: [12] tile_reuse=%s  [13] down_transposed=%s  [14] stacked=%s  [16] down_local_agg=%s (byte equality; speed above)\n",
+           ok && ok12 ? "PASS" : "FAIL", ok && ok13 ? "PASS" : "FAIL", ok && ok14 ? "PASS" : "FAIL",
+           ok && ok16 ? "PASS" : "FAIL");
+    return ok && ok12 && ok13 && ok14 && ok16;
 }
 
 }  // namespace
@@ -5164,9 +5167,9 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     CHECK_CUDA(cudaStreamCreate(&stream));
 
-    // `test_prefill_v7 <model_dir> 12|13|14|ab` runs only the build-time switch tests.
+    // `test_prefill_v7 <model_dir> 12|13|14|16|ab` runs only the build-time switch tests.
     if (argc > 2 && (std::string(argv[2]) == "12" || std::string(argv[2]) == "13" || std::string(argv[2]) == "14" ||
-                     std::string(argv[2]) == "ab")) {
+                     std::string(argv[2]) == "16" || std::string(argv[2]) == "ab")) {
         const bool ok_ab = run_moe_switch_tests(argv[2], model_dir, l1, stream);
         CHECK_CUDA(cudaStreamDestroy(stream));
         return ok_ab ? 0 : 1;
