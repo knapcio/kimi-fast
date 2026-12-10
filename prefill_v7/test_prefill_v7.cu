@@ -6296,8 +6296,14 @@ static bool t21_bridge_iteration(T21BridgeRank (&rank)[KIMI_TP_RANKS], const std
     for (uint32_t r = 0; r < KIMI_TP_RANKS; ++r) {
         const auto splits = rank[r].profile.kda_split_layers;
         if (status[r] != KIMI_FAST_OK || (iteration == -3 && splits != uint32_t(!reference))) {
-            std::fprintf(stderr, "[21] bridge rank=%u reference=%d status=%d split_layers=%u\n",
-                         r, int(reference), int(status[r]), splits);
+            // Comm fault words are negated CommV5Status values (8 = GPU poll timeout, 1 = invalid argument).
+            const CommV5CtlBlock* ctl = rank[r].mem.ctl;
+            std::fprintf(stderr, "[21] bridge rank=%u reference=%d iteration=%d status=%d split_layers=%u "
+                         "comm first_err=%llu err=%llu gpu_err=%llu\n",
+                         r, int(reference), iteration, int(status[r]), splits,
+                         ctl ? (unsigned long long)__atomic_load_n(&ctl->first_err, __ATOMIC_ACQUIRE) : 0ull,
+                         ctl ? (unsigned long long)__atomic_load_n(&ctl->err, __ATOMIC_ACQUIRE) : 0ull,
+                         ctl ? (unsigned long long)__atomic_load_n(&ctl->gpu_err, __ATOMIC_ACQUIRE) : 0ull);
             return false;
         }
         if (iteration == -3) split_layers += splits;
@@ -6617,6 +6623,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Unavailable prefill test selector: %s\n", argv[2]);
         return 2;
     }
+#if KIMI_PREFILL_KDA_L2
+    // Test 21's bridge part runs six spinning ranks on one GPU: it needs every kernel loaded before the first
+    // collective (lazy loading may wait for the device while a peer spins) and a hardware queue per stream (six ranks
+    // x main/side streams > the default 8 connections). Without both the first collective times out after 15 s
+    // and every rank returns KIMI_FAST_ERR_RDMA (-4). Set before the first CUDA call; values given by the caller win.
+    if (argc > 2 && std::strcmp(argv[2], "21") == 0) {
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+        std::fprintf(stderr, "[21] CUDA_MODULE_LOADING=%s CUDA_DEVICE_MAX_CONNECTIONS=%s\n",
+                     std::getenv("CUDA_MODULE_LOADING"), std::getenv("CUDA_DEVICE_MAX_CONNECTIONS"));
+    }
+#endif
 #if KIMI_PACKED_PREFILL
     if (argc > 2 && std::strcmp(argv[2], "22") == 0) {
         return test_packed_prefill(model_dir, argc > 3 && std::strcmp(argv[3], "full") == 0) ? 0 : 1;
