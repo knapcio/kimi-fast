@@ -53,15 +53,29 @@ extern "C" {
 //    no longer keep later sequences on sharded head pages; a sequence whose prompt exceeds 2,048 tokens takes its head
 //    pages from the sharded pool (it runs the sharded attention path anyway), so cached long conversations do not hold
 //    replicated pages. 9: the same with the wide-copy gate off (not 7, which the gate-on build without these uses).
+// Build switches that change proposals or scheduling decisions add to 8 / 9, each in a bit of its own above bit 7,
+// so any two settings differ and a build with all of them off keeps 8 / 9 (SCHED_V7_POLICY_SWITCH_BITS):
+//   bit 8:  KIMI_BATCH_SAM_SKELETON_FLOOR=1, batched copy drafting takes a skeleton (identifier-renaming) match only
+//           over the longest skeleton window (spec_boost_v7/seq_sam.hpp), which changes the draft trees every rank
+//           verifies.
+//   bits 16..23: KIMI_WIDE_COPY_MIN_MATCH when it is not 16 (spec_boost_v7/copy_index.hpp, 8..64): the wide-copy
+//           gate's threshold.
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
 #ifndef KIMI_WIDE_COPY_MIN_MATCH
 #define KIMI_WIDE_COPY_MIN_MATCH 16
 #endif
-// A gate threshold other than 16 (spec_boost_v7/copy_index.hpp) is its own policy: 200 + the threshold.
-#define SCHED_V7_DECISION_POLICY_VERSION \
-    ((KIMI_WIDE_COPY_GATE) ? ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 8u : 200u + (KIMI_WIDE_COPY_MIN_MATCH)) : 9u)
+#ifndef KIMI_BATCH_SAM_SKELETON_FLOOR
+#define KIMI_BATCH_SAM_SKELETON_FLOOR 0  // default also in spec_boost_v7/seq_sam.hpp
+#endif
+#if KIMI_BATCH_SAM_SKELETON_FLOOR != 0 && KIMI_BATCH_SAM_SKELETON_FLOOR != 1
+#error "KIMI_BATCH_SAM_SKELETON_FLOOR must be 0 or 1"
+#endif
+#define SCHED_V7_POLICY_SWITCH_BITS \
+    (((KIMI_BATCH_SAM_SKELETON_FLOOR) ? (1u << 8) : 0u) | \
+     ((KIMI_WIDE_COPY_MIN_MATCH) == 16 ? 0u : ((unsigned)(KIMI_WIDE_COPY_MIN_MATCH) & 0xFFu) << 16))
+#define SCHED_V7_DECISION_POLICY_VERSION (((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + SCHED_V7_POLICY_SWITCH_BITS)
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
 // 1: once the rest of a sharded-path prompt fits in one chunk it runs as one forward pass, with the KDA checkpoints of

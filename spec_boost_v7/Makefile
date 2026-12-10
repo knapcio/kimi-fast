@@ -81,6 +81,10 @@ test_sam_history_host: $(HISTORY_HOST_SRCS) session_history.hpp sam_grace.hpp sk
 test_batch_sam_host: $(BATCH_SAM_HOST_SRCS) seq_sam.hpp session_history.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(HOST_CXXFLAGS) $(BATCH_SAM_HOST_SRCS) -o $@
 
+# Host cost of the per-sequence SAM indexes in batched steps (not part of the test targets).
+bench_batch_sam_host: bench_batch_sam_host.cpp sam_grace.cpp skeleton_sam.cpp seq_sam.hpp session_history.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
+	$(CXX) $(HOST_CXXFLAGS) bench_batch_sam_host.cpp sam_grace.cpp skeleton_sam.cpp -o $@
+
 test_wide_copy: test_wide_copy.cpp copy_index.hpp sam_grace.o skeleton_sam.o
 	$(CXX) $(CXXFLAGS) test_wide_copy.cpp sam_grace.o skeleton_sam.o -o $@
 
@@ -107,4 +111,4 @@ test_host: test_wave_l2_host test_spec_horizon_host test_spec_horizon_selected_h
 clean:
 	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_wide_copy \
 	      test_spec_horizon_selected_host test_c1_prime_host test_sam_history_host test_batch_sam_host \
-	      extra_cxxflags.stamp
+	      bench_batch_sam_host extra_cxxflags.stamp

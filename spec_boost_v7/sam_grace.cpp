@@ -44,6 +44,7 @@ CompactSam::CompactSam(uint32_t max_tokens)
     adj_head_.reserve(max_tokens_ * 2u + 2u);
     adj_pool_.reserve(max_tokens_ * 3u + 16u);
     rebuild_buf_.reserve(max_tokens_ / 2u);
+    used_slots_.reserve(max_tokens_ * 3u + 16u);
     reset();
 }
 
@@ -52,7 +53,13 @@ void CompactSam::reset() {
     states_.clear();
     adj_head_.clear();
     adj_pool_.clear();
-    std::fill(edges_.begin(), edges_.end(), EdgeSlot{EMPTY_EDGE, -1});
+    if (!used_slots_overflow_ && used_slots_.size() * 8u < edges_.size()) {
+        for (uint32_t i : used_slots_) edges_[i] = EdgeSlot{EMPTY_EDGE, -1};
+    } else {
+        std::fill(edges_.begin(), edges_.end(), EdgeSlot{EMPTY_EDGE, -1});
+    }
+    used_slots_.clear();
+    used_slots_overflow_ = false;
     State root{};
     root.link = -1;
     root.len = 0u;
@@ -66,6 +73,7 @@ void CompactSam::reset() {
 size_t CompactSam::memory_bytes() const {
     return history_.capacity() * sizeof(uint32_t)
          + rebuild_buf_.capacity() * sizeof(uint32_t)
+         + used_slots_.capacity() * sizeof(uint32_t)
          + states_.capacity() * sizeof(State)
          + edges_.capacity() * sizeof(EdgeSlot)
          + adj_head_.capacity() * sizeof(int32_t)
@@ -100,6 +108,8 @@ inline void CompactSam::set_edge(uint32_t state, uint32_t tok, int32_t next_stat
             return;
         }
         if (slot.key == EMPTY_EDGE) {
+            if (used_slots_.size() < used_slots_.capacity()) used_slots_.push_back(idx);
+            else used_slots_overflow_ = true;
             slot.key = key;
             slot.next = next_state;
             int32_t node_idx = static_cast<int32_t>(adj_pool_.size());
@@ -864,6 +874,19 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
                                    DSparkDraftTree* in_out_tree,
                                    KimiStepState* out_step_state,
                                    SamFuseStats* out_stats) {
+    return sam_grace_fuse_tree_skeleton_floor(ctx, history_tail, tail_len, budget_B, greedy_flag, in_out_tree,
+                                              out_step_state, out_stats, 0u);
+}
+
+KimiFastStatus sam_grace_fuse_tree_skeleton_floor(const SamGraceCtx* ctx,
+                                                  const uint32_t* history_tail,
+                                                  uint32_t tail_len,
+                                                  uint32_t budget_B,
+                                                  uint32_t greedy_flag,
+                                                  DSparkDraftTree* in_out_tree,
+                                                  KimiStepState* out_step_state,
+                                                  SamFuseStats* out_stats,
+                                                  uint32_t skeleton_min_window) {
     if (!ctx || !in_out_tree || in_out_tree->num_nodes == 0u ||
         in_out_tree->num_nodes > DSPARK_MAX_TREE_NODES) {
         return KIMI_FAST_ERR_INVALID_ARG;
@@ -911,7 +934,8 @@ KimiFastStatus sam_grace_fuse_tree(const SamGraceCtx* ctx,
         // 2b) Skeleton branch: structural match under identifier renaming that is longer than the
         //     exact suffix match (e.g. a repeated function/JSON shape with new local names).
         kimi::spec_boost::SkeletonHit sk{};
-        if (ctx->skeleton.query(root_buf, root_qlen, sk) && sk.window > qr.best_match_len) {
+        if (ctx->skeleton.query(root_buf, root_qlen, sk) && sk.window >= skeleton_min_window &&
+            sk.window > qr.best_match_len) {
             best_match_len = std::max(best_match_len, sk.window);
             const float base_p = std::min(ctx->cfg.sam_prior_scale, sk.prob);
             int32_t parent = 0;

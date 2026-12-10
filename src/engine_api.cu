@@ -3118,6 +3118,12 @@ int32_t exec_batch_acquire_local(
     std::vector<uint32_t> prompt_copy, all_copy, pages;
     std::vector<uint8_t> has_kda, local_bm, agreed_bm;
     bool host_ok = true;
+    // Every return before attach() (a rejected fence, restore or admission) frees a SAM context reserve_spare()
+    // constructed for this request; after attach() it is a no-op.
+    struct SpareRelease {
+        kimi::KimiEngine* e;
+        ~SpareRelease() { e->seq_sams.release_spare(); }
+    } spare_release{eng};
     try {
         prompt_copy.assign(prompt_tokens, prompt_tokens + n_prompt);
         all_copy.reserve(size_t(eng->seq_token_bound(n_prompt)) + 1u);  // commits never reallocate

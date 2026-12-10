@@ -139,6 +139,10 @@ static_assert(std::is_integral<std::remove_cv_t<decltype(kRawBatchSamDraft)>>::v
                   (kRawBatchSamDraft == 0 || kRawBatchSamDraft == 1),
               "KIMI_BATCH_SAM_DRAFT must be the integer constant 0 or 1");
 static constexpr bool kBatchSamDraft = kRawBatchSamDraft != 0 && kSamCommittedHistory;
+// The skeleton floor of batched copy drafting (`-DKIMI_BATCH_SAM_SKELETON_FLOOR=0|1`) has its default in two headers;
+// the decision-policy version (sched_v7.h) and the fusion (seq_sam.hpp) must see the same setting.
+static_assert((spec_boost::kSeqSamSkeletonMinWindow != 0u) == (KIMI_BATCH_SAM_SKELETON_FLOOR != 0),
+              "KIMI_BATCH_SAM_SKELETON_FLOOR differs between sched_v7.h and seq_sam.hpp");
 
 // Wide-copy gate (compile time, `-DKIMI_WIDE_COPY_GATE=0|1`, default in sched_v7/sched_v7.h): 1 verifies a copy as
 // a wide 17..64-row step only once the committed tail follows its source for spec_boost::copy_gate_min_match tokens

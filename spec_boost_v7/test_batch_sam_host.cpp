@@ -8,13 +8,15 @@
 //   3. After C=1 prefill chunks, C=1 commits, batched steps, a return to C=1, a one-row step and a prefix-cache
 //      catch-up, the index holds exactly the committed tokens (never the pending root) and answers like a fresh SAM.
 //   4. A batched lag longer than the step allowance is ingested in bounded slices; no fusion until caught up.
-//   5. Pool: a context reused by another sequence answers like a fresh one, a released index keeps no history
-//      storage, one spare at most; a disabled table has no indexes.
+//   5. Pool: a context reused by another sequence answers like a fresh one, a released long history's storage is
+//      freed, released contexts are kept (spare plus free pool) and release/acquire churn allocates nothing; a
+//      rejected acquire frees the context it constructed; a disabled table has no indexes.
 //   6. Fusion stays within the row cap with a valid topology (root kept, parent before child, depth = parent depth
 //      + 1, no duplicate (parent, token)), leaves a tree without a match bit-identical, keeps the DSpark nodes' IRLS
 //      metadata and marks exactly the SAM-only nodes.
-//   7. The per-sequence fusion equals sam_grace_fuse_tree on an engine-style context fed the same tokens one at a
-//      time (the canonical ingest; the engine session's bulk ingest is not canonical and is not compared).
+//   7. The per-sequence fusion equals sam_grace_fuse_tree_skeleton_floor (kSeqSamSkeletonMinWindow) on an
+//      engine-style context fed the same tokens one at a time (the canonical ingest; the engine session's bulk ingest
+//      is not canonical and is not compared).
 //   8. A C=1 step whose commit fails after drafting leaves the index at the committed position and the SAM
 //      acceptance unchanged; a successful commit feeds both.
 //   9. A C=1 lag is ingested in kSeqSamC1Slice slices; the C=1 query gate stays closed until the index is caught up.
@@ -45,10 +47,18 @@
 //      after a lag, decode commits of 1..64 tokens), the index at every sampled caught-up position (history, exact
 //      SAM, skeleton, acceptance EMA: sam_grace_session_digest) is identical to a token-by-token ingest of the same
 //      tokens, and so are fusion, bypass and wide-copy results there.
+//  23. Skeleton floor of batched fusion: with floor 0 the fusion is bit-identical to sam_grace_fuse_tree (the
+//      previous batched fusion, kept as the reference); with kSeqSamSkeletonMinWindow it equals the reference when
+//      the skeleton match spans the longest window or loses to the exact match, and the reference without any
+//      skeleton branch otherwise, over random renamed-repeat histories that reach every window. fuse_seq_draft equals
+//      that fusion: a short structural match no longer pads a pruned tree, a short exact match still does (a
+//      four-token match with seven continuation tokens fills eight rows from a two-node tree), and a verbatim copy is
+//      still proposed in full (grown from a two-node drafted tree to the row cap).
 //
 // Build: make -C spec_boost_v7 test_batch_sam_host                (CUDA headers from CUDA_HOME)
 //        make -C spec_boost_v7 test_batch_sam_host HOST_STUBS=1   (no CUDA toolkit required)
 #include "seq_sam.hpp"
+#include "skeleton_sam.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -419,9 +429,58 @@ void test_pool_reuse() {
     CHECK(answers_like_fresh(*tab.get(5u), want, true), "reused context answers like a fresh one");
     attach(tab, 6u);
     CHECK(tab.get(6u) && tab.get(6u)->sam != used && !tab.has_spare(), "a second sequence gets a new context");
+    SamGraceCtx* second = tab.get(6u)->sam;
     tab.detach(5u);
     tab.detach(6u);
-    CHECK(tab.has_spare() && !tab.get(5u) && !tab.get(6u), "at most one spare is kept");
+    CHECK(tab.has_spare() && !tab.get(5u) && !tab.get(6u) && tab.pooled() == 1u,
+          "released contexts are kept: the spare plus one in the free pool");
+    // Churn at the pool's high-water mark allocates nothing (no context, no history storage) and every acquire
+    // starts from an empty index.
+    attach(tab, 1u, 1000u);
+    attach(tab, 2u, 1000u);
+    std::vector<Seq> zs;
+    for (uint32_t round = 0u; round < 50u; round++) {
+        zs.push_back(make_seq(1u + round % 2u, 3000u + round, 11u, 300u, 400u));
+    }
+    g_allocs = 0u;
+    g_count_allocs = true;
+    bool empty_on_attach = true;
+    for (uint32_t round = 0u; round < 50u; round++) {
+        const uint32_t sid = 1u + round % 2u;
+        tab.detach(sid);
+        CHECK(tab.reserve_spare(1000u), "reserve_spare");
+        tab.attach(sid);
+        SeqSam* q = tab.get(sid);
+        empty_on_attach = empty_on_attach && q && q->size() == 0u;
+        q->sync(zs[round].all, zs[round].committed());
+    }
+    g_count_allocs = false;
+    CHECK(g_allocs == 0u && empty_on_attach, "%zu allocation(s) over 50 release/acquire rounds", g_allocs.load());
+    CHECK((tab.get(1u)->sam == used || tab.get(1u)->sam == second) &&
+              (tab.get(2u)->sam == used || tab.get(2u)->sam == second),
+          "the same two contexts are reused");
+    Seq w = make_seq(2u, 9000u, 23u, 350u, 400u);
+    tab.get(2u)->sync(w.all, w.committed());
+    const std::vector<uint32_t> want_w(w.all.begin(), w.all.end() - 1);
+    CHECK(answers_like_fresh(*tab.get(2u), want_w, true), "a context reused 50 times answers like a fresh one");
+
+    // A rejected acquire (reserve_spare without attach) frees the context it constructed, so the contexts kept never
+    // exceed the most sequences attached at once; a spare taken from the pool stays in it.
+    Table rj;
+    rj.enable(engine_cfg());
+    attach(rj, 1u, 1000u);
+    CHECK(rj.reserve_spare(1000u) && rj.contexts() == 2u, "the rejected request's spare is constructed");
+    rj.release_spare();
+    CHECK(rj.contexts() == 1u && !rj.has_spare(), "rejection frees it (%u contexts)", rj.contexts());
+    rj.detach(1u);
+    CHECK(rj.contexts() == 1u && rj.has_spare() && rj.pooled() == 0u, "peak of one sequence keeps one context");
+    CHECK(rj.reserve_spare(1000u) && rj.contexts() == 1u, "the next acquire takes it");
+    rj.release_spare();
+    CHECK(rj.contexts() == 1u && rj.has_spare(), "a pooled spare survives a rejection");
+    rj.attach(4u);
+    CHECK(rj.get(4u) && rj.contexts() == 1u && !rj.has_spare(), "and is attached by the next accepted request");
+    rj.release_spare();
+    CHECK(rj.get(4u) && rj.contexts() == 1u, "release_spare after attach changes nothing");
 }
 
 void test_fusion_properties() {
@@ -499,7 +558,8 @@ void test_matches_c1_fusion() {
             const uint32_t mask = fuse_seq_draft(&s, cut, rows, a);
             SamFuseStats st{};
             const uint32_t tl = std::min(cut, 64u);
-            sam_grace_fuse_tree(c1, all.data() + cut - tl, tl, rows, 1u, &b, nullptr, &st);
+            sam_grace_fuse_tree_skeleton_floor(c1, all.data() + cut - tl, tl, rows, 1u, &b, nullptr, &st,
+                                               kimi::spec_boost::kSeqSamSkeletonMinWindow);
             kimi::spec_boost::clamp_sam_stats_to_tree(dspark_tree(all.back(), rows, cut, 5u), b, st);
             CHECK(same_tree(a, b) && mask == st.sam_node_mask, "cut %u rows %u: same tree as the C=1 context", cut,
                   rows);
@@ -870,8 +930,8 @@ void test_release_while_running() {
         tab.ingest_prefix_async(5u, prompt.data(), 40000u);
         while (hook.entered.load() < 1u) std::this_thread::yield();  // the job is running
         tab.detach(5u);  // release (or cancel) of a running job: waits for it
-        CHECK(hook.ran.load() == 1u && !tab.attached(5u) && tab.has_spare() && tab.retained_tokens() == 0u,
-              "release waited for the running job and returned the context");
+        CHECK(hook.ran.load() == 1u && !tab.attached(5u) && tab.has_spare() && tab.spare_capacity() >= 50000u,
+              "release waited for the running job and returned the context with its storage");
         SeqSam& reused = attach(tab, 5u, 50000u);  // slot reuse: a fresh, empty index
         CHECK(reused.size() == 0u, "reused slot starts empty");
         tab.ingest_prefix_async(5u, prompt.data(), 1000u);
@@ -1073,6 +1133,154 @@ void test_pure_state() {
     std::printf("  %u schedules, %u probed positions, %u differing\n", schedules, probes, bad);
 }
 
+// Renamed repeats: a fixed structural template whose parameter slots take fresh identifiers per repeat, with random
+// structural edits so that matches end inside the template and span 6, 10 or 16+ skeleton tokens.
+std::vector<uint32_t> renamed_repeats(std::mt19937& gen, uint32_t len) {
+    std::vector<uint32_t> tmpl(24u + gen() % 24u);
+    for (uint32_t i = 0u; i < tmpl.size(); i++) tmpl[i] = (gen() % 3u == 0u) ? 0u : 10u + gen() % 40u;  // 0: parameter
+    std::vector<uint32_t> out;
+    uint32_t fresh = 5000u;
+    while (out.size() < len) {
+        const uint32_t edit = gen() % uint32_t(tmpl.size());
+        for (uint32_t i = 0u; i < tmpl.size() && out.size() < len; i++) {
+            if (i == edit && gen() % 2u == 0u) { out.push_back(60u + gen() % 20u); continue; }
+            out.push_back(tmpl[i] ? tmpl[i] : fresh + (i % 4u));
+        }
+        fresh += 4u;
+    }
+    return out;
+}
+
+void test_skeleton_floor() {
+    std::printf("[23] batched fusion: skeleton floor\n");
+    using kimi::spec_boost::kSeqSamSkeletonMinWindow;
+    const SamGraceConfig cfg = engine_cfg();
+    std::mt19937 gen(23u);
+    uint32_t cases = 0u, by_window[17] = {}, floor_dropped = 0u, mismatch = 0u, ref_mismatch = 0u;
+    uint32_t batched_mismatch = 0u, weak_unpadded = 0u, short_exact_padded = 0u, short_exact_lost = 0u;
+    for (uint32_t h = 0u; h < 60u; h++) {
+        const auto text = renamed_repeats(gen, 200u + gen() % 400u);
+        SamGraceCtx* ctx = nullptr;
+        sam_grace_init_session(&cfg, &ctx);
+        kimi::spec_boost::SkeletonSam sk(std::min<uint32_t>(cfg.max_tokens, 8192u));
+        Table tab;
+        tab.enable(cfg);
+        SeqSam& seq = attach(tab, 0u, 4096u);
+        for (uint32_t cut = 1u; cut < text.size(); cut++) {
+            sam_grace_ingest_session(ctx, text.data() + cut - 1u, 1u);
+            sk.append(text[cut - 1u]);
+            const std::vector<uint32_t> all(text.begin(), text.begin() + cut + 1u);
+            seq.sync(all, cut);
+            if (cut < 40u || cut % 3u != 0u) continue;
+            const uint32_t root = text[cut];
+            const uint32_t tl = std::min(cut, 64u);
+            const uint32_t* tail = text.data() + cut - tl;
+            uint32_t qbuf[65];
+            std::memcpy(qbuf, tail, tl * sizeof(uint32_t));
+            qbuf[tl] = root;
+            kimi::spec_boost::SkeletonHit hit{};
+            const bool sk_hit = sk.query(qbuf, tl + 1u, hit);
+            for (uint32_t rows : {4u, 8u, 12u}) {
+                const DSparkDraftTree d = dspark_tree(root, rows / 2u, cut, 7u);
+                DSparkDraftTree ref = d, f0 = d, f16 = d, fnone = d;
+                SamFuseStats s_ref{}, s0{}, s16{}, snone{};
+                sam_grace_fuse_tree(ctx, tail, tl, rows, 1u, &ref, nullptr, &s_ref);
+                sam_grace_fuse_tree_skeleton_floor(ctx, tail, tl, rows, 1u, &f0, nullptr, &s0, 0u);
+                sam_grace_fuse_tree_skeleton_floor(ctx, tail, tl, rows, 1u, &f16, nullptr, &s16,
+                                                   kSeqSamSkeletonMinWindow);
+                sam_grace_fuse_tree_skeleton_floor(ctx, tail, tl, rows, 1u, &fnone, nullptr, &snone, UINT32_MAX);
+                if (!same_tree(ref, f0) || std::memcmp(&s_ref.sam_node_mask, &s0.sam_node_mask, 4) != 0) ref_mismatch++;
+                const bool keeps = !sk_hit || hit.window >= kSeqSamSkeletonMinWindow;
+                const DSparkDraftTree& want = keeps ? ref : fnone;
+                const uint32_t want_mask = keeps ? s_ref.sam_node_mask : snone.sam_node_mask;
+                if (!same_tree(f16, want) || s16.sam_node_mask != want_mask) mismatch++;
+                if (!same_tree(ref, f16)) floor_dropped++;
+                if (sk_hit) by_window[std::min(hit.window, 16u)]++;
+                cases++;
+                // The batched fusion is the floored fusion: short exact matches still pad, short structural
+                // matches propose nothing.
+                DSparkDraftTree got = d, want_b = f16;
+                const uint32_t got_mask = fuse_seq_draft(&seq, cut, rows, got);
+                SamFuseStats st_b = s16;
+                kimi::spec_boost::clamp_sam_stats_to_tree(d, want_b, st_b);
+                if (!same_tree(got, want_b) || got_mask != st_b.sam_node_mask) batched_mismatch++;
+                const bool short_skeleton = sk_hit && hit.window < kSeqSamSkeletonMinWindow;
+                if (short_skeleton && ref.num_nodes > d.num_nodes && got.num_nodes < ref.num_nodes) weak_unpadded++;
+                if (!short_skeleton && s_ref.match_len < 8u && ref.num_nodes > d.num_nodes) {
+                    short_exact_padded += (got.num_nodes == ref.num_nodes) ? 1u : 0u;
+                    short_exact_lost += (got.num_nodes != ref.num_nodes) ? 1u : 0u;
+                }
+            }
+        }
+        sam_grace_free(ctx);
+    }
+    CHECK(ref_mismatch == 0u, "floor 0 differs from sam_grace_fuse_tree in %u of %u cases", ref_mismatch, cases);
+    CHECK(mismatch == 0u, "floor %u: %u of %u cases differ from the expected tree", kSeqSamSkeletonMinWindow, mismatch,
+          cases);
+    CHECK(by_window[6] > 0u && by_window[10] > 0u && by_window[16] > 0u, "windows reached: 6:%u 10:%u 16:%u",
+          by_window[6], by_window[10], by_window[16]);
+    // Built with -DKIMI_BATCH_SAM_SKELETON_FLOOR=0 the batched fusion is the reference everywhere.
+    const bool floored = kSeqSamSkeletonMinWindow > 0u;
+    CHECK(floored ? floor_dropped > 0u : floor_dropped == 0u, "the floor changes %u trees", floor_dropped);
+    CHECK(batched_mismatch == 0u, "batched fusion differs from the floored fusion in %u cases", batched_mismatch);
+    CHECK(short_exact_lost == 0u && short_exact_padded > 0u, "short exact matches: %u padded as before, %u not",
+          short_exact_padded, short_exact_lost);
+    CHECK(floored ? weak_unpadded > 0u : weak_unpadded == 0u, "a short structural match no longer pads (%u)",
+          weak_unpadded);
+    std::printf("  %u cases, skeleton hits by window 6:%u 10:%u 16:%u, trees changed by the floor %u, short structural "
+                "padding removed %u, short exact padding kept %u\n",
+                cases, by_window[6], by_window[10], by_window[16], floor_dropped, weak_unpadded, short_exact_padded);
+
+    // A four-token exact match with seven continuation tokens fills the allotted rows from a two-node drafted tree,
+    // as sam_grace_fuse_tree does.
+    {
+        Table t4;
+        t4.enable(cfg);
+        std::vector<uint32_t> txt;
+        for (uint32_t i = 0u; i < 30u; i++) txt.push_back(20000u + i);
+        for (uint32_t i = 0u; i < 4u; i++) txt.push_back(30000u + i);  // w x y z
+        for (uint32_t i = 0u; i < 7u; i++) txt.push_back(31000u + i);  // its continuation
+        for (uint32_t i = 0u; i < 20u; i++) txt.push_back(40000u + i);
+        for (uint32_t i = 0u; i < 4u; i++) txt.push_back(30000u + i);  // w x y + root z
+        SeqSam& q = attach(t4, 3u);
+        const uint32_t c = uint32_t(txt.size()) - 1u;
+        q.sync(txt, c);
+        DSparkDraftTree got = dspark_tree(txt.back(), 2u, c, 4u), want = got;
+        const DSparkDraftTree drafted = got;
+        const uint32_t mask = fuse_seq_draft(&q, c, 8u, got);
+        SamFuseStats st{};
+        sam_grace_fuse_tree(q.sam, txt.data() + c - std::min(c, 64u), std::min(c, 64u), 8u, 1u, &want, nullptr, &st);
+        kimi::spec_boost::clamp_sam_stats_to_tree(drafted, want, st);
+        CHECK(st.match_len == 4u && want.num_nodes == 8u, "reference: match %u, %u rows", st.match_len, want.num_nodes);
+        CHECK(same_tree(got, want) && mask == st.sam_node_mask && got.num_nodes == 8u,
+              "short exact match fills the allotment (%u rows)", got.num_nodes);
+    }
+
+    // A verbatim copy (exact-token branch) is still proposed in full by the batched fusion.
+    Table tab;
+    tab.enable(cfg);
+    std::vector<uint32_t> doc;
+    for (uint32_t i = 0u; i < 120u; i++) doc.push_back(1000u + (i * 7919u) % 5003u);
+    std::vector<uint32_t> text = doc;
+    text.insert(text.end(), doc.begin(), doc.begin() + 40);  // the copy has started: 40 tokens repeated
+    SeqSam& s = attach(tab, 0u);
+    std::vector<uint32_t> all(text.begin(), text.end());
+    const uint32_t committed = uint32_t(all.size()) - 1u;
+    s.sync(all, committed);
+    for (uint32_t rows : {4u, 8u, 16u}) {
+        DSparkDraftTree t = dspark_tree(all.back(), 2u, committed, 9u);
+        const uint32_t mask = fuse_seq_draft(&s, committed, rows, t);
+        uint32_t chain = 0u;
+        for (uint32_t i = 1u, cur = 0u; i < t.num_nodes; i++) {
+            if (((mask >> i) & 1u) && t.parents[i] == int32_t(cur) && t.tokens[i] == doc[40u + chain]) {
+                cur = i;
+                chain++;
+            }
+        }
+        CHECK(chain + 1u >= rows - 1u, "rows %u: copy chain of %u SAM rows", rows, chain);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1098,6 +1306,7 @@ int main() {
     test_own_job_runs_inline();
     test_c1_query_not_decoding();
     test_pure_state();
+    test_skeleton_floor();
     if (g_fail) {
         std::printf("test_batch_sam_host: %d check(s) FAILED\n", g_fail);
         return 1;

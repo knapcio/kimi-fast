@@ -92,6 +92,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        tokens starts from the short-prompt prior DSPARK_WARM_MARGIN_SHORT_*; default 0; dspark_tree/kimi_dspark_tree.h)
 #   make EXTRA_CXXFLAGS=-DKIMI_IRLS_FIRST_REFIT=24  (acceptance estimator: first refit after 24 observed steps, then every
 #        100; default 0 = first refit after 100; both switches are part of the startup agreement)
+#   make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_SKELETON_FLOOR=1  (batched copy drafting takes skeleton matches only over the
+#        16-token window; default 0 = every window; spec_boost_v7/seq_sam.hpp; decision-policy bit, sched_v7/sched_v7.h)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
