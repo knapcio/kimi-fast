@@ -1,5 +1,6 @@
 // Decode streams, fixed scratch, and the MLA input all-gather.
 #pragma once
+#include "kimi_ptx.cuh"  // MOE_DEC_Q_* layout of the Q14.17 Down accumulators (KIMI_MOE_DOWN_Q1417)
 namespace kimi {
 bool DecodePipeline::init() {
     return cudaStreamCreateWithFlags(&wire, cudaStreamNonBlocking) == cudaSuccess &&
