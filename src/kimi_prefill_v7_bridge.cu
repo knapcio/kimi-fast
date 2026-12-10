@@ -1383,9 +1383,12 @@ bool PrefillV7Workspace::alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_
         return false;
     }
 
+    // Required, not optional: whether a pass may merge (one-pass C=1 prefill) depends on it, and every rank must
+    // decide that alike, so a rank without it fails the workspace (an agreed failure) instead of planning alone.
     if (cudaMalloc(&moe_sign_trace, size_t(KIMI_NUM_LAYERS) * 4u * sizeof(uint32_t)) != cudaSuccess) {
-        (void)cudaGetLastError();
         moe_sign_trace = nullptr;
+        free();
+        return false;
     }
     if (cudaMalloc(&moe_sign_cache, est_moe_sign_bytes) == cudaSuccess) {
         moe_sign_cache_bytes = est_moe_sign_bytes;

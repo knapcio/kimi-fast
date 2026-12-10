@@ -1218,7 +1218,10 @@ struct EngineInit {
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
         if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
         if (kimi::rkv::kCheckCorrupt) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCorrupt;
-        if (KIMI_PREFILL_ONE_PASS_FORCE_REDO) local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo;
+        if (KIMI_PREFILL_ONE_PASS_FORCE_REDO) {
+            local_d.config_flags |= kimi::kStartupConfigOnePassForceRedo |
+                                    (uint32_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) << kimi::kStartupConfigOnePassForceRedoShift);
+        }
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {
@@ -3577,12 +3580,46 @@ struct C1MergedPass {
         ck.n = 0u;
     }
     // A merged prepare that not every rank agreed: its slots and pages go back, the sequence is as before.
-    void unprepare() {
+    void unprepare() { shrink_to(0u); }
+    // Back to what the chunk plan's prepare holds for a chunk ending at `keep_end`: the checkpoint slots and the pages
+    // past that chunk return to their pools in the reverse order of their allocation, so the pools are exactly as if
+    // only the chunk had been prepared (0 = as before the prepare). The forward that wrote them, if it ran, is done.
+    void shrink_to(uint32_t keep_end) {
         if (ck.n == 0u) return;
-        sched_v7_c1_unprepare_prefill_pass(eng->sched, sid, pages_before, ck.slots, ck.n);
+        (void)cudaStreamSynchronize(eng->stream_main);
+        const uint32_t keep_pages = std::max(pages_before, (keep_end + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT);
+        sched_v7_c1_unprepare_prefill_pass(eng->sched, sid, keep_pages, ck.slots, ck.n);
         ck.n = 0u;
     }
 };
+
+// Prepare agreement of a pass the plan merged: the one byte agree_recoverable_status exchanges (so ranks whose plan
+// did not merge, which call that function, take part in the same exchange), with bit 2 set by a rank whose prepare
+// took the merge. The AND tells every rank whether all of them did; a rank that merged alone shrinks back to the
+// plan's chunk, so every rank runs the same forward pass.
+int32_t agree_merged_prepare(kimi::KimiEngine* eng, int32_t local_rc, bool merged_local, bool& merged_all) {
+    merged_all = false;
+    if (!eng->has_ctrl) {
+        merged_all = merged_local && local_rc == KIMI_BATCH_OK;
+        return local_rc;
+    }
+    local_rc = eng->with_sched_fault(local_rc);
+    uint8_t local_b = (local_rc == KIMI_BATCH_OK) ? uint8_t(1u | (merged_local ? 4u : 0u))
+                    : ((local_rc == KIMI_BATCH_ERR_ADMISSION) ? 2u : 0u);
+    uint8_t global_b = 0u;
+    if (kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_b, &global_b, 1u) == 0) {
+        return (local_rc != KIMI_BATCH_OK && local_rc != KIMI_BATCH_ERR_ADMISSION) ? local_rc : KIMI_BATCH_ERR_RDMA;
+    }
+    if ((global_b & 3u) == 1u) {
+        merged_all = (global_b & 4u) != 0u;
+        return KIMI_BATCH_OK;
+    }
+    if (global_b == 2u) return KIMI_BATCH_ERR_ADMISSION;
+    const int32_t non_adm_rc = (local_rc != KIMI_BATCH_OK && local_rc != KIMI_BATCH_ERR_ADMISSION)
+                                   ? local_rc : KIMI_BATCH_ERR_STATE;
+    const int32_t fatal_rc = eng->sync_ctrl_status(non_adm_rc);
+    return (fatal_rc != KIMI_BATCH_OK && fatal_rc != KIMI_BATCH_ERR_ADMISSION) ? fatal_rc : KIMI_BATCH_ERR_STATE;
+}
 
 // Prepare step of a pass the plan merged: the scheduler admits the merge only if its extra pages and slots are free
 // now; otherwise it prepares the plan's chunk and `pass` becomes that chunk.
@@ -3629,17 +3666,20 @@ bool c1_merged_pass_row_local(kimi::KimiEngine* eng, bool& read_ok) {
 }
 
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
-// Test build: every KIMI_PREFILL_ONE_PASS_FORCE_REDO-th merged pass counts as row-coupled, exactly where the traced
-// fallback flags enter the vote below.
-bool c1_force_redo(kimi::KimiEngine* eng) {
-    const uint64_t k = ++eng->pf_merged_passes;
-    if (k % uint64_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) != 0u) return false;
+// Test build: every KIMI_PREFILL_ONE_PASS_FORCE_REDO-th agreed merged pass counts as row-coupled, exactly where the
+// traced fallback flags enter the vote below (after they were read). The counters only move once the vote agreed,
+// so they stay equal on every rank.
+bool c1_force_redo_due(const kimi::KimiEngine* eng) {
+    return (eng->pf_merged_passes + 1u) % uint64_t(KIMI_PREFILL_ONE_PASS_FORCE_REDO) == 0u;
+}
+void c1_force_redo_count(kimi::KimiEngine* eng, bool forced) {
+    ++eng->pf_merged_passes;
+    if (!forced) return;
     ++eng->pf_forced_redos;
     if (eng->cfg.rank == 0u) {
         std::fprintf(stderr, "[one-pass] forced redo #%llu seq=%u tokens=%u\n",
                      (unsigned long long)eng->pf_forced_redos, eng->pf_vote_sid, eng->pf_vote_len);
     }
-    return true;
 }
 #endif
 
@@ -3656,8 +3696,8 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
     }
     bool read_ok = true;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
-    const bool forced = c1_force_redo(eng);  // counted on every rank, whatever the local status
-    const bool row_local = !forced && (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok);
+    const bool forced = c1_force_redo_due(eng);
+    const bool row_local = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok) && !forced;
 #else
     const bool row_local = (local == KIMI_BATCH_OK) && c1_merged_pass_row_local(eng, read_ok);
 #endif
@@ -3669,21 +3709,27 @@ int32_t c1_merged_pass_vote(kimi::KimiEngine* eng, KimiFastStatus frc, bool& row
     }
     if ((global_b & 1u) == 0u) return (local != KIMI_BATCH_OK) ? local : KIMI_BATCH_ERR_STATE;
     row_local_all = (global_b & 2u) != 0u;
+#if KIMI_PREFILL_ONE_PASS_FORCE_REDO
+    c1_force_redo_count(eng, forced);
+#endif
     return KIMI_BATCH_OK;
 }
 
 // A merged pass some rank ran with a row-coupled fallback is redone with the chunk plan from its start: the root
-// slot holds the KDA state and conv history at the start (copied before the forward) and the pages stay reserved;
-// nothing of the pass was published (that waits for the vote). The drafter keeps its context: the chunk plan's passes
-// ingest the same tap positions again, overwriting the merged pass's, and only the last row the merged pass held back
-// for the first draft step is dropped, so the chunk plan's first pass does not flush it at the wrong position. The
-// local outcome is agreed on every rank (this path only).
-int32_t c1_redo_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, uint32_t root_slot, C1MergedPass& held) {
-    (void)m;
-    held.release();
+// slot holds the KDA state and conv history at the start (copied before the forward); nothing of the pass was
+// published (that waits for the vote). The reservation shrinks to what the chunk plan's first pass holds (its pages,
+// no checkpoint slot), so the pools match the chunk plan's from here. The drafter keeps its context: the chunk plan's
+// passes ingest the same tap positions again, overwriting the merged pass's, and only the last row the merged pass
+// held back for the first draft step is dropped, so the chunk plan's first pass does not flush it at the wrong
+// position. The local outcome is agreed on every rank (this path only).
+int32_t c1_redo_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, uint32_t root_slot, uint32_t first_end,
+                            C1MergedPass& held) {
+    held.shrink_to(first_end);  // the chunk plan's first pass holds the pages up to its end, no checkpoint slot
     int32_t rc = eng->sync_kda_slot_to_engine(root_slot, eng->stream_main) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
     eng->pending_dspark_taps = 0u;
     eng->pending_dspark_ctx_preproj = false;
+    eng->last_step_logprobs.clear();  // the discarded head's logprobs (the chunk plan's last pass makes its own)
+    m.last_logprobs.clear();
     if (rc == KIMI_BATCH_OK && cudaStreamSynchronize(eng->stream_main) != cudaSuccess) rc = KIMI_BATCH_ERR_CUDA;
     if (eng->has_ctrl) rc = eng->sync_ctrl_status(rc);
     return rc;
@@ -3711,7 +3757,8 @@ int32_t c1_prefill_commit_ckpts(kimi::KimiEngine* eng, uint32_t sid, kimi::Batch
 // Post-forward part of a merged pass: the vote, then either the redo (`redo` set) or the publication of the
 // interior checkpoints followed by the rest of the pass as a chunk (c1_prefill_commit_chunk).
 int32_t c1_commit_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, KimiFastStatus frc, uint32_t len,
-                              uint32_t reg_prefix, uint32_t kda_sync_slot, C1MergedPass& held, bool& redo) {
+                              uint32_t chunk, uint32_t reg_prefix, uint32_t kda_sync_slot, C1MergedPass& held,
+                              bool& redo) {
     bool row_local_all = false;
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO
     eng->pf_vote_sid = held.sid;
@@ -3721,7 +3768,7 @@ int32_t c1_commit_merged_pass(kimi::KimiEngine* eng, kimi::BatchSeqMeta& m, Kimi
     if (vrc != KIMI_BATCH_OK) return vrc;
     if (!row_local_all) {
         redo = true;
-        return c1_redo_merged_pass(eng, m, kda_sync_slot, held);
+        return c1_redo_merged_pass(eng, m, kda_sync_slot, m.prefill_pos + chunk, held);
     }
     const uint32_t start = m.prefill_pos;
     const int32_t crc = c1_prefill_commit_ckpts(eng, held.sid, m, held.ck);
@@ -3842,11 +3889,19 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         {
             // Always reserve writable KDA root & check KDA slot admission upfront. A merged pass falls back to the
             // plan's chunk here unless its extra pages and checkpoint slots are free.
-            const SchedStatus pst = (pass.n_ckpt > 0u)
+            const bool planned_merge = pass.n_ckpt > 0u;
+            const SchedStatus pst = planned_merge
                 ? c1_prepare_merged_pass(eng, pass, m.prefill_pos, held, &kda_sync_slot, &need_kda_sync)
                 : sched_v7_c1_prepare_step(eng->sched, sid, m.prefill_pos + pass.len, 1u, 1u, &kda_sync_slot,
                                            &need_kda_sync, eng->stream_main);
-            const int32_t prep_rc = agree_recoverable_status(eng, c1_map_sched_err(pst));
+            bool merged_all = false;
+            const int32_t prep_rc = planned_merge
+                ? agree_merged_prepare(eng, c1_map_sched_err(pst), held.ck.n > 0u, merged_all)
+                : agree_recoverable_status(eng, c1_map_sched_err(pst));
+            if (prep_rc == KIMI_BATCH_OK && held.ck.n > 0u && !merged_all) {
+                held.shrink_to(m.prefill_pos + pass.chunk);
+                pass = SchedV7C1PrefillPass{pass.chunk, pass.chunk, 0u, {0u}};
+            }
             if (prep_rc != KIMI_BATCH_OK) {
                 held.unprepare();
                 if (prep_rc != KIMI_BATCH_ERR_ADMISSION) eng->c1_pf_run = kimi::KimiEngine::C1PrefillRun{};
@@ -3870,7 +3925,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         if (!snap_ok && frc == KIMI_FAST_OK) frc = KIMI_FAST_ERR_CUDA;
         bool redo = false;
         if (held.ck.n > 0u) {
-            crc = c1_commit_merged_pass(eng, m, frc, chunk, reg_prefix, kda_sync_slot, held, redo);
+            crc = c1_commit_merged_pass(eng, m, frc, chunk, pass.chunk, reg_prefix, kda_sync_slot, held, redo);
         } else {
             crc = (frc == KIMI_FAST_OK)
                 ? c1_prefill_commit_chunk(eng, sid, m, chunk, reg_prefix, kda_sync_slot, can_ctx_pf)

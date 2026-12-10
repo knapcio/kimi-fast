@@ -1451,11 +1451,13 @@ SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, 
 void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
                                         const uint32_t* ckpt_slots, uint32_t n_ckpt) {
     if (!eng || seq_id >= eng->cfg.max_seqs) return;
+    // Reverse allocation order: each pool's free list ends exactly as before the allocations.
     if (ckpt_slots) {
-        for (uint32_t i = 0u; i < n_ckpt; i++) eng->kda_pool.release_immediate(ckpt_slots[i], false);
+        for (uint32_t i = n_ckpt; i > 0u; i--) eng->kda_pool.release_immediate(ckpt_slots[i - 1u], false);
     }
     auto& seq = eng->seqs[seq_id];
-    // The pages were reserved by this prepare and never written: they return to the pool at once.
+    // The pages were reserved by this prepare and are not read again (never written, or written by a forward that has
+    // finished and is discarded): they return to the pool at once, last allocated first.
     while (seq.kv_pages.size() > pages_before) {
         eng->kv_pool.release_immediate(seq.kv_pages.back(), false);
         seq.kv_pages.pop_back();
@@ -1493,7 +1495,7 @@ SchedStatus sched_v7_c1_finalize_prefill_ckpt(SchedEngine* eng, uint32_t seq_id,
 // unregistered one (KV-only block, a block that already had a checkpoint) returns to the free list.
 void sched_v7_c1_release_kda_ckpts(SchedEngine* eng, const uint32_t* slots, uint32_t n) {
     if (!eng || !slots) return;
-    for (uint32_t i = 0u; i < n; i++) eng->kda_pool.release_immediate(slots[i], false);
+    for (uint32_t i = n; i > 0u; i--) eng->kda_pool.release_immediate(slots[i - 1u], false);
 }
 
 }  // extern "C"

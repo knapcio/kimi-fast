@@ -251,12 +251,86 @@ void test_unprepare() {
     CHECK(r.merged == 1u);
 }
 
+// After a redo, or when not every rank took the merge, the merged prepare shrinks back to the chunk plan's first
+// chunk: the pools (free lists in order, counters) and the sequence's pages and root must then equal those of an
+// engine that prepared only that chunk, so admission of later requests is the chunk plan's.
+struct PoolState {
+    std::vector<uint32_t> kda_free, kda_ref, repl_free, seq_pages;
+    std::vector<std::vector<uint32_t>> owner_free;
+    uint32_t kda_used = 0, kv_used = 0, kv_free = 0, root = 0;
+    bool operator==(const PoolState& o) const {
+        return kda_free == o.kda_free && kda_ref == o.kda_ref && repl_free == o.repl_free &&
+               seq_pages == o.seq_pages && owner_free == o.owner_free && kda_used == o.kda_used &&
+               kv_used == o.kv_used && kv_free == o.kv_free && root == o.root;
+    }
+};
+
+PoolState pool_state(SchedEngine* e, uint32_t sid) {
+    PoolState p;
+    p.kda_free = e->kda_pool.free_list;
+    p.kda_ref = e->kda_pool.refcount;
+    p.repl_free = e->kv_pool.repl_free;
+    p.owner_free = e->kv_pool.owner_free;
+    p.seq_pages = e->seqs[sid].kv_pages;
+    p.kda_used = e->kda_pool.used_slots;
+    p.kv_used = e->kv_pool.used_pages;
+    p.kv_free = e->kv_pool.free_pages_count;
+    p.root = e->seqs[sid].kda_root_slot;
+    return p;
+}
+
+// Prefills a 33,000-token prompt with the chunk plan up to the merged pass at 30,720 and returns the sequence.
+uint32_t prefill_to_merge(SchedEngine* e, const std::vector<uint32_t>& prompt) {
+    const uint32_t n = uint32_t(prompt.size());
+    uint32_t sid = 0, pos = 0;
+    SchedPrefixMatch pm{};
+    CHECK(sched_v7_seq_create(e, prompt.data(), n, 64u, 0, 1u, &sid, &pm) == SCHED_OK);
+    while (pos < 30720u) {
+        const bool replicated = pos < kKvCap;
+        const uint32_t len = sched_v7_c1_prefill_chunk(pos, n, replicated ? kKvCap : n, kMaxChunk, replicated);
+        CHECK(chunk_step(e, sid, pos, len));
+        pos += len;
+    }
+    return sid;
+}
+
+void test_shrink_equals_chunk_prepare() {
+    for (uint32_t slots : {4u, 24u}) {
+        auto a = make_engine(slots), b = make_engine(slots);
+        CHECK(a && b);
+        if (!a || !b) return;
+        const std::vector<uint32_t> prompt = make_prompt(33000u, 5u);
+        const uint32_t sa = prefill_to_merge(a.get(), prompt), sb = prefill_to_merge(b.get(), prompt);
+        const SchedV7C1PrefillPass pass = sched_v7_c1_prefill_pass(30720u, 33000u, 33000u, kMaxChunk, false, &kLimits);
+        CHECK(pass.n_ckpt == 2u && pass.chunk == 1792u);
+        uint32_t slot_a = 0, slot_b = 0, need = 0, merged = 0, pages_before = 0;
+        uint32_t ck[SCHED_V7_C1_MAX_KDA_CKPTS] = {};
+        // a: the chunk plan's prepare of its first chunk.
+        CHECK(sched_v7_c1_prepare_step(a.get(), sa, 30720u + pass.chunk, 1u, 1u, &slot_a, &need, 0) == SCHED_OK);
+        // b: the merged prepare, then the shrink the engine does on a redo or a merge not taken by every rank.
+        CHECK(sched_v7_c1_prepare_prefill_pass(b.get(), sb, 30720u + pass.chunk, 30720u + pass.len, pass.n_ckpt,
+                                               &slot_b, &need, ck, &merged, &pages_before, 0) == SCHED_OK);
+        const uint32_t keep = std::max(pages_before, (30720u + pass.chunk + kPage - 1u) / kPage);
+        sched_v7_c1_unprepare_prefill_pass(b.get(), sb, keep, ck, merged ? pass.n_ckpt : 0u);
+        const bool equal = pool_state(a.get(), sa) == pool_state(b.get(), sb) && slot_a == slot_b;
+        CHECK(equal);
+        // The chunk plan then continues identically on both.
+        CHECK(sched_v7_c1_finalize_step(a.get(), sa, nullptr, pass.chunk, 1u, 1u, slot_a, 0) == SCHED_OK);
+        CHECK(sched_v7_c1_finalize_step(b.get(), sb, nullptr, pass.chunk, 1u, 1u, slot_b, 0) == SCHED_OK);
+        const bool equal_after = pool_state(a.get(), sa) == pool_state(b.get(), sb);
+        CHECK(equal_after);
+        std::printf("  shrink after redo: %u KDA slots, merged=%u, equal to the chunk prepare=%d, after its finalize=%d\n",
+                    slots, merged, equal ? 1 : 0, equal_after ? 1 : 0);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_tight_pools();
     test_follow_ups();
     test_unprepare();
+    test_shrink_equals_chunk_prepare();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_onepass_sched_host: %d failure(s)\n", g_failures);
         return 1;

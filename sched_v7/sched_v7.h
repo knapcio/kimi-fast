@@ -666,9 +666,11 @@ SchedStatus sched_v7_c1_finalize_step(
 //      otherwise it prepares the step to `chunk_end` exactly as sched_v7_c1_prepare_step does (`*out_merged` = 0),
 //      so the merge never needs more than the chunk plan at that moment. The decision reads only pool state, which
 //      is identical on every rank. `*out_pages_before` is the page count before the call.
-//   2) `sched_v7_c1_unprepare_prefill_pass`: undoes a merged prepare that was not agreed by every rank (or whose
-//      forward never ran): the slots and the pages beyond `pages_before` return to their pools. The root's
-//      copy-on-write stays, as for any agreed-away prepare (same state, private slot).
+//   2) `sched_v7_c1_unprepare_prefill_pass`: shrinks a merged prepare: the slots and the pages beyond `pages_before`
+//      return to their pools in reverse allocation order, so the pools are exactly as if only the first
+//      `pages_before` pages had been prepared. Used for a prepare not agreed by every rank (back to the pages before
+//      it), a merge not taken by every rank and a redone pass (back to the plan's first chunk). The root's
+//      copy-on-write stays (same state, private slot), as the chunk's own prepare makes it.
 //   3) `sched_v7_c1_finalize_prefill_ckpt`, after the pass was agreed, once per checkpoint in order: advances the
 //      prefill by `count` tokens to the checkpoint's page boundary and registers the completed blocks with
 //      `ckpt_slot` as their KDA checkpoint (what sched_v7_c1_finalize_step does there with the root). The pass then
