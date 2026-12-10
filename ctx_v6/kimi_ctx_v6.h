@@ -574,6 +574,67 @@ KimiFastStatus ctx_v6_dsa_select_topk_strided_batched(
     uint32_t* d_out_counts,                      // [total_rows]
     cudaStream_t stream);
 
+// Returns 1 if libkimi_ctx_v6.a was compiled with KIMI_TURBO_DSA_TC=1, else 0.
+uint32_t ctx_v6_dsa_tc_compiled(void);
+
+#if defined(KIMI_TURBO_DSA_TC) && KIMI_TURBO_DSA_TC
+KimiFastStatus ctx_v6_dsa_select_topk_strided_tc(
+    const __nv_bfloat16* d_dsa_layer_base,
+    uint64_t dsa_page_stride_elems,
+    uint32_t max_local_pages,
+    const uint32_t* d_local_page_table,
+    uint32_t max_logical_pages,
+    const uint32_t* d_owned_logical_pages,
+    uint32_t num_owned_pages,
+    uint32_t committed_kv_len,
+    const __nv_bfloat16* d_stage_dsa,
+    uint32_t staged_count,
+    uint32_t include_staged,
+    const __nv_bfloat16* d_q_idx,
+    const __nv_bfloat16* d_head_w_bf16,
+    const float*         d_head_w_f32,
+    const uint32_t*      d_ancestor_mask,
+    const uint32_t*      d_node_depths,
+    uint32_t M,
+    uint32_t keep_k,
+    float*    d_scr_scores,
+    uint32_t* d_scr_pos,
+    uint32_t* d_scr_slots,
+    uint32_t  max_keys_cap,
+    uint32_t* d_scr_hist,
+    uint32_t* d_scr_meta,
+    uint32_t* d_out_slots,
+    uint32_t* d_out_pos,
+    float*    d_out_scores,
+    uint32_t* d_out_counts,
+    cudaStream_t stream);
+
+KimiFastStatus ctx_v6_dsa_select_topk_strided_batched_tc(
+    const __nv_bfloat16* d_dsa_layer_base,
+    uint64_t dsa_page_stride_elems,
+    uint32_t max_local_pages,
+    const CtxV6BatchDsaSeqDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map,
+    uint32_t num_seqs,
+    uint32_t total_rows,
+    uint32_t max_blks,
+    const __nv_bfloat16* d_q_idx,
+    const __nv_bfloat16* d_head_w_bf16,
+    const float*         d_head_w_f32,
+    uint32_t keep_k,
+    float*    d_scr_scores,
+    uint32_t* d_scr_pos,
+    uint32_t* d_scr_slots,
+    uint32_t  max_keys_cap,
+    uint32_t* d_scr_hist,
+    uint32_t* d_scr_meta,
+    uint32_t* d_out_slots,
+    uint32_t* d_out_pos,
+    float*    d_out_scores,
+    uint32_t* d_out_counts,
+    cudaStream_t stream);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

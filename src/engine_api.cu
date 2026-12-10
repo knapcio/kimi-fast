@@ -1161,6 +1161,7 @@ struct EngineInit {
                                   (eng->opt_moe_prewht_fc1    ? (1u << 13) : 0u) |
                                   (eng->opt_moe_postwht_4pass ? (1u << 14) : 0u) |
                                   (eng->turbo                 ? (1u << 15) : 0u) |  // lossy --turbo
+                                  (eng->turbo_dsa_tc()        ? kimi::kStartupSchedTurboDsaTc : 0u) |
                                   // --turbo weight profile (0 W4, 1 W6, 2 HYBRID); 0 without --turbo
                                   (eng->turbo ? ((kimi::turbo_profile() & 3u) << 22) : 0u) |
                                   // --turbo Foveated-EDV MoE unique-expert cap (0 = off); 0 without --turbo
@@ -1279,6 +1280,13 @@ struct EngineInit {
         local_d.config_flags |= (pf_fp8_built << kimi::kStartupConfigTurboPrefillFp8Shift) &
                                 kimi::kStartupConfigTurboPrefillFp8Mask;
 #endif
+        if (ctx_v6_dsa_tc_compiled() != 0u
+#if defined(KIMI_TURBO_DSA_TC) && KIMI_TURBO_DSA_TC
+            || true
+#endif
+        ) {
+            local_d.config_flags |= kimi::kStartupConfigTurboDsaTc;
+        }
         const kimi::MoeDecodeWhtTable& wht = eng->moe_dec_wht;
         const uint32_t nl = std::min<uint32_t>(eng->num_layers, KIMI_NUM_LAYERS);
         for (uint32_t l = 0u; l < nl; l++) {

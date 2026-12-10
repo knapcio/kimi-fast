@@ -97,6 +97,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PREFILL_FP8=1  (--turbo only, lossy: prefill routed-MoE FC1 on E4M3 tensor cores,
 #        MXFP8 activations x E4M3 weights; default 0 = not compiled, every mode exact as before; StartupDigest
 #        config_flags bits 8..10, use_prefill_v7 bits 22..23 in the NVMe fingerprint)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_DSA_TC=1       (--turbo only, lossy: strided DSA scoring on BF16 tensor cores
+#        (mma_m16n8k16_bf16), 64 keys/step double-buffered per 256-key page; default 0 = not compiled; StartupDigest
+#        config_flags bit 12, sched_ready bit 16 in the NVMe fingerprint; ctx_v6/dsa_indexer.cu,
+#        ctx_v6/test_ctx_v6_dsa_tc_ab)
 # Stack s151 (single quotes: make, not the shell, expands the variables):
 #   make 'EXTRA_CXXFLAGS=$(STACK151_LOSSLESS_FLAGS)' build/libkimi_fast.so
 #   make 'EXTRA_CXXFLAGS=$(STACK151_SIEVED_FLAGS)' build/libkimi_fast.so
