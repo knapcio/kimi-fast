@@ -12,6 +12,19 @@
 //   4. A request shorter than one refit interval runs entirely on the warm prior.
 //   5. The engine's estimator table (spec_boost_v7/seq_irls.hpp): scheduler sequences get their own slot, acquire
 //      resets a reused slot to the prior, and only single-session callers or the engine-wide build get null.
+//   6. Prior selection by prompt length: 2,048 prompt tokens select the short-prompt prior and 2,049 the default one
+//      in a KIMI_IRLS_SHORT_PRIOR=1 build; without it every prompt starts from exactly the default prior.
+//   7. Early first refit: it runs after exactly `first_refit` observed steps, then every refit interval; steps without
+//      an observation do not count; it waits for DSPARK_IRLS_FIRST_REFIT_MIN_OBS observations; a value outside
+//      (0, refit interval) keeps the regular schedule; the default build has none.
+//   8. Early-refit stability (the bounds of test_dspark_tree 1d-2): a single confident outlier moves b0 by at most 0.05
+//      and the slope by at most 0.10; with the minimum observation count every parameter stays finite, in bounds and
+//      within the trust region, and bins without observations keep their intercepts; alternating regimes swing b0
+//      by less than 0.25 per refit; on a stationary stream the early refit moves every observed bin toward the truth
+//      without overshooting it.
+//
+// Checks 1 and 4 follow the build's refit schedule, so the same source also runs as the variant build
+// (`-DKIMI_IRLS_SHORT_PRIOR=1 -DKIMI_IRLS_FIRST_REFIT=24`, test_irls_host_variant).
 //
 // Build: make -C dspark_tree test_irls_host                (CUDA headers from CUDA_HOME)
 //        make -C dspark_tree test_irls_host HOST_STUBS=1   (no CUDA toolkit required)
@@ -20,6 +33,7 @@
 #include "seq_irls.hpp"
 #include "spec_horizon.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +55,18 @@ int g_fail = 0;
 
 constexpr uint32_t kChain = DSPARK_BLOCK_SIZE;  // backbone depths 0..6
 constexpr uint32_t kRowCap = 12u;               // C=1 spec_cap at B=12
+constexpr uint32_t kBuildFirstRefit = uint32_t(KIMI_IRLS_FIRST_REFIT);
+constexpr uint32_t kLongPrompt = DSPARK_WARM_SHORT_PROMPT_TOKENS + 1u;
+
+// Refits after `steps` observed steps under this build's schedule.
+uint32_t expected_refits(uint32_t steps) {
+    const uint32_t interval = DSPARK_IRLS_REFIT_INTERVAL;
+    if (kBuildFirstRefit == 0u) return steps / interval;
+    return (steps < kBuildFirstRefit) ? 0u : 1u + (steps - kBuildFirstRefit) / interval;
+}
+
+// Observed steps before the first refit under this build's schedule.
+uint32_t steps_on_prior() { return kBuildFirstRefit ? kBuildFirstRefit : uint32_t(DSPARK_IRLS_REFIT_INTERVAL); }
 
 uint64_t mix(uint64_t x) {
     x += 0x9E3779B97F4A7C15ull;
@@ -168,7 +194,8 @@ void test_observe_step() {
         pos += n + 1u;
     }
     CHECK(std::memcmp(&a, &b, sizeof(a)) == 0, "estimator state differs from observe_tree + step_end");
-    CHECK(a.refits == 1u, "125 observed steps must refit once, got %u", a.refits);
+    CHECK(a.refits == expected_refits(125u), "125 observed steps must refit %u time(s), got %u",
+          expected_refits(125u), a.refits);
 }
 
 void test_per_sequence_scope() {
@@ -222,7 +249,7 @@ void test_engine_wide_scope_is_history_dependent() {
 }
 
 void test_short_request_runs_on_prior() {
-    std::printf("[4] a request shorter than one refit interval runs on the prior\n");
+    std::printf("[4] a request runs on the prior until its first refit (%u observed steps)\n", steps_on_prior());
     const Request shortr{9u, 160u, 0.9f, 0.8f};
     DSparkAcceptanceEstimator learning = prior();
     const std::vector<Step> s = run_request(shortr, learning);
@@ -234,9 +261,14 @@ void test_short_request_runs_on_prior() {
         pos += f.back().n_draft + 1u;
     }
     CHECK(s.size() < DSPARK_IRLS_REFIT_INTERVAL, "%zu steps", s.size());
-    CHECK(learning.refits == 0u, "refit inside a %zu-step request", s.size());
-    CHECK(s == f, "a sub-interval request differs from the frozen prior");
-    std::printf("  %zu steps, 0 refits, identical to the frozen prior\n", s.size());
+    CHECK(learning.refits == expected_refits(uint32_t(s.size())), "%u refit(s) inside a %zu-step request, want %u",
+          learning.refits, s.size(), expected_refits(uint32_t(s.size())));
+    const size_t on_prior = std::min<size_t>(s.size(), steps_on_prior());
+    CHECK(s.size() == f.size() || on_prior < s.size(), "step counts differ on the prior alone");
+    CHECK(std::equal(s.begin(), s.begin() + on_prior, f.begin()), "steps before the first refit differ from the prior");
+    if (kBuildFirstRefit == 0u) CHECK(s == f, "a sub-interval request differs from the frozen prior");
+    std::printf("  %zu steps, %u refit(s), the first %zu identical to the frozen prior\n", s.size(), learning.refits,
+                on_prior);
 }
 
 bool same(const DSparkAcceptanceEstimator& a, const DSparkAcceptanceEstimator& b) {
@@ -271,7 +303,7 @@ void test_engine_table() {
         DSparkAcceptanceEstimator stale = *reused;
         stale_steps = run_request(kTarget, stale);
     }
-    table.reset(3u);
+    table.reset(3u, kLongPrompt);
     CHECK(same(*reused, warm), "acquire did not restore the prior");
     CHECK(run_request(kTarget, *reused) == want, "a reused slot gives different steps than a fresh one");
     CHECK(same(*reused, solo), "a reused slot ends with different estimator bits than a fresh one");
@@ -298,6 +330,221 @@ void test_engine_table() {
     CHECK(!(sc == want), "feeding another sequence's steps into this estimator would go unnoticed");
 }
 
+void test_prior_selection() {
+    std::printf("[6] prior selection by prompt length (KIMI_IRLS_SHORT_PRIOR=%u)\n", uint32_t(KIMI_IRLS_SHORT_PRIOR));
+    CHECK(dspark_warm_prior_is_short(2048u, 1u) == 1u && dspark_warm_prior_is_short(1u, 1u) == 1u,
+          "a 2,048-token prompt must select the short prior");
+    CHECK(dspark_warm_prior_is_short(2049u, 1u) == 0u, "a 2,049-token prompt must keep the default prior");
+    CHECK(dspark_warm_prior_is_short(2048u, 0u) == 0u, "the short prior applies only when enabled");
+    CHECK(DSPARK_WARM_SHORT_PROMPT_TOKENS == 2048u, "short prompt limit %u", DSPARK_WARM_SHORT_PROMPT_TOKENS);
+
+    DSparkAcceptanceEstimator warm{};
+    dspark_acceptance_estimator_init(&warm, 1u, 1u);
+    const DSparkAcceptanceEstimator at2048 = kimi::spec_boost::margin_irls_prior_for_prompt(2048u);
+    const DSparkAcceptanceEstimator at2049 = kimi::spec_boost::margin_irls_prior_for_prompt(2049u);
+    CHECK(same(at2049, warm), "a 2,049-token prompt does not start from the default prior");
+    CHECK(same(kimi::spec_boost::margin_irls_prior_for_prompt(1048576u), warm), "a long prompt left the default prior");
+    if (KIMI_IRLS_SHORT_PRIOR == 0) {
+        CHECK(same(at2048, warm), "default build: a short prompt must start from exactly the default prior");
+    } else {
+        const float b[DSPARK_IRLS_NUM_BINS] = {DSPARK_WARM_MARGIN_SHORT_B0, DSPARK_WARM_MARGIN_SHORT_B1,
+                                               DSPARK_WARM_MARGIN_SHORT_B2, DSPARK_WARM_MARGIN_SHORT_B3,
+                                               DSPARK_WARM_MARGIN_SHORT_B4};
+        DSparkAcceptanceEstimator want = warm;  // same curvature, counts and schedule; other starting point
+        want.slope = DSPARK_WARM_MARGIN_SHORT_SLOPE;
+        for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) want.intercepts[k] = b[k];
+        CHECK(same(at2048, want), "a 2,048-token prompt does not start from the short prior");
+        CHECK(!same(at2048, at2049), "the short and the default prior are equal, so selection proves nothing");
+    }
+    // The table seeds a slot from the prompt length of each acquire, whatever the slot held before.
+    kimi::spec_boost::SeqIrlsTable<4u> table;
+    table.reset(1u, 2048u);
+    CHECK(same(*table.select(true, true, 1u), at2048), "acquire with 2,048 tokens seeds another prior");
+    table.reset(1u, 2049u);
+    CHECK(same(*table.select(true, true, 1u), at2049), "acquire with 2,049 tokens seeds another prior");
+    table.reset(1u, 2048u);
+    CHECK(same(*table.select(true, true, 1u), at2048), "a slot keeps the prior of its previous occupant");
+    CHECK(same(*table.select(true, true, 0u), warm), "resetting slot 1 touched slot 0");
+
+    // Same request, same prompt length: identical steps and estimator bits.
+    DSparkAcceptanceEstimator r1 = at2048, r2 = kimi::spec_boost::margin_irls_prior_for_prompt(2048u);
+    CHECK(run_request(kTarget, r1) == run_request(kTarget, r2) && same(r1, r2),
+          "the same request from the same prompt length is not reproducible");
+}
+
+// Observes one chain step: depths 0..n_obs-1 accepted except the last, features `feat`.
+void observe_chain(DSparkAcceptanceEstimator& est, uint32_t n_obs, float feat, uint32_t mask = 0u) {
+    DSparkDraftTree t{};
+    t.num_nodes = 1u + n_obs;
+    for (uint32_t i = 0u; i < DSPARK_MAX_TREE_NODES; i++) {
+        t.parent_top1_tok[i] = 0xFFFFFFFFu;
+        t.parent_cal_prob[i] = -1.0f;
+    }
+    uint32_t acc_draft[DSPARK_MAX_TREE_NODES] = {}, acc_path[DSPARK_MAX_TREE_NODES] = {};
+    for (uint32_t d = 0u; d < n_obs; d++) {
+        t.tokens[d + 1u] = 100u + d;
+        t.parents[d + 1u] = int32_t(d);
+        t.depths[d] = d;
+        t.parent_top1_tok[d] = 100u + d;
+        t.parent_feature[d] = feat;
+        t.parent_cal_prob[d] = dspark_acceptance_estimator_predict(&est, feat, d);
+    }
+    const uint32_t n_draft = n_obs - 1u;
+    for (uint32_t k = 0u; k <= n_draft; k++) acc_path[k] = k;
+    for (uint32_t k = 0u; k < n_draft; k++) acc_draft[k] = 100u + k;
+    dspark_acceptance_estimator_observe_step(&est, &t, acc_draft, acc_path, n_draft, 7u, mask);
+}
+
+void test_early_refit_trigger() {
+    std::printf("[7] early first refit: trigger and schedule (build KIMI_IRLS_FIRST_REFIT=%u)\n", kBuildFirstRefit);
+    CHECK(prior().first_refit == kBuildFirstRefit, "init seeds first_refit %u", prior().first_refit);
+    const float feat = dspark_margin_feature(0.6f, 1.0f);
+
+    // first_refit 24: refits after observed steps 24, 124, 224; masked steps do not count.
+    DSparkAcceptanceEstimator e = prior();
+    e.first_refit = 24u;
+    uint32_t observed = 0u, at[4] = {}, n_at = 0u;
+    for (uint32_t i = 0u; observed < 230u; i++) {
+        const uint32_t before = e.refits;
+        const bool masked = (i % 3u) == 2u;
+        observe_chain(e, 2u, feat, masked ? 0xFFFFFFFFu : 0u);
+        if (!masked) observed++;
+        CHECK(!masked || e.refits == before, "a step without observations triggered a refit");
+        if (e.refits != before && n_at < 4u) at[n_at++] = observed;
+    }
+    CHECK(n_at == 3u && at[0] == 24u && at[1] == 124u && at[2] == 224u, "refits after %u: %u %u %u, want 24 124 224",
+          n_at, at[0], at[1], at[2]);
+
+    // Fewer than DSPARK_IRLS_FIRST_REFIT_MIN_OBS observations: the early refit waits for them.
+    DSparkAcceptanceEstimator w = prior();
+    w.first_refit = 24u;
+    for (uint32_t i = 0u; i < 30u; i++) dspark_acceptance_estimator_step_end(&w);
+    CHECK(w.refits == 0u && w.total_observations == 0u, "an early refit ran without observations");
+    for (uint32_t i = 0u; i + 1u < DSPARK_IRLS_FIRST_REFIT_MIN_OBS; i++) {
+        dspark_acceptance_estimator_accumulate_obs(&w, 0u, feat, dspark_acceptance_estimator_predict(&w, feat, 0u), 1u);
+    }
+    dspark_acceptance_estimator_step_end(&w);
+    CHECK(w.refits == 0u, "an early refit ran with %u observations", w.total_observations);
+    dspark_acceptance_estimator_accumulate_obs(&w, 0u, feat, dspark_acceptance_estimator_predict(&w, feat, 0u), 1u);
+    dspark_acceptance_estimator_step_end(&w);
+    CHECK(w.refits == 1u && w.total_observations == DSPARK_IRLS_FIRST_REFIT_MIN_OBS,
+          "the early refit did not run at %u observations (refits %u)", w.total_observations, w.refits);
+
+    // first_refit 0 or >= the interval: the regular schedule exactly.
+    for (uint32_t fr : {0u, uint32_t(DSPARK_IRLS_REFIT_INTERVAL), 500u}) {
+        DSparkAcceptanceEstimator r = prior(), ref = prior();
+        r.first_refit = fr;
+        ref.first_refit = 0u;
+        for (uint32_t i = 0u; i < 250u; i++) {
+            observe_chain(r, 1u + (i % 4u), feat);
+            observe_chain(ref, 1u + (i % 4u), feat);
+        }
+        r.first_refit = 0u;
+        CHECK(same(r, ref) && ref.refits == 2u, "first_refit %u changed the regular schedule", fr);
+    }
+}
+
+void test_early_refit_stability() {
+    std::printf("[8] early first refit: stability bounds\n");
+    constexpr uint32_t kMin = DSPARK_IRLS_FIRST_REFIT_MIN_OBS;
+    // (a) One confidently wrong observation, then the early refit (1d-2 outlier bound).
+    {
+        DSparkAcceptanceEstimator e = prior();
+        e.first_refit = 1u;
+        const float b0 = e.intercepts[0], w0 = e.slope;
+        const float f = dspark_margin_feature(0.99f, 20.0f);
+        dspark_acceptance_estimator_accumulate_obs(&e, 0u, f, dspark_acceptance_estimator_predict(&e, f, 0u), 0u);
+        dspark_acceptance_estimator_refit(&e);
+        CHECK(std::fabs(e.intercepts[0] - b0) <= 0.05f && std::fabs(e.slope - w0) <= 0.10f,
+              "single outlier moved b0 %.4f, slope %.4f", double(e.intercepts[0] - b0), double(e.slope - w0));
+    }
+    // (b) The minimum count, all one outcome, at the most and least confident features: finite, in bounds, within the
+    // trust region, and unobserved bins unchanged.
+    for (uint32_t y = 0u; y <= 1u; y++) {
+        for (float conf : {0.01f, 0.5f, 0.999f}) {
+            DSparkAcceptanceEstimator e = prior();
+            e.first_refit = 1u;
+            const DSparkAcceptanceEstimator start = e;
+            const float f = dspark_margin_feature(conf, conf > 0.9f ? 64.0f : 0.0f);
+            for (uint32_t i = 0u; i < kMin; i++) {
+                dspark_acceptance_estimator_accumulate_obs(&e, 0u, f, dspark_acceptance_estimator_predict(&e, f, 0u), y);
+            }
+            dspark_acceptance_estimator_step_end(&e);
+            CHECK(e.refits == 1u, "no early refit at the minimum count");
+            CHECK(std::isfinite(e.slope) && e.slope >= 0.0f && e.slope <= DSPARK_IRLS_MAX_SLOPE &&
+                      std::fabs(e.slope - start.slope) <= DSPARK_IRLS_MAX_STEP,
+                  "y=%u conf=%.3f: slope %.4f", y, double(conf), double(e.slope));
+            for (uint32_t k = 0u; k < DSPARK_IRLS_NUM_BINS; k++) {
+                CHECK(std::isfinite(e.intercepts[k]) && std::fabs(e.intercepts[k]) <= DSPARK_IRLS_MAX_INTERCEPT &&
+                          std::fabs(e.intercepts[k] - start.intercepts[k]) <= DSPARK_IRLS_MAX_STEP,
+                      "y=%u conf=%.3f: b%u %.4f", y, double(conf), k, double(e.intercepts[k]));
+                CHECK(k == 0u || e.intercepts[k] == start.intercepts[k], "y=%u conf=%.3f: unobserved b%u moved", y,
+                      double(conf), k);
+            }
+        }
+    }
+    // (c) Alternating code / prose regimes, one C=1 chain per step, switching at every refit: b0 swings < 0.25.
+    // (d) Stationary short-prompt regime: the early refit moves every observed bin toward the truth, no overshoot.
+    const double p_code[5] = {0.75, 0.65, 0.58, 0.55, 0.52};
+    const double p_prose[5] = {0.55, 0.45, 0.40, 0.38, 0.35};
+    const float feat = dspark_margin_feature(0.75f, 1.5f);
+    uint64_t rng = 0x5EED123456789ABCull;
+    auto next_u = [&]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return double((rng >> 11u) & ((1ull << 53u) - 1ull)) / double(1ull << 53u);
+    };
+    auto chain_step = [&](DSparkAcceptanceEstimator& e, const double* pt) {
+        for (uint32_t d = 0u; d < 5u; d++) {
+            const uint32_t ok = (next_u() < pt[d]) ? 1u : 0u;
+            dspark_acceptance_estimator_accumulate_obs(&e, d, feat, dspark_acceptance_estimator_predict(&e, feat, d),
+                                                       ok);
+            if (!ok) break;
+        }
+        return dspark_acceptance_estimator_step_end(&e);
+    };
+    float max_swing = 0.0f;
+    for (uint32_t fr : {20u, 24u}) {
+        DSparkAcceptanceEstimator e = prior();
+        e.first_refit = fr;
+        float prev_b0 = e.intercepts[0];
+        uint32_t regime = 0u;
+        for (uint32_t step = 0u; step < 8u * DSPARK_IRLS_REFIT_INTERVAL; step++) {
+            if (chain_step(e, regime ? p_prose : p_code)) {
+                max_swing = std::max(max_swing, std::fabs(e.intercepts[0] - prev_b0));
+                prev_b0 = e.intercepts[0];
+                regime ^= 1u;
+            }
+        }
+        CHECK(e.refits >= 8u, "first_refit %u: only %u refits", fr, e.refits);
+    }
+    CHECK(max_swing < 0.25f, "alternating regimes swing b0 by %.4f >= 0.25", double(max_swing));
+
+    const double p_short[5] = {0.85, 0.80, 0.75, 0.72, 0.70};
+    double worst_gain = 1.0;
+    for (uint32_t trial = 0u; trial < 32u; trial++) {
+        DSparkAcceptanceEstimator e = prior();
+        e.first_refit = 24u;
+        double before[5], after[5];
+        for (uint32_t d = 0u; d < 5u; d++) before[d] = dspark_acceptance_estimator_predict(&e, feat, d);
+        uint32_t n_bin[5] = {};
+        for (uint32_t step = 0u; step < 24u; step++) {
+            const uint32_t obs0 = e.total_observations;
+            chain_step(e, p_short);
+            for (uint32_t d = 0u; d < e.total_observations - obs0; d++) n_bin[d]++;
+        }
+        CHECK(e.refits == 1u, "trial %u: no refit after 24 steps", trial);
+        for (uint32_t d = 0u; d < 5u; d++) {
+            after[d] = dspark_acceptance_estimator_predict(&e, feat, d);
+            if (n_bin[d] == 0u) continue;
+            CHECK(after[d] > before[d] && after[d] <= p_short[d] + 0.02,
+                  "trial %u depth %u: %.3f -> %.3f, truth %.2f", trial, d, before[d], after[d], p_short[d]);
+            worst_gain = std::min(worst_gain, (after[d] - before[d]) / (p_short[d] - before[d]));
+        }
+    }
+    std::printf("  max alternating swing %.4f, smallest fraction of the gap closed at an observed bin %.3f\n",
+                double(max_swing), worst_gain);
+}
+
 }  // namespace
 
 int main() {
@@ -306,6 +553,9 @@ int main() {
     test_engine_wide_scope_is_history_dependent();
     test_short_request_runs_on_prior();
     test_engine_table();
+    test_prior_selection();
+    test_early_refit_trigger();
+    test_early_refit_stability();
     if (g_fail) {
         std::printf("test_irls_host: %d check(s) FAILED\n", g_fail);
         return 1;

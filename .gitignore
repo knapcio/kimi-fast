@@ -11,6 +11,7 @@ ctx_v6/test_ctx_v6
 dspark_tree/test_dspark_tree
 dspark_tree/test_coupled_gumbel_gpu
 dspark_tree/test_irls_host
+dspark_tree/test_irls_host_variant
 dspark_tree/test_build_config
 dspark_tree/extra_cxxflags.stamp
 nvme_cache_v8/test_nvme_cache

@@ -41,6 +41,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        pass is redone with the chunk plan; outputs must equal the chunk-plan build; default 0 = compiled out)
 #   make EXTRA_CXXFLAGS=-DKIMI_WIDE_COPY_GATE=0     (wide 17..64-row copy verify: 0 = bet on every proposal; default 1 =
 #        only once the tail follows the source for 16 tokens; spec_boost_v7/copy_index.hpp; decision policy 6 vs 7)
+#   make EXTRA_CXXFLAGS=-DKIMI_IRLS_SHORT_PRIOR=1   (acceptance estimator: a sequence whose prompt has at most 2,048
+#        tokens starts from the short-prompt prior DSPARK_WARM_MARGIN_SHORT_*; default 0; dspark_tree/kimi_dspark_tree.h)
+#   make EXTRA_CXXFLAGS=-DKIMI_IRLS_FIRST_REFIT=24  (acceptance estimator: first refit after 24 observed steps, then every
+#        100; default 0 = first refit after 100; both switches are part of the startup agreement)
 # A change of EXTRA_CXXFLAGS rebuilds the objects (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
 NVCCFLAGS += $(EXTRA_CXXFLAGS)

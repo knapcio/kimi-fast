@@ -529,7 +529,12 @@ that runs alone drafts the same way whatever the server handled before it.
   prior (slope `0.67`, intercepts `-1.41 / -1.79 / -2.25 / -2.25 / -2.23`, refit every `100` steps) decides the widths
   until the first refit, so a short answer drafts on the prior alone. The prior is part of the startup agreement and
   can be set at build time (`DSPARK_WARM_MARGIN_*`, `DSPARK_IRLS_*`). `-DKIMI_IRLS_PER_SEQ=0` builds the old
-  engine-wide estimator for A/B runs.
+  engine-wide estimator for A/B runs. Two opt-in build switches change where a sequence starts and how soon it
+  learns: `-DKIMI_IRLS_SHORT_PRIOR=1` starts a sequence whose full prompt (a prefix-cache hit included) has at most
+  `2,048` tokens from a short-prompt prior (slope `0.67`, intercepts `-1.30 / -1.20 / -1.18 / -0.95 / -1.71`,
+  `DSPARK_WARM_MARGIN_SHORT_*`), chosen once at acquire; `-DKIMI_IRLS_FIRST_REFIT=N` refits first after `N` observed
+  steps (and at least `6` observations), then every `100`. Both are part of the startup agreement
+  (`dspark_irls_variant`, plus a record with the exact short-prompt prior).
 - **Copy index.** Each sequence owns a SAM and a skeleton SAM over its committed tokens only
   (`spec_boost_v7/seq_sam.hpp`, `spec_boost_v7/session_history.hpp`); every query appends the pending root explicitly.
   The skeleton is ingested token by token with rebuilds at absolute positions, so the index is a pure function of the
