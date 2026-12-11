@@ -628,24 +628,28 @@ int main(int argc, char** argv) {
             const Metrics m32 = compare_rows(h_out, h_ref_fp32, N, kimi_vision::VisionConfig::kTextHidden);
             std::printf("  [%s] grid=%ux%ux%u L=%u N=%u | %.2f ms | vs FP32: rel_l2=%.4e max_abs=%.4e min_cos=%.5f med_cos=%.5f",
                         tc.name.c_str(), tc.t, tc.gh, tc.gw, L, N, ms, m32.rel_l2, m32.max_abs, m32.min_cos, m32.med_cos);
-            Metrics m16{};
+            Metrics m16{}, m_ref{};
             const bool have_bf16 = !tc.ref_bf16_path.empty();
             if (have_bf16) {
                 const auto h_ref_bf16 = read_f32_file(tc.ref_bf16_path, size_t(N) * kimi_vision::VisionConfig::kTextHidden);
-                m16 = compare_rows(h_out, h_ref_bf16, N, kimi_vision::VisionConfig::kTextHidden);
-                std::printf(" | vs BF16: rel_l2=%.4e min_cos=%.5f", m16.rel_l2, m16.min_cos);
+                m16   = compare_rows(h_out, h_ref_bf16, N, kimi_vision::VisionConfig::kTextHidden);
+                m_ref = compare_rows(h_ref_bf16, h_ref_fp32, N, kimi_vision::VisionConfig::kTextHidden);
+                std::printf(" | vs BF16: rel_l2=%.4e min_cos=%.5f med_cos=%.5f | ref BF16v32: rel_l2=%.4e min_cos=%.5f",
+                            m16.rel_l2, m16.min_cos, m16.med_cos, m_ref.rel_l2, m_ref.min_cos);
             }
             std::printf("\n");
-            // Compare against both BF16 (tight: same precision) and FP32 (allows 27-layer BF16 rounding drift,
-            // which on 4-frame clips reaches ~7.8e-2 even between PyTorch BF16 and PyTorch FP32).
-            const double fp32_lim = (tc.t > 1u) ? 0.12 : 0.08;
-            CHECK_TRUE(m32.all_finite && m32.rel_l2 <= fp32_lim && m32.min_cos >= 0.97,
-                       "FP32 parity failed on %s: finite=%d rel_l2=%.4e min_cos=%.5f",
-                       tc.name.c_str(), int(m32.all_finite), m32.rel_l2, m32.min_cos);
+            // Compare against both BF16 (tight: same precision) and FP32 (calibrated against PyTorch's own
+            // BF16-vs-FP32 drift: on flat/synthetic patches like colors_rgb_900x300, 27 pre-norm BF16 blocks
+            // already drift to rel_l2=7.52e-2, min_cos=0.80255 between PyTorch BF16 and PyTorch FP32).
+            const double fp32_lim     = have_bf16 ? std::max(0.08, 1.25 * m_ref.rel_l2) : ((tc.t > 1u) ? 0.12 : 0.08);
+            const double fp32_min_cos = have_bf16 ? std::min(0.97, m_ref.min_cos - 0.03) : 0.75;
+            CHECK_TRUE(m32.all_finite && m32.rel_l2 <= fp32_lim && m32.med_cos >= 0.998 && m32.min_cos >= fp32_min_cos,
+                       "FP32 parity failed on %s: finite=%d rel_l2=%.4e (lim %.4e) min_cos=%.5f (lim %.5f) med_cos=%.5f",
+                       tc.name.c_str(), int(m32.all_finite), m32.rel_l2, fp32_lim, m32.min_cos, fp32_min_cos, m32.med_cos);
             if (have_bf16) {
-                CHECK_TRUE(m16.all_finite && m16.rel_l2 <= 5.0e-2 && m16.min_cos >= 0.98,
-                           "BF16 parity failed on %s: finite=%d rel_l2=%.4e min_cos=%.5f",
-                           tc.name.c_str(), int(m16.all_finite), m16.rel_l2, m16.min_cos);
+                CHECK_TRUE(m16.all_finite && m16.rel_l2 <= 5.0e-2 && m16.min_cos >= 0.98 && m16.med_cos >= 0.999,
+                           "BF16 parity failed on %s: finite=%d rel_l2=%.4e min_cos=%.5f med_cos=%.5f",
+                           tc.name.c_str(), int(m16.all_finite), m16.rel_l2, m16.min_cos, m16.med_cos);
             }
 
             batch_grids.push_back(g);
