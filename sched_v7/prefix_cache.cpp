@@ -1226,19 +1226,24 @@ uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid) {
 }
 
 // The disk chain can only extend an ordinary full checkpoint. Stop before the first
-// RAM-only page, even if its KDA checkpoint has since been thinned.
+// RAM-only page, even if its KDA checkpoint has since been thinned. That page is found on the
+// whole chain (walk with prompt_len 0), the walk sched_v7_prefix_cache_commit_restore rejects
+// on, so no block is read from disk only to be refused there.
 uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
                                 uint32_t* full_blocks, uint32_t* disk_limit) {
     using namespace kimi::sched;
     if (!full_blocks || !disk_limit) return 0u;
     *full_blocks = 0u;
     if (!eng || !tokens || len < 2u) { *disk_limit = 0u; return 0u; }
-    *disk_limit = std::min({*disk_limit, (len - 1u) >> SCHED_PAGE_SHIFT, eng->cfg.max_seq_pages});
-    *full_blocks = uint32_t(walk_prefix(eng, tokens, *disk_limit, len) + 1);
+    const uint32_t walk_limit = std::min({*disk_limit, (len - 1u) >> SCHED_PAGE_SHIFT, eng->cfg.max_seq_pages});
+    *disk_limit = walk_limit;
+    walk_prefix(eng, tokens, walk_limit, 0u);
     const auto& chain = eng->prefix_cache.match_scratch;
     for (uint32_t b = 0; b < chain.size(); ++b) {
         if (chain[b]->tip_derived) { *disk_limit = b; break; }
     }
+    // The RAM hit and the tip below follow the lookup's walk (prefix_cache_lookup_and_pin).
+    *full_blocks = uint32_t(walk_prefix(eng, tokens, walk_limit, len) + 1);
     const uint32_t aligned = *full_blocks * SCHED_PAGE_TOKENS;
     bool transfer = false;
     const auto* tip = match_tip(eng, tokens, len, len, aligned, transfer);
