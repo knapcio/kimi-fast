@@ -16,6 +16,9 @@
 //   - the single-pass eviction picks the same victims in the same order as a fresh scan before every victim.
 #include "sched_v7.h"
 #include "sched_internal.h"
+#include "restore_ancestors.h"
+#include "prefill_pick.h"
+#include "tip_retry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -24,6 +27,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <random>
 #include <tuple>
 #include <vector>
 
@@ -45,7 +49,7 @@ constexpr uint32_t kWorld = 6u;
 using EnginePtr = std::unique_ptr<SchedEngine, decltype(&sched_v7_free)>;
 
 EnginePtr make_engine(uint32_t repl_pages, uint32_t rank = 0u, uint32_t shards = 8192, bool device = false,
-                      bool cap = false, uint32_t max_pages = 1024) {
+                      bool cap = false, uint32_t max_pages = 1024, uint32_t slots = 0) {
     SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
     cfg.world_size = kWorld;
     cfg.rank = rank;
@@ -53,6 +57,7 @@ EnginePtr make_engine(uint32_t repl_pages, uint32_t rank = 0u, uint32_t shards =
     cfg.kv_phys_pages = shards;
     cfg.repl_kv_pages = repl_pages;
     cfg.max_seq_pages = max_pages;
+    if (slots) cfg.kda_slab_slots = slots;
     cfg.admission_context = cap ? max_pages * kPage : 0;
     cfg.num_kda_layers = 1;
     cfg.num_mla_layers = 1;
@@ -356,6 +361,16 @@ void test_noncanonical_hit(uint32_t block) {
     CHECK(sid != SCHED_INVALID_SEQ);
     if (sid == SCHED_INVALID_SEQ) return;
     CHECK(e->seqs[sid].kv_pages[block] % kWorld == block + 1);
+    uint32_t full = 0, limit = 8;
+    CHECK(sched_v7_probe_restore(e.get(), prompt.data(), prompt.size(), &full, &limit) == block * kPage);
+    CHECK(limit == block);
+    {
+        kimi::sched::RestoreAncestors ancestors(e.get());
+        uint32_t pages[8], slot;
+        const auto free_before = pool.free_count();
+        CHECK(ancestors.prepare(prompt.data(), prompt.size(), block, block + 2, pages, &slot) == SCHED_ERR_STATE);
+        CHECK(pool.free_count() == free_before);
+    }
     release(e.get(), sid);
     CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), end + 1) == block + 1);
     CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == block);
@@ -860,6 +875,43 @@ void test_shared_page_budget(uint32_t rank, bool device) {
     CHECK(check_budget(fresh.get(), p, 4 * kPage - p.size() + 2) == SCHED_ERR_KV_CAP);
 }
 
+void test_restore_keeps_ram_ancestor(uint32_t rank, bool device) {
+    for (bool cap : {false, true}) {
+        auto e = make_engine(0, rank, 6, device, cap);
+        CHECK(e);
+        if (!e) return;
+        auto prompt = make_prompt(7 * kPage + 1, 234);
+        auto sid = run_prefill(e.get(), {prompt.begin(), prompt.begin() + kPage}, 1);
+        CHECK(sid != SCHED_INVALID_SEQ);
+        if (sid == SCHED_INVALID_SEQ) return;
+        release(e.get(), sid);
+        uint32_t pages[6], slot;
+        {
+            kimi::sched::RestoreAncestors ancestors(e.get());
+            const auto rc = ancestors.prepare(prompt.data(), prompt.size(), 1, 7, pages, &slot);
+            CHECK(rc == SCHED_ERR_ADMISSION);
+            if (rc == SCHED_OK) sched_v7_prefix_cache_abort_restore(e.get(), 6, pages, slot);
+        }
+        CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == 1);
+        // Both rollback and successful publication release the ancestor pins.
+        for (bool commit : {false, true}) {
+            {
+                kimi::sched::RestoreAncestors ancestors(e.get());
+                const auto rc = ancestors.prepare(prompt.data(), prompt.size(), 1, 3, pages, &slot);
+                CHECK(rc == SCHED_OK);
+                if (rc != SCHED_OK) return;
+                CHECK(e->prefix_cache.nodes.begin()->second->pin_count == 1);
+                if (commit)
+                    CHECK(sched_v7_prefix_cache_commit_restore(e.get(), prompt.data(), 1, 3, pages, slot) == SCHED_OK);
+                else
+                    sched_v7_prefix_cache_abort_restore(e.get(), 2, pages, slot);
+            }
+            for (const auto& entry : e->prefix_cache.nodes) CHECK(entry.second->pin_count == 0);
+            CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == (commit ? 3u : 1u));
+        }
+    }
+}
+
 void test_restore_then_refuse(uint32_t rank, bool device) {
     auto e = make_engine(0, rank, 4, device, true);
     CHECK(e);
@@ -916,6 +968,56 @@ void test_replica_fallback_budget(uint32_t rank, bool device) {
     CHECK(grow(e.get(), sid, 63 - SCHED_MAX_TREE_PER_SEQ, 94));
     release(e.get(), peer);
     release(e.get(), sid);
+}
+
+// A new head can use both an evicted leaf and the replica its eviction exposes.
+void test_reclaim_replica_chain(uint32_t rank, bool device, uint32_t replicas) {
+    auto e = make_engine(replicas, rank, kWorld, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto cached = run_prefill(e.get(), make_prompt(2 * kPage, 251), 1);
+    CHECK(cached != SCHED_INVALID_SEQ);
+    if (cached == SCHED_INVALID_SEQ) return;
+    std::vector<uint32_t> held;
+    for (uint32_t r = 0; r < kWorld; ++r)
+        while (e->kv_pool.free_count_for_owner(r)) held.push_back(e->kv_pool.alloc_page_for_owner(r, true));
+    auto prompt = make_prompt(kPage + 1, 252);
+    CHECK(check_budget(e.get(), prompt, 1) == SCHED_ERR_KV_CAP);
+    release(e.get(), cached);
+    CHECK(check_budget(e.get(), prompt, 1) == SCHED_OK);
+    CHECK(run_prefill(e.get(), prompt, 1) != SCHED_INVALID_SEQ);
+    for (auto page : held) e->kv_pool.release_immediate(page);
+}
+
+void test_matching_leaf_after_free_replica(uint32_t rank, bool device) {
+    auto e = make_engine(4, rank, 9, device, true);
+    CHECK(e);
+    if (!e) return;
+    // A live nine-page prompt holds every shard. Publish checkpoints on blocks 0 and 2.
+    CHECK(run_prefill(e.get(), make_prompt(9 * kPage, 273), 1) != SCHED_INVALID_SEQ);
+    auto prompt = make_prompt(3 * kPage, 274);
+    auto seed = run_prefill(e.get(), {prompt.begin(), prompt.begin() + kPage}, 1);
+    CHECK(seed != SCHED_INVALID_SEQ);
+    if (seed == SCHED_INVALID_SEQ) return;
+    release(e.get(), seed);
+    seed = run_prefill(e.get(), prompt, 1);
+    CHECK(seed != SCHED_INVALID_SEQ);
+    if (seed == SCHED_INVALID_SEQ) return;
+    release(e.get(), seed);
+    CHECK(e->kv_pool.repl_free.size() == 1 && e->kv_pool.free_count() == 1);
+    SchedPrefixMatch pm{};
+    uint32_t sid, slot, need;
+    // One more output would open block 3 after block 1 has already become pinned.
+    CHECK(check_budget(e.get(), prompt, 2) == SCHED_ERR_KV_CAP);
+    CHECK(check_budget(e.get(), prompt, 1) == SCHED_OK);
+    const auto rc = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm);
+    CHECK(rc == SCHED_OK && pm.matched_tokens == kPage);
+    if (rc != SCHED_OK) return;
+    for (uint32_t end : {2 * kPage, 3 * kPage}) {
+        CHECK(sched_v7_c1_prepare_step(e.get(), sid, end, 1, 1, &slot, &need, 0) == SCHED_OK);
+        CHECK(sched_v7_c1_finalize_step(e.get(), sid, nullptr, kPage, 1, 1, slot, 0) == SCHED_OK);
+    }
+    CHECK(evictions(e.get()) == 1 && e->seqs[sid].committed_pos == prompt.size());
 }
 
 void test_known_pin_union(uint32_t rank, bool device) {
@@ -1041,16 +1143,709 @@ void time_budget(uint32_t lanes, uint32_t len, bool device) {
                 lanes, len, outputs, overload ? "refused" : "admitted", samples[0][7], samples[1][7]);
 }
 
+#if KIMI_COALESCE_COLD_PREFIX
+void test_decode_releases_follower(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 18, device);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(kPage + 1, 200);
+    uint32_t leader = SCHED_INVALID_SEQ, follower = SCHED_INVALID_SEQ, slot = SCHED_INVALID_SLOT, need;
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), kPage, 64, 0, 1, &leader, nullptr) == SCHED_OK);
+    CHECK(sched_v7_cold_prefix_producer(e.get(), prompt.data(), prompt.size()) == leader);
+    CHECK(sched_v7_c1_prepare_step(e.get(), leader, kPage, 1, 1, &slot, &need, 0) == SCHED_OK);
+    CHECK(sched_v7_c1_finalize_step(e.get(), leader, nullptr, kPage, 1, 1, slot, 0) == SCHED_OK);
+    if (leader == SCHED_INVALID_SEQ) return;
+    CHECK(e->seqs[leader].state == SCHED_SEQ_DECODE);
+    uint64_t decoding = 0;
+    CHECK(sched_v7_cold_prefix_overlap(e.get(), prompt.data(), prompt.size(), &decoding) == SCHED_INVALID_SEQ);
+    CHECK(decoding == (uint64_t{1} << leader));
+    SchedPrefixMatch pm{};
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &follower, &pm) == SCHED_OK);
+    CHECK(pm.matched_tokens == kPage && follower != leader);
+}
+#endif
+
+#if KIMI_PARTIAL_TIP_CACHE
+void publish_tip(SchedEngine* e, const std::vector<uint32_t>& tokens) {
+    const auto sid = run_prefill_published(e, tokens);
+    CHECK(sid != SCHED_INVALID_SEQ && sched_v7_seq_can_cache_tip(e, sid));
+    CHECK(sched_v7_seq_release_with_tip(e, sid, nullptr) == SCHED_OK);
+}
+
+void test_root_private_after_eviction(uint32_t rank, bool device, bool batch) {
+    auto e = make_engine(0, rank, 18, device, false, 16, 2);
+    CHECK(e);
+    if (!e) return;
+    // Leave an unrelated KV-only leaf available to the global LRU.
+    auto warm = run_prefill(e.get(), make_prompt(kPage, 220), 1);
+    CHECK(warm != SCHED_INVALID_SEQ);
+    if (warm == SCHED_INVALID_SEQ) return;
+    release(e.get(), warm);
+    sched_v7_prefix_cache_reclaim_kda_slots(e.get(), 1);
+    CHECK(e->prefix_cache.nodes.size() == 1 &&
+          e->prefix_cache.nodes.begin()->second->kda_ckpt_slot == SCHED_INVALID_SLOT);
+    auto prompt = make_prompt(255, 201);
+    publish_tip(e.get(), prompt);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    prompt.push_back(1);
+    uint32_t sid = SCHED_INVALID_SEQ, slot = SCHED_INVALID_SLOT;
+    SchedPrefixMatch pm{};
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm) == SCHED_OK);
+    CHECK(pm.matched_tokens == 255);
+    CHECK(run_prefill(e.get(), make_prompt(1, 202), 1) != SCHED_INVALID_SEQ);
+    CHECK(e->kda_pool.free_list.empty());
+    const auto epoch = e->current_epoch;
+    if (batch) {
+        CHECK(sched_v7_set_inplace_non_speculative(e.get(), 1) == SCHED_OK);
+        BatchedStepDescriptor step{};
+        CHECK(sched_v7_build_batch_active(e.get(), &sid, 1, nullptr, nullptr, nullptr, 1, 0.7f, &step, 0) == SCHED_OK);
+        CHECK(step.num_rows == 1 && step.rows[0].seq_id == sid && step.rows[0].kda_in_slot == pm.kda_ckpt_slot);
+        slot = step.rows[0].kda_out_slot;
+    } else {
+        CHECK(sched_v7_prepare_writable_kda_root(e.get(), sid, &slot, nullptr) == SCHED_OK);
+        CHECK(e->current_epoch == epoch);
+    }
+    CHECK(slot == pm.kda_ckpt_slot && e->kda_pool.refcount[slot] == 1);
+    CHECK(e->prefix_cache.nodes.size() == 1 && !e->prefix_cache.tips[0].length);
+}
+
+void test_decode_root_private_after_eviction(uint32_t rank, bool device, bool logged) {
+    auto e = make_engine(0, rank, 18, device, false, 16, 2);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(15, 257);
+    publish_tip(e.get(), prompt);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    prompt.push_back(1);
+    uint32_t sid;
+    SchedPrefixMatch pm{};
+    const auto rc = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 8, 0, 1, &sid, &pm);
+    CHECK(rc == SCHED_OK && pm.matched_tokens == 15);
+    if (rc != SCHED_OK) return;
+    // Finish a mirror-only suffix. The scheduler still holds its shared input root.
+    CHECK(sched_v7_c1_finalize_step(e.get(), sid, nullptr, 1, 1, 0, SCHED_INVALID_SLOT, nullptr) == SCHED_OK);
+    CHECK(run_prefill(e.get(), make_prompt(1, 258), 1) != SCHED_INVALID_SEQ);
+    e->cfg.tree_log_decode = logged;
+    sched_v7_set_inplace_non_speculative(e.get(), 1);
+    uint32_t widths[SCHED_MAX_SEQS]{};
+    widths[sid] = logged ? 2 : 1;
+    BatchedStepDescriptor batch{};
+    CHECK(sched_v7_build_batch_active(e.get(), &sid, 1, widths, nullptr, nullptr, 1, 0.7f, &batch, 0) == SCHED_OK);
+    CHECK(batch.num_seqs == 1 && batch.rows[0].kda_out_slot == pm.kda_ckpt_slot && e->private_root(pm.kda_ckpt_slot));
+}
+
+void test_shared_tip_fence(uint32_t rank, bool device, uint8_t* peer_vote) {
+    auto e = make_engine(0, rank, 18, device, false, 16, 2);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(250, 231);
+    publish_tip(e.get(), prompt);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    prompt.push_back(1);
+    uint32_t ids[2]{};
+    for (auto& sid : ids) {
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == 250);
+    }
+    CHECK(sched_v7_set_inplace_non_speculative(e.get(), 1) == SCHED_OK);
+    BatchedStepDescriptor batch{};
+    auto build = [&](uint32_t sid) {
+        return sched_v7_build_batch_active(e.get(), &sid, 1, nullptr, nullptr, nullptr, 1, 0.7f, &batch, 0);
+    };
+    CHECK(build(ids[0]) == SCHED_OK);
+    SchedSeqCommitReq cm{};
+    cm.seq_id = ids[0];
+    cm.accepted_count = 1;
+    cm.accepted_tokens[0] = prompt.back();
+    cm.winning_kda_slot = batch.rows[0].kda_out_slot;
+    CHECK(sched_v7_commit_batch(e.get(), &batch, &cm, 1, 0, 0) == SCHED_OK);
+    SchedMemUsage usage{};
+    sched_v7_get_mem_usage(e.get(), &usage);
+    CHECK(!usage.kda_slots_retired_pending && !usage.kv_pages_retired_pending && !usage.seqs_retired_pending);
+    if (peer_vote) {
+        // Only rank zero still needs the fence. Peers must discard even a fully runnable first plan.
+        if (rank) sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+        uint32_t widths[SCHED_MAX_SEQS]{};
+        widths[ids[0]] = 1;  // Private decoder root can advance even before the fence.
+        unsigned builds = 0, fences = 0;
+        const auto st = kimi::sched::build_with_tip_fence(e.get(), batch, [&] {
+            ++builds;
+            return sched_v7_build_batch_active(e.get(), ids, 2, widths, nullptr, nullptr, 1, 0.7f, &batch, 0);
+        }, [&](uint8_t local, uint8_t& agreed) {
+            if (builds == 1) {
+                if (!rank) *peer_vote = local;
+                else CHECK(local != *peer_vote);
+                agreed = local & *peer_vote;
+            } else agreed = local;
+            return true;
+        }, [&] {
+            ++fences;
+            sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+            return SCHED_OK;
+        });
+        CHECK(st == SCHED_OK && builds == 2 && fences == 1 && batch.num_seqs == 2);
+        return;
+    }
+    unsigned attempts = 0, votes = 0, fences = 0;
+    const auto rc = kimi::sched::step_with_tip_retry(e.get(), [&] {
+        ++attempts;
+        const auto st = build(ids[1]);
+        CHECK(st == (attempts == 1 ? SCHED_ERR_ADMISSION : SCHED_OK));
+        return st == SCHED_OK ? KIMI_BATCH_OK : KIMI_BATCH_ERR_ADMISSION;
+    }, [&](uint8_t local, uint8_t& agreed) {
+        ++votes;
+        CHECK(!local);
+        agreed = local;
+        return true;
+    }, [&] {
+        ++fences;
+        sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+        return KIMI_BATCH_OK;
+    });
+    CHECK(rc == KIMI_BATCH_OK && attempts == 2 && votes == 1 && fences == 1);
+    CHECK(batch.num_rows == 1 && batch.rows[0].kda_in_slot == batch.rows[0].kda_out_slot);
+    // This rank has no remaining pending tip, but a peer requests a fence. A failed
+    // fence vote must return to the caller without making a second reservation.
+    attempts = 0;
+    fences = 0;
+    CHECK(kimi::sched::step_with_tip_retry(e.get(), [&] {
+        ++attempts;
+        return KIMI_BATCH_ERR_ADMISSION;
+    }, [](uint8_t local, uint8_t& agreed) {
+        CHECK(local == 1);
+        agreed = 0;
+        return true;
+    }, [&] {
+        ++fences;
+        return KIMI_BATCH_ERR_CUDA;
+    }) == KIMI_BATCH_ERR_CUDA);
+    CHECK(attempts == 1 && fences == 1);
+}
+
+void test_reclaim_replica_tip_budget(uint32_t rank, bool device, uint32_t replicas) {
+    auto e = make_engine(replicas, rank, 6, device, true);
+    CHECK(e);
+    if (!e) return;
+    publish_tip(e.get(), make_prompt(13, 232));
+    CHECK(is_repl(e->prefix_cache.tips[0].page));
+    // The final head page needs the tip's replica after its fence.
+    uint32_t held[kWorld];
+    for (uint32_t r = 0; r < kWorld; ++r) held[r] = e->kv_pool.alloc_page_for_owner(r, true);
+    const auto request = make_prompt((replicas - 1) * kPage + 1, 233);
+    CHECK(check_budget(e.get(), request, 1) == SCHED_ERR_KV_CAP);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    CHECK(run_prefill(e.get(), request, 1) != SCHED_INVALID_SEQ);
+    CHECK(!e->prefix_cache.tips[0].length);
+    for (auto page : held) e->kv_pool.release_immediate(page);
+}
+
+void test_replica_tip_copy_donor(uint32_t rank, bool device) {
+    auto e = make_engine(2, rank, kWorld, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(13, 255);
+    publish_tip(e.get(), prompt);
+    publish_tip(e.get(), make_prompt(21, 256));
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    const auto src = e->prefix_cache.tips[0].page, donor = e->prefix_cache.tips[1].page;
+    prompt.push_back(1);
+    uint32_t sid;
+    SchedPrefixMatch pm{};
+    const auto st = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm);
+    CHECK(st == SCHED_OK);
+    if (st == SCHED_OK) {
+        CHECK(pm.matched_tokens == 13 && e->seqs[sid].kv_pages[0] == donor);
+        CHECK(e->prefix_cache.tips[0].page == src && !e->prefix_cache.tips[1].length);
+    }
+}
+
+void test_evictable_tip_budget(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 6, device, true);
+    CHECK(e);
+    if (!e) return;
+    publish_tip(e.get(), make_prompt(255, 221));
+    auto prompt = make_prompt(6 * kPage, 222);
+    CHECK(check_budget(e.get(), prompt, 1) == SCHED_ERR_KV_CAP);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    CHECK(run_prefill(e.get(), prompt, 1) != SCHED_INVALID_SEQ);
+    CHECK(!e->prefix_cache.tips[0].length);
+}
+#endif
+
+#if KIMI_PARTIAL_TIP_CACHE && KIMI_REPL_HEAD_DEMOTE
+void test_owner_eviction_preserves_parent(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 6, device);
+    CHECK(e);
+    if (!e) return;
+    publish_tip(e.get(), make_prompt(2 * kPage + 1, 203));
+    const auto& tip = e->prefix_cache.tips[0];
+    const auto parent = tip.parent;
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    CHECK(tip.length && e->prefix_cache.nodes.at(parent)->pin_count == 1);
+    CHECK(kimi::sched::evict_for_sharded_page(e.get(), 0));
+    CHECK(!tip.length || e->prefix_cache.nodes.count(parent));
+    if (tip.length && !e->prefix_cache.nodes.count(parent)) return;
+    uint32_t page, slot;
+    const auto rc = sched_v7_prefix_cache_prepare_restore(e.get(), 0, 1, &page, &slot);
+    CHECK(rc == SCHED_OK);
+    if (rc != SCHED_OK) return;
+    CHECK(!tip.length && !e->prefix_cache.nodes.count(parent));
+    sched_v7_prefix_cache_abort_restore(e.get(), 1, &page, slot);
+}
+
+void test_replicated_tip_owner_pressure(uint32_t rank, bool device) {
+    auto e = make_engine(1, rank, 6, device);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(2050, 204);
+    publish_tip(e.get(), {prompt.begin(), prompt.begin() + 255});
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    const auto page = e->prefix_cache.tips[0].page;
+    CHECK(is_repl(page));
+    // A copy first shares its KDA slot. With that reader attached, transfer is forbidden.
+    uint32_t reader = SCHED_INVALID_SEQ, sid = SCHED_INVALID_SEQ;
+    SchedPrefixMatch pm{};
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), 256, 1, 0, 1, &reader, &pm) == SCHED_OK);
+    CHECK(pm.matched_tokens == 255 && !e->kv_pool.free_count_for_owner(0));
+    CHECK(sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm) == SCHED_ERR_ADMISSION);
+    CHECK(pm.matched_tokens == 0 && e->fault == SCHED_OK);
+    release(e.get(), reader);
+    const auto occupied = e->kv_pool.alloc_page_for_owner(0, true);
+    auto rc = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm);
+    CHECK(rc == SCHED_OK && e->fault == SCHED_OK);
+    if (rc == SCHED_OK) CHECK(pm.matched_tokens == 255 && e->seqs[sid].kv_pages[0] == page);
+    e->kv_pool.release_immediate(occupied);
+}
+
+void test_tip_copy_uses_replica_leaf(uint32_t rank, bool device) {
+    auto e = make_engine(2, rank, 12, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto incumbent = make_prompt(2049, 223);
+    uint32_t sid, reader;
+    auto leaf = run_prefill(e.get(), make_prompt(kPage, 224), 1);
+    CHECK(leaf != SCHED_INVALID_SEQ);
+    if (leaf == SCHED_INVALID_SEQ) return;
+    release(e.get(), leaf);
+    auto prompt = make_prompt(255, 225);
+    publish_tip(e.get(), prompt);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    CHECK(sched_v7_seq_create(e.get(), incumbent.data(), incumbent.size(), 1, 0, 1, &sid, nullptr) == SCHED_OK);
+    CHECK(e->kv_pool.repl_free.empty() && e->kv_pool.free_count_for_owner(0) == 1);
+    prompt.push_back(1);
+    SchedPrefixMatch pm{};
+    const auto rc = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &reader, &pm);
+    CHECK(rc == SCHED_OK);
+    if (rc != SCHED_OK) return;
+    CHECK(pm.matched_tokens == 255 && is_repl(e->seqs[reader].kv_pages[0]));
+    CHECK(e->prefix_cache.nodes.empty() && e->prefix_cache.tips[0].length == 255);
+    uint32_t slot, need;
+    CHECK(sched_v7_c1_prepare_step(e.get(), sid, incumbent.size(), 1, 1, &slot, &need, 0) == SCHED_OK);
+}
+
+void test_page_seven_transfer_budget(uint32_t rank, bool device) {
+    auto e = make_engine(8, rank, 6, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(2049, 226);
+    publish_tip(e.get(), {prompt.begin(), prompt.begin() + 2047});
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    const auto source = e->prefix_cache.tips[0].page;
+    CHECK(is_repl(source));
+    const auto occupied = e->kv_pool.alloc_page_for_owner(1, true);
+    uint32_t sid, slot, need;
+    SchedPrefixMatch pm{};
+    const auto rc = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm);
+    CHECK(rc == SCHED_OK);
+    if (rc != SCHED_OK) return;
+    CHECK(pm.matched_tokens == 2047 && e->seqs[sid].kv_pages.back() == source);
+    CHECK(sched_v7_c1_prepare_step(e.get(), sid, prompt.size(), 1, 1, &slot, &need, 0) == SCHED_OK);
+    CHECK(e->seqs[sid].kv_pages.back() % kWorld == 2);
+    e->kv_pool.release_immediate(occupied);
+}
+
+void test_sharded_tip_supplies_owner(uint32_t rank, bool device, bool restore) {
+    auto e = make_engine(0, rank, 18, device, true);
+    CHECK(e);
+    if (!e) return;
+    CHECK(run_prefill(e.get(), make_prompt(kPage, 205), 1) != SCHED_INVALID_SEQ);
+    publish_tip(e.get(), make_prompt(255, 206));
+    publish_tip(e.get(), make_prompt(255, 210));
+    const auto page = e->prefix_cache.tips[0].page;
+    CHECK(page % kWorld == 0 && !e->kv_pool.free_count_for_owner(0));
+    CHECK(!kimi::sched::evict_for_sharded_page(e.get(), 0));  // release still in flight
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    if (restore) {
+        uint32_t reserved, slot;
+        const auto rc = sched_v7_prefix_cache_prepare_restore(e.get(), 0, 1, &reserved, &slot);
+        CHECK(rc == SCHED_OK);
+        if (rc != SCHED_OK) return;
+        CHECK(reserved == page);
+        sched_v7_prefix_cache_abort_restore(e.get(), 1, &reserved, slot);
+    } else {
+        uint32_t sid;
+        const auto p = make_prompt(2049, 207);
+        const auto rc = sched_v7_seq_create(e.get(), p.data(), p.size(), 1, 0, 1, &sid, nullptr);
+        CHECK(rc == SCHED_OK);
+        if (rc != SCHED_OK) return;
+        CHECK(e->seqs[sid].kv_pages[0] == page);
+    }
+    CHECK(!e->prefix_cache.tips[0].length && e->prefix_cache.nodes.size() == 1);
+}
+#endif
+
+#if KIMI_REPL_HEAD_DEMOTE
+void test_refused_long_decode_burst(uint32_t rank, bool device) {
+    auto e = make_engine(1, rank, kWorld, device);
+    CHECK(e);
+    if (!e) return;
+    auto decoder = run_prefill(e.get(), make_prompt(1, 253), 16);
+    auto prompt = make_prompt(9 * kPage, 254);
+    uint32_t sid = SCHED_INVALID_SEQ;
+    CHECK(decoder != SCHED_INVALID_SEQ);
+    const auto rc = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, nullptr);
+    CHECK(rc == SCHED_OK);
+    if (decoder == SCHED_INVALID_SEQ || rc != SCHED_OK) return;
+    const auto held = e->kv_pool.alloc_page_for_owner(1, true);
+    for (unsigned turn = 0; turn < 3; ++turn) {
+        uint32_t budget = 0, cursor = 0;
+#if KIMI_COALESCE_COLD_PREFIX
+        kimi::sched::begin_slice(false, 1, budget, cursor);
+#endif
+        (void)cursor;
+        CHECK(sched_v7_run_slices(budget, 1, [&] {
+            uint32_t slot, need;
+            return int32_t(sched_v7_c1_prepare_step(e.get(), sid, kPage + 1, 1, 1, &slot, &need, 0));
+        }, [&] { return grow(e.get(), decoder, 1, turn) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_STATE; }) == KIMI_BATCH_OK);
+        CHECK(e->seqs[decoder].committed_pos == turn + 2 && !e->seqs[sid].prefill_done);
+    }
+    e->kv_pool.release_immediate(held);
+}
+
+void test_strict_head_budget(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 18, device, true);
+    CHECK(e);
+    if (!e) return;
+    auto incumbent = make_prompt(2049, 208);
+    auto peer = make_prompt(2049, 209);
+    uint32_t sid = SCHED_INVALID_SEQ, other = SCHED_INVALID_SEQ;
+    CHECK(sched_v7_seq_create(e.get(), incumbent.data(), incumbent.size(), 1, 0, 1, &sid, nullptr) == SCHED_OK);
+    CHECK(sched_v7_seq_create(e.get(), peer.data(), peer.size(), 1, 0, 1, &other, nullptr) == SCHED_ERR_KV_CAP);
+    // Owners 0 and 1 still owe head pages. Reserving seven blocks starting at 7 takes two on owner 1.
+    uint32_t pages[7], restore_slot;
+    CHECK(sched_v7_prefix_cache_prepare_restore(e.get(), 7, 14, pages, &restore_slot) == SCHED_ERR_ADMISSION);
+    const auto rc = sched_v7_prefix_cache_prepare_restore(e.get(), 8, 15, pages, &restore_slot);
+    CHECK(rc == SCHED_OK);
+    if (rc == SCHED_OK) sched_v7_prefix_cache_abort_restore(e.get(), 7, pages, restore_slot);
+    uint32_t slot, need;
+    CHECK(sched_v7_c1_prepare_step(e.get(), sid, incumbent.size(), 1, 1, &slot, &need, 0) == SCHED_OK);
+    release(e.get(), sid);
+    CHECK(check_budget(e.get(), peer, 1) == SCHED_OK);
+    // A real aligned checkpoint shares the eight strict pages between the two requests.
+    auto cached = run_prefill(e.get(), {incumbent.begin(), incumbent.end() - 1}, 1);
+    CHECK(cached != SCHED_INVALID_SEQ);
+    if (cached == SCHED_INVALID_SEQ) return;
+    release(e.get(), cached);
+    SchedPrefixMatch pm{};
+    for (auto* id : {&sid, &other}) {
+        CHECK(sched_v7_seq_create(e.get(), incumbent.data(), incumbent.size(), 1, 0, 1, id, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == 8 * kPage);
+    }
+}
+
+// Two staged slices cross page boundaries at logical pages 8 and 2 (both prefer owner 2).
+void test_staged_decode_reserves_strict_owner(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 18, device);
+    CHECK(e);
+    if (!e) return;
+    uint32_t ids[] = {run_prefill(e.get(), make_prompt(8 * kPage, 271)),
+                      run_prefill(e.get(), make_prompt(2 * kPage, 272))};
+    CHECK(ids[0] < ids[1] && ids[1] != SCHED_INVALID_SEQ);
+    if (ids[1] == SCHED_INVALID_SEQ || ids[0] == SCHED_INVALID_SEQ) return;
+    // Exercise the scheduler placement flag directly. Normal long-prompt prefill
+    // has already populated the head by the time the sequence starts decoding.
+    e->seqs[ids[1]].sharded_heads = true;
+    for (uint32_t r = 0; r < kWorld; ++r)
+        while (e->kv_pool.free_count_for_owner(r) > unsigned(r == 2 || r == 3))
+            e->kv_pool.alloc_page_for_owner(r, true);
+    uint32_t widths[SCHED_MAX_SEQS]{};
+    widths[ids[0]] = widths[ids[1]] = 2;
+    BatchedStepDescriptor batch{};
+    for (bool accept : {false, true}) {
+        CHECK(sched_v7_build_batch_active(e.get(), ids, 2, widths, nullptr, nullptr, 1, 0.7f, &batch, 0) == SCHED_OK);
+        CHECK(batch.num_seqs == 2 && e->kv_pool.free_count() == 0);
+        if (batch.num_seqs != 2) return;
+        SchedSeqCommitReq commits[2]{};
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& slice = batch.seqs[i];
+            auto& cm = commits[slice.seq_id == ids[0] ? 0 : 1];  // flexible slice commits first
+            cm.seq_id = slice.seq_id;
+            cm.accepted_count = unsigned(accept);
+            cm.accepted_rows[0] = slice.row_start;
+            cm.winning_kda_slot = accept ? batch.rows[slice.row_start].kda_out_slot : SCHED_INVALID_SLOT;
+        }
+        CHECK(sched_v7_commit_batch(e.get(), &batch, commits, 2, 0, 0) == SCHED_OK);
+        CHECK(e->kv_pool.free_count() == (accept ? 0u : 2u));
+    }
+    CHECK(e->seqs[ids[0]].kv_pages.back() % kWorld == 3 && e->seqs[ids[1]].kv_pages.back() % kWorld == 2);
+}
+
+void test_last_strict_head_before_tail(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 30, device, true);
+    CHECK(e);
+    if (!e) return;
+    uint32_t ids[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto prompt = make_prompt(3073, 227 + i);
+        const auto rc = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &ids[i], nullptr);
+        CHECK(rc == SCHED_OK);
+        if (rc != SCHED_OK) return;
+    }
+    for (auto sid : ids) {
+        uint32_t slot, need;
+        CHECK(sched_v7_c1_prepare_step(e.get(), sid, 3073, 1, 1, &slot, &need, 0) == SCHED_OK);
+    }
+    CHECK(e->seqs[ids[0]].kv_pages.back() % kWorld == 0 && e->seqs[ids[1]].kv_pages.back() % kWorld == 1);
+}
+
+void test_short_peer_head_budget(uint32_t rank, bool device) {
+    for (uint32_t replicas : {0u, 1u}) {
+        auto e = make_engine(replicas, rank, 12, device, true);
+        CHECK(e);
+        if (!e) return;
+        auto incumbent = make_prompt(2049, 211);
+        uint32_t sid = SCHED_INVALID_SEQ, other = SCHED_INVALID_SEQ;
+        CHECK(sched_v7_seq_create(e.get(), incumbent.data(), incumbent.size(), 1, 0, 1, &sid, nullptr) == SCHED_OK);
+        const uint32_t token = 1;
+        CHECK(sched_v7_seq_create(e.get(), &token, 1, 1, 0, 1, &other, nullptr) ==
+              (replicas ? SCHED_OK : SCHED_ERR_KV_CAP));
+        uint32_t slot, need;
+        CHECK(sched_v7_c1_prepare_step(e.get(), sid, incumbent.size(), 1, 1, &slot, &need, 0) == SCHED_OK);
+    }
+}
+#endif
+
+void test_disk_restore_partial_submission() {
+    using kimi::sched::DiskRestore;
+    for (bool fence_ok : {true, false}) {
+        // Rank 2 queued MLA before DSA submission failed. Every rank votes before fallback.
+        uint8_t votes[6]{};
+        auto run = [&](uint32_t r, auto vote, auto abort) {
+            return kimi::sched::finish_disk_restore(r != 2, [&] { return r != 2 || fence_ok; }, vote, abort);
+        };
+        for (uint32_t r = 0; r < 6; ++r)
+            run(r, [&](uint8_t local, uint8_t&) { votes[r] = local; return true; }, [] {});
+        for (uint32_t r = 0; r < 6; ++r) {
+            bool writing = r == 2, recycled = false;
+            const auto outcome = kimi::sched::finish_disk_restore(r != 2, [&] {
+                if (fence_ok) writing = false;
+                return !writing;
+            }, [&](uint8_t local, uint8_t& agreed) {
+                CHECK(local == votes[r]);
+                for (auto v : votes) agreed &= v;
+                return true;
+            }, [&] { CHECK(!writing); recycled = true; });
+            CHECK(outcome == (fence_ok ? DiskRestore::miss : DiskRestore::cuda_error));
+            CHECK(recycled == fence_ok);
+        }
+    }
+}
+
+// Independent oracle: bypass the cap for acquire and open each subsequent page through
+// the production C=1 prefill/decode path. Publish at each completed page boundary.
+SchedStatus allocate_request(SchedEngine* e, const std::vector<uint32_t>& prompt, uint32_t outputs) {
+    e->cfg.admission_context = 0;
+    uint32_t sid, slot, need;
+    auto st = sched_v7_seq_create(e, prompt.data(), prompt.size(), outputs, 0, 1, &sid, nullptr);
+    if (st != SCHED_OK) return st;
+    const uint32_t last = uint32_t(prompt.size()) + outputs - 1;
+    const auto decode = make_prompt(kPage, 910);
+    for (uint32_t pos = e->seqs[sid].prefill_done; pos < last;) {
+        const bool prefill = pos < prompt.size();
+        const uint32_t end = std::min(prefill ? uint32_t(prompt.size()) : last, (pos / kPage + 1) * kPage);
+        st = sched_v7_c1_prepare_step(e, sid, end, prefill, 1, &slot, &need, 0);
+        if (st != SCHED_OK) return st;
+        st = sched_v7_c1_finalize_step(e, sid, prefill ? nullptr : decode.data(), end - pos, prefill,
+                                       end % kPage == 0, slot, 0);
+        if (st != SCHED_OK) return st;
+        pos = end;
+    }
+    return SCHED_OK;
+}
+
+void hold_free_shards(SchedEngine* e, uint32_t leave) {
+    for (uint32_t r = 0; r < kWorld; ++r)
+        while (e->kv_pool.free_count_for_owner(r) && e->kv_pool.free_count() - e->kv_pool.repl_free.size() > leave)
+            e->kv_pool.alloc_page_for_owner(r, true);
+}
+
+void test_replica_exposed_after_last_head() {
+    auto e = make_engine(8, 0, kWorld, false, true, 16);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(7 * kPage, 301);
+    e->repl_head_evict = false;
+    for (auto p : {prompt, make_prompt(2 * kPage, 302)}) {
+        auto sid = run_prefill(e.get(), p, 1);
+        CHECK(sid != SCHED_INVALID_SEQ);
+        if (sid == SCHED_INVALID_SEQ) return;
+        release(e.get(), sid);
+    }
+    e->repl_head_evict = true;
+    hold_free_shards(e.get(), 1);
+    prompt.push_back(1);
+    CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == 7);
+    CHECK(check_budget(e.get(), prompt, 513) == SCHED_ERR_KV_CAP);
+    CHECK(allocate_request(e.get(), prompt, 513) == SCHED_ERR_ADMISSION);
+    CHECK(e->seqs[0].committed_pos == 9 * kPage && e->seqs[0].kv_pages.size() == 9);
+}
+
+#if KIMI_PARTIAL_TIP_CACHE
+void test_evicted_tip_unpins_replayed_leaf() {
+    auto e = make_engine(4, 0, kWorld, false, true, 16);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(3 * kPage + 1, 303);
+    auto sid = run_prefill(e.get(), {prompt.begin(), prompt.begin() + kPage}, 1);
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    release(e.get(), sid);
+    publish_tip(e.get(), prompt);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    hold_free_shards(e.get(), 0);
+    prompt.pop_back();
+    CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == 1);
+    const auto& tip = e->prefix_cache.tips[0];
+    const auto& parent = *e->prefix_cache.nodes.at(tip.parent);
+    const auto tip_page = tip.page, parent_page = parent.kv_phys_page;
+    CHECK(e->kv_pool.free_count() == 0 && parent.pin_count == 1);
+    CHECK(check_budget(e.get(), prompt, 1) == SCHED_OK);
+    CHECK(allocate_request(e.get(), prompt, 1) == SCHED_OK);
+    const auto& pages = e->seqs[0].kv_pages;
+    CHECK(!tip.length && pages.size() == 3 && pages[1] == tip_page && pages[2] == parent_page);
+}
+#endif
+
+void test_random_capacity() {
+    std::mt19937 rng(0xa151);
+    auto draw = [&](uint32_t limit) { return uint32_t(rng() % limit); };
+    uint32_t accepted = 0;
+    for (uint32_t trial = 0; trial < 3000; ++trial) {
+        const uint32_t replicas = draw(9), rank = draw(kWorld), shards = 24 + draw(7);
+        auto e = make_engine(replicas, rank, shards, false, true, 24);
+        CHECK(e);
+        if (!e) return;
+        e->cfg.admission_context = 0;
+        auto base = make_prompt(10 * kPage, 304);
+        for (uint32_t i = 0, n = 1 + draw(4); i < n; ++i) {
+            uint32_t blocks = 1 + draw(8);
+            auto warm = make_prompt(blocks * kPage, 310 + i);
+            std::copy_n(base.begin(), draw(blocks + 1) * kPage, warm.begin());
+#if KIMI_PARTIAL_TIP_CACHE
+            if (blocks < 8 && draw(3) == 0) {
+                warm.push_back(base[warm.size()]);
+                auto sid = run_prefill_published(e.get(), warm);
+                CHECK(sid != SCHED_INVALID_SEQ);
+                if (sid == SCHED_INVALID_SEQ) return;
+                CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+            } else
+#endif
+            {
+                auto sid = run_prefill(e.get(), warm, 1);
+                CHECK(sid != SCHED_INVALID_SEQ);
+                if (sid == SCHED_INVALID_SEQ) return;
+                // Sometimes keep a finished prefill attached, with no outstanding page growth.
+                if (i + 1 != n || draw(4)) release(e.get(), sid);
+            }
+            if (i + 1 != n || draw(4)) sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+        }
+        // Vary both the preferred owner and spill buckets left for the request.
+        for (uint32_t r = 0; r < kWorld; ++r) {
+            const auto leave = draw(1 + std::min(2u, e->kv_pool.free_count_for_owner(r)));
+            while (e->kv_pool.free_count_for_owner(r) > leave) e->kv_pool.alloc_page_for_owner(r, true);
+        }
+        const uint32_t blocks = draw(10);
+        base.resize(blocks * kPage + (draw(4) ? 1 + draw(kPage) : kPage));
+        const uint32_t outputs = draw(4) ? 1 + draw(4 * kPage) : 1;
+        // The lifetime quote covers every possible output. Make the decode suffix
+        // unambiguous: no generated continuation can republish a different cached path.
+        if (outputs > 1) base.back() = 0;  // outside the cached token range
+        e->repl_head_evict = draw(5) != 0;
+        e->cfg.admission_context = e->cfg.max_seq_pages * kPage;
+        const auto before = snapshot(e.get());
+        const auto quote = check_budget(e.get(), base, outputs);
+        CHECK(snapshot(e.get()) == before);
+        const auto actual = allocate_request(e.get(), base, outputs);
+        if ((actual != SCHED_OK && actual != SCHED_ERR_ADMISSION) ||
+            quote != (actual == SCHED_OK ? SCHED_OK : SCHED_ERR_KV_CAP)) {
+            std::fprintf(stderr, "capacity mismatch on trial %u, prompt %zu, outputs %u, quote %d, allocation status %d\n",
+                         trial, base.size(), outputs, int(quote), int(actual));
+            CHECK(false);
+            return;
+        }
+        accepted += actual == SCHED_OK;
+    }
+    CHECK(accepted && accepted < 3000);
+    std::printf("  ordered capacity quote matched allocation in 3000 cases (%u admitted, %u refused)\n",
+                accepted, 3000 - accepted);
+}
+
 int run_admission_tests(bool device) {
+    test_disk_restore_partial_submission();
+    if (!device) {
+        test_replica_exposed_after_last_head();
+#if KIMI_PARTIAL_TIP_CACHE
+        test_evicted_tip_unpins_replayed_leaf();
+#endif
+        test_random_capacity();
+    }
+#if KIMI_PARTIAL_TIP_CACHE
+    uint8_t peer_vote = 0;
+#endif
     for (uint32_t r = 0; r < kWorld; ++r) {
+#if KIMI_COALESCE_COLD_PREFIX
+        test_decode_releases_follower(r, device);
+#endif
+#if KIMI_PARTIAL_TIP_CACHE
+        test_root_private_after_eviction(r, device, false);
+        test_root_private_after_eviction(r, device, true);
+        test_decode_root_private_after_eviction(r, device, false);
+        test_decode_root_private_after_eviction(r, device, true);
+        test_shared_tip_fence(r, device, nullptr);
+        test_shared_tip_fence(r, device, &peer_vote);
+        test_reclaim_replica_tip_budget(r, device, 1);
+        test_reclaim_replica_tip_budget(r, device, 2);
+        test_replica_tip_copy_donor(r, device);
+        test_evictable_tip_budget(r, device);
+#endif
+#if KIMI_PARTIAL_TIP_CACHE && KIMI_REPL_HEAD_DEMOTE
+        test_owner_eviction_preserves_parent(r, device);
+        test_replicated_tip_owner_pressure(r, device);
+        test_tip_copy_uses_replica_leaf(r, device);
+        test_page_seven_transfer_budget(r, device);
+        test_sharded_tip_supplies_owner(r, device, false);
+        test_sharded_tip_supplies_owner(r, device, true);
+#endif
+#if KIMI_REPL_HEAD_DEMOTE
+        test_refused_long_decode_burst(r, device);
+        test_strict_head_budget(r, device);
+        test_short_peer_head_budget(r, device);
+        test_last_strict_head_before_tail(r, device);
+        test_staged_decode_reserves_strict_owner(r, device);
+#endif
         test_republished_page_budget(r, device);
         test_shared_page_budget(r, device);
         test_known_pin_union(r, device);
+        test_matching_leaf_after_free_replica(r, device);
         test_leaf_budget(r, device);
         test_context_budget(r, device);
         test_unknown_pin(r, device);
+        test_restore_keeps_ram_ancestor(r, device);
         test_restore_then_refuse(r, device);
         test_replica_fallback_budget(r, device);
+        test_reclaim_replica_chain(r, device, 1);
+        test_reclaim_replica_chain(r, device, 2);
     }
     time_budget(1, 256, device);
     time_budget(4, 100 * 1024, device);
@@ -1068,7 +1863,7 @@ int main(int argc, char** argv) {
     if (argc != 1) return 2;
     CHECK(sched_v7_decision_policy_version(0u) == SCHED_V7_DECISION_POLICY_VERSION);
     CHECK(sched_v7_decision_policy_version(1u) ==
-          SCHED_V7_DECISION_POLICY_VERSION + SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP);
+          SCHED_V7_DECISION_POLICY_VERSION + SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP + 2u);
     test_short_requests_window();
     test_shared_entry_kept();
 #if KIMI_REPL_HEAD_DEMOTE

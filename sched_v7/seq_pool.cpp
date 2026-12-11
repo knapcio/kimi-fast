@@ -180,7 +180,11 @@ bool SchedEngine::admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots
     return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
 }
 
-bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand) {
+bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand
+#if KIMI_PARTIAL_TIP_CACHE
+                                   , uint32_t writable_root
+#endif
+) {
 #if KIMI_REPL_HEAD_DEMOTE
     const uint32_t head_pages = demand.replicas;
 #else
@@ -203,7 +207,12 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
             kimi::sched::prefix_cache_evict_repl_leaves(this, head_pages);
         }
     };
-    auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, demand); };
+    auto fits = [&]() {
+#if KIMI_PARTIAL_TIP_CACHE
+        if (private_root(writable_root)) return admission_fits(need_kv_pages, 0u, demand);
+#endif
+        return admission_fits(need_kv_pages, need_kda_slots, demand);
+    };
 
     top_up_replicas();
     if (fits()) return true;
@@ -336,6 +345,10 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
             kv.retired.push_back(kimi::sched::RetiredKvPage{p, retire_ep});
             kv_queued++;
         }
+        if (seq.pending_decode_page != SCHED_INVALID_SLOT) {
+            kv.retired.push_back({seq.pending_decode_page, retire_ep});
+            ++kv_queued;
+        }
     } catch (const std::bad_alloc&) {
         for (; kda_queued > 0u; kda_queued--) kda.retired.pop_back();
         for (; kv_queued > 0u; kv_queued--) kv.retired.pop_back();
@@ -364,6 +377,10 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
     kimi::sched::prefix_cache_unpin_seq(eng, seq, retire_ep);
     for (uint32_t p : seq.kv_pages) {
         kv.release_safe(p, retire_ep, false, false);
+    }
+    if (seq.pending_decode_page != SCHED_INVALID_SLOT) {
+        kv.release_safe(seq.pending_decode_page, retire_ep, false, false);
+        seq.pending_decode_page = SCHED_INVALID_SLOT;
     }
     seq.kv_pages.clear();
     seq.tokens.clear();
@@ -550,8 +567,9 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
             eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
         }
         if (cfg->admission_context) {
-            eng->prefix_cache.known_pins.resize(eng->kv_pool.sharded_pages);
-            eng->prefix_cache.pin_visits.reserve(eng->kv_pool.total_pages);
+            eng->prefix_cache.quote_nodes.resize(eng->kv_pool.total_pages);
+            eng->prefix_cache.quote_free.resize(plan.world_size);
+            eng->prefix_cache.quote_paths.reserve(eng->kv_pool.total_pages);
         }
         eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
         eng->prefix_cache.reclaim_scan.reserve(eng->kv_pool.total_pages);

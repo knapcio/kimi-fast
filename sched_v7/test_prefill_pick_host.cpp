@@ -2,6 +2,7 @@
 // behaviour, the aging bound and freedom from starvation under a simulated serving loop.
 #include "prefill_pick.h"
 #include "cold_prefix.h"
+#include "page_restore.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -316,8 +317,98 @@ static void test_lone_decode_subset() {
 }
 #endif
 
+// Rank 2 fails to record the staging event. Every rank votes, and none enters the gather.
+static void test_restore_preparation_vote() {
+    using namespace kimi::sched;
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        PageRestoreVote votes[6];
+        for (unsigned rank = 0; rank < 6; ++rank) {
+            PageRestore mode = PageRestore::gather;
+            if (rank == 2 && scenario == 1) mode = PageRestore::failed;
+            if (rank == 2 && scenario == 2) mode = PageRestore::local;
+            votes[rank] = page_restore_vote(mode, rank == 2 && scenario == 3 ? 609 : 608, 24);
+        }
+        unsigned reductions = 0, gathers = 0;
+        for (const auto& local : votes) {
+            bool voted = false;
+            const bool ok = restore_prepared_pages(local, [&](const auto& sent, auto& agreed) {
+                CHECK(sent == local);
+                ++reductions;
+                voted = true;
+                for (const auto& peer : votes)
+                    for (size_t i = 0; i < agreed.size(); ++i) agreed[i] &= peer[i];
+                return true;
+            }, [&] { CHECK(voted); ++gathers; }, [] { return true; });
+            CHECK(ok == (scenario == 0));
+        }
+        CHECK(reductions == 6 && gathers == (scenario == 0 ? 6u : 0u));
+    }
+}
+
+static void test_refused_slice_fallback() {
+    for (uint32_t budget : {0u, 1u}) {
+        for (int32_t status : {KIMI_BATCH_ERR_ADMISSION, KIMI_BATCH_ERR_CUDA, KIMI_BATCH_OK}) {
+            unsigned prefills = 0, bursts = 0;
+            const auto rc = sched_v7_run_slices(budget, 1,
+                [&] { ++prefills; return budget ? KIMI_BATCH_OK : status; },
+                [&] { ++bursts; return budget ? status : KIMI_BATCH_OK; });
+            CHECK(rc == (status == KIMI_BATCH_ERR_ADMISSION ? KIMI_BATCH_OK : status));
+            CHECK(prefills == unsigned(!budget || status == KIMI_BATCH_ERR_ADMISSION));
+            CHECK(bursts == unsigned(budget || status == KIMI_BATCH_ERR_ADMISSION));
+        }
+    }
+}
+
+static void test_sharded_restore_completion() {
+    using namespace kimi::sched;
+    bool all_ok = true;
+    for (unsigned rank = 0; rank < 6; ++rank) {
+        bool queued = false, fenced = false;
+        uint32_t length = 0;
+        const bool ok = restore_prepared_pages(page_restore_vote(PageRestore::gather, 257, 24),
+            [](const auto&, auto&) { return true; }, [&] { queued = true; }, [&] {
+                CHECK(queued);
+                fenced = true;
+                return rank != 3;  // scatter execution error after the preparation vote
+            });
+        if (ok) length = 257;
+        CHECK(fenced && length == (rank == 3 ? 0u : 257u));
+        all_ok &= ok;
+    }
+    CHECK(!all_ok);
+}
+
+static void test_replicated_restore_failure() {
+    for (unsigned failure : {0u, 1u, 2u}) {
+        bool all = true;
+        for (unsigned rank = 0; rank < 6; ++rank) {
+            unsigned length = 0, completions = 0;
+            const bool restored = kimi::sched::finish_page_copy([&] { return rank != 3 || failure != 1; },
+                [&] { ++completions; return rank != 3 || failure != 2; }, [&] { length = 250; });
+            CHECK(length == (rank == 3 && failure ? 0u : 250u));
+            CHECK(completions == unsigned(rank != 3 || failure != 1));
+            all &= restored;
+        }
+        CHECK(all == (failure == 0));
+    }
+}
+
 int main() {
+    test_refused_slice_fallback();
+    test_restore_preparation_vote();
+    test_replicated_restore_failure();
+    test_sharded_restore_completion();
 #if KIMI_COALESCE_COLD_PREFIX
+    uint32_t budget = 3, cursor = 7;
+    for (unsigned turn = 0; turn < 3; ++turn) {
+        kimi::sched::begin_slice(false, 1, budget, cursor);
+        kimi::sched::begin_slice(true, 2, budget, cursor);
+        CHECK(budget == 3 - turn && cursor == 7 + turn);
+        --budget;
+        ++cursor;
+    }
+    kimi::sched::begin_slice(true, 1, budget, cursor);
+    CHECK(!budget && !cursor);
     test_shared_checkpoint();
 #endif
 #if KIMI_LONE_DECODER_FAST_PATH

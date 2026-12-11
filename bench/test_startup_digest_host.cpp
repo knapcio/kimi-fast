@@ -140,14 +140,15 @@ StartupDigest all_off_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild:
 // header default 1, without --turbo. Field values as agree_startup_digest / fill_digest_dspark_prior compute them;
 // the other default-on switches have no StartupDigest bit (bit-identical kernels, or agreed by the readiness vote:
 // KIMI_DSA_GLOBAL_THRESHOLD, KIMI_LONGCTX_CTRL_SLIM), and the --turbo-only bits stay 0 without --turbo. The model's
-// all-off policy word is a placeholder, so the default one is the real version (8 with no opt-in policy bits).
+// all-off policy word is a placeholder, so the default one is the real version with the three serving policies.
 StartupDigest default_build_digest() {
     StartupDigest d = all_off_build_digest();
     d.switch_flags |= kimi::kStartupSwitchMlaMirror;                // KIMI_MLA_LOCAL_MIRROR (wire only)
     d.mla_mirror_window = kimi::startup_digest_mirror_window(2304u, 16384u);  // its default window (wire only)
     d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;        // KIMI_WIDE_DECODE_FAST (fingerprint)
     d.switch_flags |= kimi::startup_router_row_flags(true, false);  // KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS (wire only)
-    d.sched_policy_version = SCHED_V7_POLICY_VERSION(1u, 0u);
+    d.switch_flags |= kimi::kStartupSwitchPartialTip;
+    d.sched_policy_version = SCHED_V7_POLICY_VERSION(1u, SCHED_V7_CACHE_POLICIES);
     d.config_flags |= (1u << kimi::kStartupConfigTurboPrefillFp8Shift) |  // compiled --turbo switches (startup only)
                       kimi::kStartupConfigTurboKdaFp16 | kimi::kStartupConfigTurboMlaTc | kimi::kStartupConfigTurboDsaTc;
     d.dspark_irls_variant = kimi::startup_digest_irls_variant(24u, 1u);  // KIMI_IRLS_FIRST_REFIT=24, KIMI_IRLS_SHORT_PRIOR=1
@@ -199,18 +200,18 @@ constexpr uint32_t kAllOffFingerprintWords[34] = {
 constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint input, 136 B, 0x517CC1B7)
 // v1.5.2 default build (default_build_digest): crc32c of all 240 wire bytes, its NVMe fingerprint input (136 B) and
 // the crc32c of that input, and the crc32c of its 40-byte short-prompt prior record. The fingerprint words equal the
-// all-off ones except word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST). v1.5.1's default build had wire crc
+// all-off ones except word 12 (KIMI_PARTIAL_TIP_CACHE) and word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST). v1.5.1's default build had wire crc
 // 0xac174627 and the all-off fingerprint.
-constexpr uint32_t kDefaultWireCrc = 0x5f09149cu;
+constexpr uint32_t kDefaultWireCrc = 0x40dde4bbu;
 constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
     0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
-    0x00000000u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00000000u, 0x0000002au,
+    0x00001000u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00000000u, 0x0000002au,
     0x00000000u, 0x123f04f1u, 0x00007001u, 0x00000010u, 0x0b000001u, 0x00200000u,
     0x4010872eu, 0xbffffbffu, 0x00001000u, 0x00000016u, 0x00000001u, 0x3eb33333u,
     0x3f800000u, 0x00000001u, 0x00000040u, 0x04001006u,
 };
-constexpr uint32_t kDefaultFingerprintCrc = 0x44986f72u;
+constexpr uint32_t kDefaultFingerprintCrc = 0x80295202u;
 constexpr uint32_t kDefaultShortPriorCrc = 0x55ac4362u;
 // crc32c of all 240 wire bytes of the all-off build above (KIMIV819 layout; switch_flags and profile_every 0).
 constexpr uint32_t kAllOffWireCrc = 0x2b5ab2c8u;
@@ -1132,17 +1133,18 @@ void test_v152_default_build() {
         CHECK(out.find(std::string("[t]  ") + f + ":") != std::string::npos, "default vs all-off: %s not named:\n%s",
               f, out.c_str());
     }
-    // The NVMe key moves by exactly the wide-decode arithmetic bit: the mirror and its window,
+    // The NVMe key moves by the wide-decode and partial-tip bits: the mirror and its window,
     // the router-row and policy switches, the compiled --turbo switches and the estimator variants are startup-only.
     CHECK(!same_fingerprint_input(def, off) && fingerprint_crc(def) != kAllOffFingerprintCrc,
           "the default build reuses the all-off (v1.5.0 / v1.5.1 default) NVMe entries");
     StartupDigest off_arith = off;
     off_arith.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;
-    CHECK(same_fingerprint_input(def, off_arith), "the default NVMe key holds more than the wide-decode bit");
+    off_arith.switch_flags |= kimi::kStartupSwitchPartialTip;
+    CHECK(same_fingerprint_input(def, off_arith), "unexpected default NVMe fingerprint bits");
     StartupDigest tip = def;
-    tip.switch_flags |= kimi::kStartupSwitchPartialTip;
+    tip.switch_flags &= ~kimi::kStartupSwitchPartialTip;
     CHECK(!same_fingerprint_input(tip, def) && fingerprint_crc(tip) != fingerprint_crc(def),
-          "turning KIMI_PARTIAL_TIP_CACHE on shares default NVMe entries");
+          "turning KIMI_PARTIAL_TIP_CACHE off shares default NVMe entries");
     // With --turbo the default build keys its own entries too.
     const StartupDigest t_def = turbo_build_digest(false), t_off = turbo_build_digest(true);
     CHECK(t_def.dspark_irls_variant == 0u && t_def.dspark_irls_variant == t_off.dspark_irls_variant,
@@ -1235,10 +1237,10 @@ static void test_switch_bits() {
     CHECK((kimi::kStartupIrlsFirstRefitMask & kimi::kStartupIrlsShortPrior) == 0u, "dspark_irls_variant bits overlap");
     CHECK(kimi::startup_digest_irls_variant(0u, 0u) == 0u, "dspark_irls_variant of a build without the variants is not 0");
 
-    // Decision-policy version: one table for every package (sched_v7/sched_policy_version.h). 8 / 9 with every
+    // Decision-policy version: one table for every package (sched_v7/sched_policy_version.h). 14 / 15 with every
     // policy switch off.
-    CHECK(SCHED_V7_POLICY_VERSION(1, 0u) == 8u, "all-off policy version with the wide-copy gate");
-    CHECK(SCHED_V7_POLICY_VERSION(0, 0u) == 9u, "all-off policy version without the wide-copy gate");
+    CHECK(SCHED_V7_POLICY_VERSION(1, 0u) == 14u, "all-off policy version with the wide-copy gate");
+    CHECK(SCHED_V7_POLICY_VERSION(0, 0u) == 15u, "all-off policy version without the wide-copy gate");
     CHECK(SCHED_V7_POLICY_MIN_MATCH_BITS(16) == 0u, "the default wide-copy threshold adds a bit");
     // Each switch: a single bit above bit 7, none shared, none inside the threshold field (bits 16..23).
     std::vector<uint32_t> options;  // every non-default value of every policy switch
@@ -1286,7 +1288,19 @@ static void test_switch_bits() {
         ((KIMI_PREFILL_SUPERCHUNK) ? (1u << 24) : 0u) | ((KIMI_PACKED_PREFILL) ? (1u << 25) : 0u) |
         ((KIMI_REPL_HEAD_DEMOTE) ? (1u << 26) : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? (1u << 27) : 0u) |
         ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u) | ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? (1u << 30) : 0u);
-    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + expect_bits;
+    for (uint32_t mask = 0; mask < 8; ++mask) {
+        const uint32_t bits = mask << 26;
+        const uint32_t cap = SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP;
+        CHECK(SCHED_V7_POLICY_VERSION(1, bits | cap) == SCHED_V7_POLICY_VERSION(1, bits) + cap + 2u,
+              "ordered admission policy revision for mask %u", mask);
+    }
+    for (uint32_t mask = 1; mask < 8; ++mask) {
+        const uint32_t bits = mask << 26;
+        CHECK(SCHED_V7_POLICY_VERSION(1, bits) == bits + 114u &&
+              SCHED_V7_POLICY_VERSION(0, bits) == bits + 115u, "cache policy revision for mask %u", mask);
+    }
+    const uint32_t revision = (expect_bits & (7u << 26)) ? 100u : 0u;
+    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 14u : 15u) + revision + expect_bits;
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }

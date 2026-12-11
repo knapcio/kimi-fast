@@ -51,7 +51,7 @@ SCHED_HDRS := sched_internal.h sched_v7.h sched_policy_version.h cold_prefix.h s
 seq_pool.o: seq_pool.cpp $(SCHED_HDRS) $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-prefix_cache.o: prefix_cache.cpp $(SCHED_HDRS) ../include/kimi_prefill_dynk.h $(FLAGS_STAMP)
+prefix_cache.o: prefix_cache.cpp restore_ancestors.h $(SCHED_HDRS) ../include/kimi_prefill_dynk.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 batch_sched.o: batch_sched.cpp $(SCHED_HDRS) $(FLAGS_STAMP)
@@ -81,7 +81,7 @@ test_sched_v7: test_sched_v7.cu prefill_plan.h libkimi_sched_v7.a $(CTX_LIB) $(K
 HOST_CXX      ?= $(CXX)
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror $(EXTRA_CXXFLAGS)
 
-test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h cold_prefix.h $(FLAGS_STAMP)
+test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h ../include/kimi_fast_batch.h cold_prefix.h page_restore.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
 
 # KIMI_PACKED_PREFILL: the plan test also covers the packed KDA root planning (packed_roots.h -> sched_internal.h,
@@ -103,12 +103,12 @@ test_onepass_sched_near_tail_host: test_onepass_sched_host.cpp prefill_plan.h li
 
 # Scheduler test of replicated head pages (eviction of cached replicated leaves at admission) on the metadata-only
 # scheduler: needs the CUDA toolkit (headers, cudart) but no GPU.
-test_repl_head_sched_host: test_repl_head_sched_host.cpp libkimi_sched_v7.a $(FLAGS_STAMP)
+test_repl_head_sched_host: test_repl_head_sched_host.cpp prefill_pick.h restore_ancestors.h tip_retry.h libkimi_sched_v7.a $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
 
 ifeq ($(HOST_STUBS),1)
 # Compile the production page allocator, radix cache and scheduler with device calls trapped.
-test_kv_admission_cpu: test_repl_head_sched_host.cpp seq_pool.cpp prefix_cache.cpp batch_sched.cpp \
+test_kv_admission_cpu: test_repl_head_sched_host.cpp prefill_pick.h tip_retry.h restore_ancestors.h seq_pool.cpp prefix_cache.cpp batch_sched.cpp \
                        test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -I../spec_boost_v7/host_stubs -D__host__= -D__device__= \
 	    -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@
@@ -116,7 +116,7 @@ test_kv_admission_cpu: test_repl_head_sched_host.cpp seq_pool.cpp prefix_cache.c
 test_host: test_kv_admission_cpu
 
 # The partial-tip prefix-cache limit under --turbo dynamic experts, on the same stubs with KIMI_TURBO_PREFILL_DYNK=1.
-test_dynk_tip_cpu: test_onepass_sched_host.cpp seq_pool.cpp prefix_cache.cpp batch_sched.cpp prefill_plan.h \
+test_dynk_tip_cpu: test_onepass_sched_host.cpp restore_ancestors.h seq_pool.cpp prefix_cache.cpp batch_sched.cpp prefill_plan.h \
                    ../include/kimi_prefill_dynk.h test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h \
                    cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(filter-out -DKIMI_TURBO_PREFILL_DYNK%,$(HOST_CXXFLAGS)) -DKIMI_TURBO_PREFILL_DYNK=1 \
@@ -130,6 +130,7 @@ test_host: test_prefill_pick_host test_prefill_plan_host test_prefill_plan_near_
 	./test_prefill_plan_host
 	./test_prefill_plan_near_tail_host
 ifeq ($(HOST_STUBS),1)
+	./test_kv_admission_cpu
 	./test_kv_admission_cpu --kv-admission
 	./test_dynk_tip_cpu --dynk-tip
 endif

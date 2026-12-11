@@ -18,21 +18,23 @@ configuration, for A/B runs).
   `KIMI_TURBO_KDA_FP16`.
 - New in `v1.5.2`: `KIMI_L2_PF_WIDE`, `KIMI_WIDE_DECODE_FAST`, `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`,
   `KIMI_PREFILL_KDA_L2` and `KIMI_STATIC_ROW_FUSE` (fused-kernel chains `2` and `3`).
+- New in `v1.6.0`: the serving switches `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and
+  `KIMI_COALESCE_COLD_PREFIX` (prefix-cache fixes, decision-policy bits 26..28 below).
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`) and the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304`
   to `KIMI_MLA_MIRROR_CAPACITY_TOKENS=16384` (`v1.5.1`: `8192` to `16384`).
 
-**Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`) and the serving switches
-`KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX`. The run-time options
+**Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`). The run-time options
 `--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
 
 ## StartupDigest (`src/startup_digest.h`)
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0x5f09149c` and NVMe fingerprint crc
-`0x44986f72` (`v1.5.1` default build: wire crc `0xac174627`). The fingerprint differs from the all-off one
-(`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by exactly `KIMI_WIDE_DECODE_FAST`
-(`use_prefill_v7` bit 4), so a `v1.5.2` default build uses a different NVMe key from `v1.5.0` and `v1.5.1`. `--turbo`
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0x40dde4bb` and NVMe fingerprint crc
+`0x80295202` (`v1.5.2`: `0x5f09149c` / `0x44986f72`; `v1.5.1` default build: wire crc `0xac174627`). The fingerprint
+differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by
+`KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so the default
+build uses a different NVMe key from `v1.5.0`, `v1.5.1` and `v1.5.2`. `--turbo`
 keys entries of its own as before. Columns: **compiled** bits are set
 whenever the switch is built in; **effective** bits only when it acts (for example with `--turbo`); **NVMe** says
 whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
@@ -98,8 +100,8 @@ thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DE
 
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
-`SCHED_V7_DECISION_POLICY_VERSION` = 8 with the wide-copy gate on, 9 with it off, plus one bit per switch. All off
-keeps 8 / 9. The `v1.5.2` default build has `0x00000008`. The host test checks that every single switch and every
+`SCHED_V7_DECISION_POLICY_VERSION` uses base 14 with the wide-copy gate on and 15 with it off, plus one bit per switch
+and 100 when any of bits 26..28 are set. The default build has `0x1c000072`. The host test checks that every single switch and every
 pair of switches gives a distinct version.
 
 | Bit | Switch |
@@ -115,17 +117,12 @@ pair of switches gives a distinct version.
 | 16..23 | `KIMI_WIDE_COPY_MIN_MATCH` when not 16 |
 | 24 | `KIMI_PREFILL_SUPERCHUNK` |
 | 25 | `KIMI_PACKED_PREFILL` |
-| 26 | `KIMI_REPL_HEAD_DEMOTE` (opt-in, default 0) |
-| 27 | `KIMI_PARTIAL_TIP_CACHE` (opt-in, default 0) |
-| 28 | `KIMI_COALESCE_COLD_PREFIX` (opt-in, default 0: the producer's `cold_boundary` is never cleared after its snapshot is published, so a follower sharing the prefix waits for the producer's whole decode) |
-| 29 | run-time KV admission cap (`--kv-admission-cap`) |
+| 26 | `KIMI_REPL_HEAD_DEMOTE` (default 1) |
+| 27 | `KIMI_PARTIAL_TIP_CACHE` (default 1) |
+| 28 | `KIMI_COALESCE_COLD_PREFIX` (default 1) |
+| 29 | run-time KV admission cap (`--kv-admission-cap`), adds 2 to the base for the ordered allocation quote |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
 | 31 | free |
-
-`KIMI_REPL_HEAD_DEMOTE` and `KIMI_PARTIAL_TIP_CACHE` stay off in `v1.5.2`: a code review found eviction and admission
-defects under KV memory pressure (tip parent eviction, replicated-tip copy fault, fenced-tip admission block,
-copy-on-write admission). `KIMI_COALESCE_COLD_PREFIX` stays off because a follower can wait through the producer's
-whole decode (bit 28 above). Fixes are planned for `v1.6.0`.
 
 ## Other shared tables
 

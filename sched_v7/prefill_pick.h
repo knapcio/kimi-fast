@@ -37,6 +37,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "../include/kimi_fast_batch.h"
 
 // Slices a prefilling sequence may watch go to shorter prompts before it is served regardless of length, and the
 // number of served slices a refused candidate stays deferred. With the default 2,048-token concurrent chunk this lets
@@ -116,4 +117,17 @@ static inline void sched_v7_prefill_charge(SchedPrefillCand* cands, uint32_t n, 
             cands[i].deferred--;
         }
     }
+}
+
+// Both callbacks return a rank-agreed status before another subset can run.
+template<class Prefill, class Burst>
+static inline int32_t sched_v7_run_slices(uint32_t budget, uint32_t burst_count,
+                                         Prefill prefill, Burst burst) {
+    if (!burst_count) return prefill();
+    if (budget) {
+        const int32_t rc = burst();
+        return rc == KIMI_BATCH_ERR_ADMISSION ? prefill() : rc;
+    }
+    const int32_t rc = prefill();
+    return rc == KIMI_BATCH_ERR_ADMISSION ? burst() : rc;
 }
