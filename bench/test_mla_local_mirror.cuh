@@ -278,7 +278,7 @@ struct Rank {
             CtxV6BatchGatheredSeqDesc desc{};
             auto& ba = engine.batch_arena;
             download(&desc, ba.d_batch_gath_descs + l * SCHED_MAX_SEQS, sizeof(desc));
-            require(desc.d_kv_base == (direct ? ba.mirror + l * mirror::layer_elems : ba.gathered_kv) &&
+            require(desc.d_kv_base == (direct ? ba.mirror + l * ba.mirror_layer_elems() : ba.gathered_kv) &&
                     desc.d_topk_slots == (direct ? ba.dsa_glb_slots : ba.uu_remap_slots) &&
                     desc.d_topk_counts == (direct ? ba.dsa_glb_counts : ba.uu_row_out_cnts) &&
                     desc.d_stage_mla == engine.ctx_pools[l].d_stage_mla, "replayed attention descriptor");
@@ -304,7 +304,7 @@ struct Rank {
     void check_prefix(uint32_t n, uint32_t seed) {
         std::vector<uint16_t> data(size_t(n) * width);
         for (uint32_t l = 0; l < layers; ++l) {
-            download(data.data(), engine.batch_arena.mirror + l * mirror::layer_elems, data.size() * 2u);
+            download(data.data(), engine.batch_arena.mirror + l * engine.batch_arena.mirror_layer_elems(), data.size() * 2u);
             for (uint32_t pos = 0; pos < n; ++pos) {
                 for (uint32_t j = 0; j < width; ++j)
                     require(data[pos * width + j] == value(l, pos * width + j, seed), "stale or misplaced cold row");
@@ -340,16 +340,16 @@ struct Rank {
             checked(engine.append_copy_mirror(start, count, layers, st));
         } else {
             upload(ba.d_toks, tree_path, sizeof(tree_path));
-            require(mirror::append_slice(ba.mirror_len, start, count), "cold tree append");
+            require(mirror::append_slice_cap(ba.mirror_len, ba.mirror_cap, start, count), "cold tree append");
             kimi::launch_c1_commit_staged_kv_to_sched(engine.d_ctx_stage_mla_ptrs, nullptr, ba.d_toks,
                 sched_v7_get_seq_page_table_dev(engine.sched, sid), start, count, layers, ranks, engine.cfg.rank,
-                local_pages, ba.mirror, slab, nullptr, st);
+                local_pages, ba.mirror, slab, nullptr, st, ba.mirror_cap);
         }
         uint32_t tokens[max_rows]{};
         require(sched_v7_c1_finalize_step(engine.sched, sid, tokens, count, 0, 0, SCHED_INVALID_SLOT, st) == SCHED_OK, "commit");
         checked(cudaStreamSynchronize(st));
         ticket.finish(true);
-        const uint32_t expected = mirror::in_window(start + count) ? start + count : 0u;
+        const uint32_t expected = (start + count <= ba.mirror_cap && mirror::in_window(start + count)) ? start + count : 0u;
         require(engine.c1_pass_state.continues(sid, engine.c1_work_gen) && ba.mirror_len == expected,
                 "accepted prefix length after commit");
     }

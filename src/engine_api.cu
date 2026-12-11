@@ -1706,6 +1706,7 @@ struct EngineInit {
                                                                       kimi::mla_mirror::capacity);
         local_d.switch_flags |= kimi::kStartupSwitchMlaMirror;
         if (KIMI_MLA_LOCAL_MIRROR_CHECK) local_d.switch_flags |= kimi::kStartupSwitchMlaMirrorCheck;
+        if (KIMI_MLA_MIRROR_COMPACT) local_d.switch_flags |= kimi::kStartupSwitchMlaMirrorCompact;
 #endif
         if (kimi::rkv::kEnabled) local_d.config_flags |= kimi::kStartupConfigRemoteKvCache;
         if (kimi::rkv::kCheck) local_d.config_flags |= kimi::kStartupConfigRemoteKvCacheCheck;
@@ -2477,6 +2478,12 @@ struct EngineInit {
 #endif
 #if KIMI_LONE_DECODER_FAST_PATH
         if (keys) kimi::note_synced_dsa_scr(&eng->batch_arena, keys, CTX_V6_MAX_TREE_M);
+#endif
+#if KIMI_MLA_MIRROR_COMPACT
+        if (ram_plan_ok) {
+            eng->mirror_ram_used    = ram_plan_total;
+            eng->mirror_ram_ceiling = ram_plan_ceiling;
+        }
 #endif
         return KIMI_FAST_OK;
     }
@@ -5284,7 +5291,7 @@ static KimiFastStatus short_suffix_writeback(kimi::KimiEngine& e, const KimiStep
 #if KIMI_MLA_LOCAL_MIRROR
     // KIMI_MLA_LOCAL_MIRROR: the suffix rows extend a materialized mirror like any C=1 commit (or retire it).
     auto& ba = e.batch_arena;
-    const bool append = kimi::mla_mirror::append_slice(ba.mirror_len, s.kv_len, s.active_rows);
+    const bool append = kimi::mla_mirror::append_slice_cap(ba.mirror_len, ba.mirror_cap, s.kv_len, s.active_rows);
 #endif
     kimi::launch_c1_commit_staged_kv_to_sched(e.d_ctx_stage_mla_ptrs, e.d_ctx_stage_dsa_ptrs,
         e.d_state->accepted_path, pt, s.kv_len, s.active_rows, uint32_t(e.ctx_pools.size()),
@@ -5292,7 +5299,11 @@ static KimiFastStatus short_suffix_writeback(kimi::KimiEngine& e, const KimiStep
 #if KIMI_MLA_LOCAL_MIRROR
         append ? ba.mirror : nullptr,
 #endif
-        mla, dsa, e.stream_main);
+        mla, dsa, e.stream_main
+#if KIMI_MLA_LOCAL_MIRROR
+        , ba.mirror_cap
+#endif
+        );
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
     if (append && ba.mirror_len && e.check_mirror_append(pt, s.kv_len, s.active_rows, e.stream_main) != cudaSuccess)
         return KIMI_FAST_ERR_CUDA;
@@ -6003,7 +6014,7 @@ struct C1DecodeStep {
             }
 #if KIMI_MLA_LOCAL_MIRROR
             auto& ba = eng->batch_arena;
-            const bool append = kimi::mla_mirror::append_slice(ba.mirror_len, slice_pos, slice_cnt);
+            const bool append = kimi::mla_mirror::append_slice_cap(ba.mirror_len, ba.mirror_cap, slice_pos, slice_cnt);
 #endif
             kimi::launch_c1_commit_staged_kv_to_sched(
                 eng->d_ctx_stage_mla_ptrs, eng->d_ctx_stage_dsa_ptrs,
@@ -6013,7 +6024,11 @@ struct C1DecodeStep {
 #if KIMI_MLA_LOCAL_MIRROR
                 append ? ba.mirror : nullptr,
 #endif
-                mla_slab, dsa_slab, st);
+                mla_slab, dsa_slab, st
+#if KIMI_MLA_LOCAL_MIRROR
+                , ba.mirror_cap
+#endif
+                );
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
             if (append && ba.mirror_len && eng->check_mirror_append(sched_pt, slice_pos, slice_cnt, st) != cudaSuccess)
                 return false;
@@ -7099,6 +7114,9 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (eng->mirror_report(true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
 #endif
 #if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
+#if KIMI_MLA_MIRROR_COMPACT
+    if (eng->c1_pass_state.sid == seq_id) eng->release_mirror_hi();
+#endif
     eng->c1_pass_state.release(seq_id);  // its pages and its id may come back with other rows
 #endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK

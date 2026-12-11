@@ -884,6 +884,15 @@ build/host/test_remote_kv_cache: bench/test_remote_kv_cache_host.cpp src/remote_
 	mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc bench/test_remote_kv_cache_host.cpp -o $@
 
+COMPACT_TEST_EXTRA = $(filter-out -DKIMI_MLA_MIRROR_COMPACT=% -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=% -DKIMI_MLA_LOCAL_MIRROR=%,$(EXTRA_CXXFLAGS))
+
+build/host/test_mla_mirror_compact: bench/test_mla_mirror_compact_host.cpp src/mla_local_mirror.h src/remote_kv_cache.h include/kimi_fast.h $(FLAGS_STAMP) | build
+	mkdir -p $(@D)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra $(COMPACT_TEST_EXTRA) -DKIMI_MLA_LOCAL_MIRROR=1 -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768 -DKIMI_MLA_MIRROR_COMPACT=1 -Isrc bench/test_mla_mirror_compact_host.cpp -o $@
+
+build/test_mla_mirror_compact: bench/test_mla_mirror_compact.cu src/mla_local_mirror.h src/remote_kv_cache.h sched_v7/sched_page.h $(FLAGS_STAMP) | build
+	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -Iinclude -Isrc -Isched_v7 --expt-relaxed-constexpr --ptxas-options=-v $(COMPACT_TEST_EXTRA) -DKIMI_MLA_LOCAL_MIRROR=1 -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768 -DKIMI_MLA_MIRROR_COMPACT=1 $< -o $@
+
 # The variant binaries rebuild on every run (their flags are not stamped). Source lists follow spec_boost_v7/Makefile
 # and dspark_tree/Makefile. test_spec_horizon_host is compiled but not run: its decision-table goldens describe
 # only the default cost model, and the run reports it as NOT RUN.
@@ -913,7 +922,7 @@ build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7
 test-host-dsa-threshold: build/host/test_dsa_threshold
 	./build/host/test_dsa_threshold
 
-test-host: test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_short_routed build/host/test_router_rows build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache
+test-host: test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_short_routed build/host/test_router_rows build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache build/host/test_mla_mirror_compact
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_KDA_L2=1 -DKIMI_PREFILL_KDA_L2_CHECK=1 $(EXTRA_CXXFLAGS) -fsyntax-only bench/test_kda_wy_range_host.cpp
 	$(MAKE) -C spec_boost_v7 $(SUB_EXTRA) test_host HOST_STUBS=1
 	$(MAKE) -C dspark_tree $(SUB_EXTRA) test_host HOST_STUBS=1
@@ -925,6 +934,7 @@ test-host: test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_s
 	./build/host/test_wide_copy
 	./build/host/test_router_rows
 	./build/host/test_remote_kv_cache
+	./build/host/test_mla_mirror_compact
 	$(MAKE) test-host-horizon-variant
 	python3 scripts/check_invariants.py --self-test
 	bash scripts/run_gate.sh --self-test
