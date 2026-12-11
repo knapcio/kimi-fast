@@ -496,11 +496,16 @@ void test_turbo_decode_dynk() {
             crcs.push_back(fingerprint_crc(d));
         }
     }
+    for (unsigned code = 101; code <= 107; ++code) {
+        StartupDigest d = turbo;
+        d.switch_flags |= kimi::startup_decode_dynk_bits(true, code, true);
+        crcs.push_back(fingerprint_crc(d));
+    }
     for (size_t i = 0; i < crcs.size(); ++i)
         for (size_t j = 0; j < i; ++j) CHECK(crcs[i] != crcs[j], "decode policies share a cache key");
     for (bool active : {false, true}) {
         CHECK(kimi::startup_decode_dynk_flags(active) ==
-              kimi::startup_decode_dynk_bits(KIMI_TURBO_DECODE_DYNK != 0, kimi::decode_dynk::kPct, active),
+              kimi::startup_decode_dynk_bits(KIMI_TURBO_DECODE_DYNK != 0, kimi::kDynkPolicyCode, active),
               "this build's dyn-K flags");
     }
 }

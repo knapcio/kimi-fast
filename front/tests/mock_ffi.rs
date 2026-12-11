@@ -816,6 +816,12 @@ int32_t kimi_fast_seq_acquire(
     return KIMI_BATCH_OK;
 }
 
+int32_t kimi_fast_decode_dynk_histogram(KimiFastHandle* handle, uint64_t out[6]) {
+    (void)handle;
+    for (unsigned i = 0; i < 6; ++i) out[i] = 10 + i;
+    return 0;
+}
+
 int32_t kimi_fast_batch_step(
     KimiFastHandle* handle,
     const uint32_t* active_seqs,
@@ -1791,6 +1797,10 @@ async fn batch_step_graph_cache_counters_reach_metrics() {
         read_body(dispatch(Method::GET, "/metrics", b"", state.clone()).await).await;
     assert_eq!(st_m, StatusCode::OK);
     for needle in [
+        "# TYPE kimi_fast:dynk_sequence_steps_total counter",
+        "kimi_fast:dynk_sequence_steps_total{pct=\"85\"} 10",
+        "kimi_fast:dynk_sequence_steps_total{pct=\"75\"} 12",
+        "kimi_fast:dynk_sequence_steps_total{pct=\"60\"} 15",
         "# TYPE kimi_fast:graph_captures_total counter",
         "kimi_fast:graph_captures_total{cache=\"c1\"} 3",
         "kimi_fast:graph_replays_total{cache=\"c1\"} 97",

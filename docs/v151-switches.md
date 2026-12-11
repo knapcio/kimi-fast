@@ -56,7 +56,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
 | | 16 | `KIMI_TURBO_DECODE_DYNK` | compiled | no |
 | | 17..18 | decode dynamic K policy (3 for union-aware draft rows, 0 when inactive) | effective | yes |
-| | 19..25 | `KIMI_TURBO_DECODE_DYNK_PCT` (integer percent, 0 when inactive) | effective | yes |
+| | 19..25 | decode dynamic K mode (101 adaptive, 102..107 fixed level 0..5, 0 inactive) | effective | yes |
 | | 26 | `KIMI_TURBO_EDV_SPECIAL_GUARD` | effective for EDV or decode dynamic K | yes (also hashes tokenizer IDs) |
 | | 27..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
@@ -119,14 +119,19 @@ Batch error codes: -10 admission, -11 not found, -12 state, -13 host OOM, -14 pr
 Refused combinations (compile error): `KIMI_TURBO_PREFILL_FP8` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`,
 `KIMI_PREFILL_TILE_REUSE` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`, `KIMI_C1_SHORT_UNFUSED_CHECK` + `KIMI_MOE_DOWN_PIPELINED`.
 
-Build with `-DKIMI_TURBO_DECODE_DYNK=1` and run with `--turbo` to enable policy 3 for C=1 tree verification
-on layers 9..84. Row 0 stays exact. Draft rows reuse experts after EDV and retain at least
-`KIMI_TURBO_DECODE_DYNK_PCT` percent of each row's surviving gate mass before renormalization. The threshold
-defaults to 85. Use `-DKIMI_TURBO_DECODE_DYNK_PCT=75`, `=80`, or `=85` for the threshold sweep.
+Build with `-DKIMI_TURBO_DECODE_DYNK=1` and run with `--turbo` for union-aware draft pruning on layers 9..84.
+Each sequence starts at 75% retained post-EDV gate mass. After a successful speculative commit its EMA incorporates
+the number of accepted draft tokens, excluding the bonus. The initial sweep uses an eight-step half-life and
+breakpoints 1.45, 1.80, 2.18, 2.57 and 2.95, with ±0.08 hysteresis. Increasing acceptance selects successively
+lower thresholds from 85, 80, 75, 70, 65 and 60%. Root children use the sequence level. Deeper descendants use one
+level harder, capped at 60%. Each batched tree uses its own level. Wide copy chains share a level across 16-row tiles.
+Set `-DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=2` for fixed 75% at all depths.
+Rank 0 logs cumulative committed sequence-steps per base level at boot, release and shutdown.
+The frontend exports each bucket as `kimi_fast:dynk_sequence_steps_total{pct="75"}` with its corresponding percent.
 Add `-DKIMI_TURBO_EDV_SPECIAL_GUARD=1` to keep full top-16 IDs and gates for rows consuming a tokenizer
 control token and their direct children, including with EDV disabled. Each rank agrees on the tokenizer ID bitmap.
 Only builds with `-DKIMI_TURBO_DECODE_DYNK_STATS=1` collect and report the mean kept picks per eligible draft row
-and mean union per filtered launch on rank 0 at release and shutdown.
+and mean union per filtered C=1 launch on rank 0 at release and shutdown.
 Host checks are `build/host/test_decode_dynk` and `build/test_startup_digest_host`. On one GPU,
 `build/test_decode_dynk` checks the MoE outputs and `build/test_v8_batch --dynk-special-guard`
 compares the guarded child’s logits byte-for-byte against full routing with EDV disarmed.

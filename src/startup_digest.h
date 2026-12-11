@@ -268,7 +268,7 @@ constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
 // Bit 16 records compilation. Under --turbo, bits 17..18 identify the union-aware policy (3),
-// and bits 19..25 encode its mass threshold. Both fields enter the NVMe fingerprint.
+// and bits 19..25 encode its mode (legacy builds used the mass threshold). Both fields enter the NVMe fingerprint.
 constexpr uint32_t kStartupSwitchTurboDecodeDynk          = 1u << 16;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyShift = 17u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyMask  = 3u << kStartupSwitchTurboDecodeDynkPolicyShift;
@@ -281,8 +281,10 @@ constexpr uint32_t startup_decode_dynk_bits(bool compiled, uint32_t pct, bool tu
     const uint32_t pct_bits = (pct << kStartupSwitchTurboDecodeDynkPctShift) & kStartupSwitchTurboDecodeDynkPctMask;
     return kStartupSwitchTurboDecodeDynk | (turbo ? ((3u << kStartupSwitchTurboDecodeDynkPolicyShift) | pct_bits) : 0u);
 }
+// Codes above the legacy 1..100 thresholds distinguish the batched/per-step policy.
+constexpr uint32_t kDynkPolicyCode = 101u + (decode_dynk::kFixedLevel + 1);
 constexpr uint32_t startup_decode_dynk_flags(bool turbo) {
-    return startup_decode_dynk_bits(decode_dynk::kEnabled, decode_dynk::kPct, turbo);
+    return startup_decode_dynk_bits(decode_dynk::kEnabled, kDynkPolicyCode, turbo);
 }
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |

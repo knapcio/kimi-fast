@@ -314,11 +314,18 @@ struct BatchStepGpuMeta {
     uint32_t s_cap;
     uint32_t has_tree_spec;
     uint32_t c1_kv_epoch;  // C=1 sharded pass with KIMI_REMOTE_KV_CACHE: cache epoch (remote_kv_cache.h), else 0
+#if KIMI_TURBO_DECODE_DYNK
+    uint32_t dynk_count;
+    decode_dynk::Segment dynk_segments[SCHED_MAX_BATCH_ROWS / 2];
+#endif
 };
 
 
 // Per-sequence serving metadata tracked alongside sched_v7
 struct BatchSeqMeta {
+#if KIMI_TURBO_DECODE_DYNK
+    decode_dynk::Policy dynk;
+#endif
     bool                  active = false;
     uint32_t              seq_id = SCHED_INVALID_SEQ;
     float                 temp = 0.0f;
@@ -1210,6 +1217,15 @@ struct KimiEngine {
     // --turbo batched Foveated-EDV (null without --turbo or with KIMI_TURBO_EDV_MAX_U=0): the armed streams of the
     // current batched step, uploaded with its step metadata; every MoE layer of the step filters them.
     MoeEdvSegments* d_edv_segs = nullptr;
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+    decode_dynk::Policy single_dynk;  // legacy single-stream API owns one KV session
+    uint64_t dynk_steps[decode_dynk::kLevels]{};
+    void commit_dynk(decode_dynk::Policy& policy, uint32_t accepted_drafts) {
+        ++dynk_steps[policy.level];
+        policy.commit(accepted_drafts);
+    }
+    void report_dynk_steps(const char* when) const;
 #endif
 #if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
     // --turbo decode dynamic K (null without --turbo): device [decode_dynk::kCounters], cumulative since boot.

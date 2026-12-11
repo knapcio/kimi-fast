@@ -725,6 +725,11 @@ void launch_moe_dec_prewht_rows(
     cudaStream_t stream);
 #endif
 
+#if KIMI_TURBO_DECODE_DYNK
+void launch_moe_dynk_segments(uint32_t* ids, float* gates, const decode_dynk::Segment* segments,
+                              const uint32_t* count, uint32_t grid, cudaStream_t stream);
+#endif
+
 // --turbo Foveated-EDV for batched steps (compile time, default 1, make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=0 turns
 // it off; only with --turbo and KIMI_TURBO_EDV_MAX_U > 0). Each armed stream's rows go through the C=1 filter of the
 // dispatch kernel on their own, the stream's root row as row 0 and its own unique-expert cap, so its picks come out

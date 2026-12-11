@@ -61,17 +61,29 @@ impl PrefixCacheCounters {
     }
 }
 
-/// Rank-0 decode CUDA-graph cache counters, copied from `KimiBatchSeqResult::graph_stats` after every
-/// successful batch step (the engine keeps the cumulative totals).
+/// Rank-0 decode counters published by the worker after successful steps.
 #[derive(Default)]
 pub struct GraphCacheCounters {
     pub c1_captures: AtomicU64,
     pub c1_replays: AtomicU64,
     pub batch_captures: AtomicU64,
     pub batch_replays: AtomicU64,
+    pub dynk_steps: [AtomicU64; 6],
 }
 
 impl GraphCacheCounters {
+    fn record_dynk(&self, engine: &HandleGuard) {
+        if let Some(read) = engine.lib.dynk_histogram {
+            let mut buckets = [0; 6];
+            // Safety: the worker owns the engine and supplies six writable counters.
+            if unsafe { read(engine.handle, buckets.as_mut_ptr()) } == 0 {
+                for (counter, value) in self.dynk_steps.iter().zip(buckets) {
+                    counter.store(value, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     pub fn record(&self, stats: &[u64; 4]) {
         self.c1_captures.store(stats[0], Ordering::Relaxed);
         self.c1_replays.store(stats[1], Ordering::Relaxed);
@@ -322,6 +334,7 @@ type FnCommit = unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32) 
 type FnFollower = unsafe extern "C" fn(*mut KimiFastHandle) -> c_int;
 type FnFree = unsafe extern "C" fn(*mut KimiFastHandle);
 type FnSetTopLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> c_int;
+type FnDynkHistogram = unsafe extern "C" fn(*mut KimiFastHandle, *mut u64) -> c_int;
 type FnSetSampling = unsafe extern "C" fn(*mut KimiFastHandle, f32, u64) -> c_int;
 type FnGetStepLogprobs =
     unsafe extern "C" fn(*mut KimiFastHandle, *mut KimiTokenLogprob, u32, *mut u32) -> c_int;
@@ -420,6 +433,7 @@ pub struct KimiFastLib {
     /// sampling control and decodes greedily.
     set_sampling: Option<FnSetSampling>,
     query_caps: Option<FnQueryCaps>,
+    dynk_histogram: Option<FnDynkHistogram>,
     batch: Option<BatchVtable>,
 }
 
@@ -539,6 +553,9 @@ impl KimiFastLib {
                     });
                     let query_caps = opt_sym("kimi_fast_query_caps")
                         .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnQueryCaps>(p) });
+                    let dynk_histogram = opt_sym("kimi_fast_decode_dynk_histogram").map(|p| unsafe {
+                        std::mem::transmute::<*mut c_void, FnDynkHistogram>(p)
+                    });
                     let set_sampling = opt_sym("kimi_fast_set_sampling")
                         .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnSetSampling>(p) });
                     let (seq_set_logprobs, seq_step_logprobs) = match (
@@ -594,6 +611,7 @@ impl KimiFastLib {
                         single_logprobs,
                         set_sampling,
                         query_caps,
+                        dynk_histogram,
                         batch,
                     });
                 }
@@ -770,6 +788,15 @@ struct HandleGuard {
 }
 
 impl HandleGuard {
+    fn commit(&self, path: &[u32], counters: &GraphCacheCounters) -> c_int {
+        // Safety: the worker holds the engine lock and the accepted path lives through the call.
+        let rc = unsafe { (self.lib.commit)(self.handle, 0, path.as_ptr(), path.len() as u32) };
+        if rc == 0 {
+            counters.record_dynk(self);
+        }
+        rc
+    }
+
     fn prefill(&self, chunk: &[u32], pos: u32, remaining: u32, out: &mut u32) -> c_int {
         let n = chunk.len() as u32;
         // Safety: the worker holds the engine lock, and the slice and output live through the call.
@@ -1840,6 +1867,7 @@ fn run_batch_worker(
         rejection.succeeded(released_before, active.len().min(KIMI_BATCH_MAX_CONCURRENCY));
         steps.fetch_add(1, Ordering::Release);
         graph_counters.record(&results[0].graph_stats);
+        graph_counters.record_dynk(&guard);
 
         // 5. Route per-sequence results back to each async HTTP handler and release finished/cancelled seqs.
         let mut finished_indices: Vec<usize> = Vec::new();
@@ -2495,10 +2523,7 @@ impl FastEngine {
             for (i, slot) in path.iter_mut().take(count).enumerate() {
                 *slot = i as u32;
             }
-            // Safety: commits accepted KDA/KV leaf on device.
-            let rc = unsafe {
-                (lp_guard.eng.lib.commit)(lp_guard.eng.handle, 0, path.as_ptr(), count as u32)
-            };
+            let rc = lp_guard.eng.commit(&path[..count], &self.graph_counters);
             if rc != 0 {
                 if rc <= -2 {
                     self.healthy.store(false, Ordering::Release);
@@ -2848,6 +2873,7 @@ mod tests {
                 single_logprobs: None,
                 set_sampling: None,
                 query_caps: None,
+                dynk_histogram: None,
                 batch: None,
             }
         }
