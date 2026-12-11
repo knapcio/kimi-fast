@@ -297,7 +297,8 @@ constexpr uint32_t kStartupPrefillGeometry           = 1u << 28;
 // neon/mirror-compact (bit 19 on the branch; 17 and 18 were its earlier protocols, whose peers cannot decode the
 // hard-error allocation vote): KIMI_MLA_MIRROR_COMPACT, wire only.
 constexpr uint32_t kStartupSwitchMlaMirrorCompact    = 1u << 29;
-// work/a151-n15-vision-wiring (bit 21 on the branch; 19 predates image cache spans, 20 the tower placement vote):
+// work/a151-n15-vision-wiring (bit 22 on the branch; 19 predates image cache spans, 20 the tower placement vote, 21
+// per-sequence projection ownership; v160 commit 78f81c4 used bit 30 for the bit-21 protocol, never released):
 // KIMI_VISION image control protocol, compiled. Text-only NVMe fingerprints exclude it; image pages carry the
 // vision pack checksum and image hashes in their own block keys (include/kimi_prefix_images.h).
 constexpr uint32_t kStartupSwitchVision              = 1u << 30;

@@ -10,6 +10,7 @@
 #include "sched_v7.h"
 #include "sched_internal.h"
 #include "../include/kimi_prefill_dynk.h"
+#include "../include/kimi_vision_inject.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -677,6 +678,77 @@ void test_dynk_tip_limit() {
 
 #endif
 
+#if KIMI_VISION
+void test_concurrent_images() {
+    auto e = make_engine(32);
+    CHECK(e);
+    if (!e) return;
+    const uint32_t pos[] = {4, 5};
+    kimi::vision::ProjectionLease slab;
+    const kimi::vision::InjectDesc rows{nullptr, pos, 2};
+    auto admit = [&](uint32_t tag, bool image) {
+        auto prompt = make_prompt(12, tag);
+        auto spans = std::make_shared<kimi::prefix::Images>();
+        if (image) {
+            spans->count = 1;
+            spans->spans[0] = {4, 6, {tag, 11}};
+            prompt[4] = prompt[5] = kimi::vision::kPlaceholderTokenId;
+        }
+        sched_v7_set_acquire_images(e.get(), image ? spans : nullptr);
+        uint32_t sid = SCHED_INVALID_SEQ;
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 8, tag, 1, &sid, &pm) == SCHED_OK);
+        sched_v7_set_acquire_images(e.get(), nullptr);
+        if (image) slab.acquire(sid, rows, pm.matched_tokens);
+        return sid;
+    };
+    uint32_t ids[3];
+    ids[0] = admit(1, true);
+    ids[2] = admit(2, false);
+    CHECK(slab.owner == ids[0]);
+    CHECK(chunk_step(e.get(), ids[0], 0, 5));
+    slab.committed(ids[0], 5);
+    CHECK(slab.owner == ids[0]);  // the next chunk still reads row 5
+    CHECK(chunk_step(e.get(), ids[0], 5, 1));
+    slab.committed(ids[0], 6);
+    CHECK(slab.owner == UINT32_MAX);
+    ids[1] = admit(3, true);      // first image still has six prompt tokens to prefill
+    slab.release(ids[0]);         // unrelated cancellation cannot free the second projection
+    CHECK(slab.owner == ids[1]);
+    CHECK(chunk_step(e.get(), ids[1], 0, 6));
+    slab.committed(ids[1], 6);
+    CHECK(slab.owner == UINT32_MAX);
+    CHECK(e->seqs[ids[0]].images->spans[0].hash[0] == 1);
+    CHECK(e->seqs[ids[1]].images->spans[0].hash[0] == 3);
+    CHECK(!e->seqs[ids[2]].images);
+
+    uint32_t counts[SCHED_MAX_SEQS]{};
+    for (auto sid : ids) counts[sid] = 1;
+    auto batch = [&](bool prefill) {
+        BatchedStepDescriptor step{};
+        CHECK(sched_v7_build_batch_active(e.get(), ids, 3, counts, nullptr, nullptr, 4,
+                                          0.7f, &step, nullptr) == SCHED_OK);
+        CHECK(step.num_seqs == 3);
+        for (uint32_t i = 0; i < step.num_seqs; ++i) CHECK(bool(step.seqs[i].is_prefill) == prefill);
+        CHECK(sched_v7_abandon_batch(e.get(), &step, nullptr) == SCHED_OK);
+    };
+    batch(true);
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint32_t from = i == 2 ? 0 : 6;
+        CHECK(chunk_step(e.get(), ids[i], from, 12 - from));
+    }
+    batch(false);
+    slab.acquire(ids[0], rows, 6);
+    CHECK(slab.owner == UINT32_MAX);  // full cache hit needs no projection
+    slab.acquire(ids[1], rows, 0);
+    slab.release(ids[1]);             // cancel before the first injection
+    slab.acquire(ids[2], rows, 0);
+    slab.release(ids[1]);             // stale release after reuse
+    CHECK(slab.owner == ids[2]);
+    for (auto sid : ids) CHECK(sched_v7_seq_release(e.get(), sid, nullptr) == SCHED_OK);
+}
+#endif
+
 void test_image_prefix() {
     auto e = make_engine(32);
     CHECK(e);
@@ -738,6 +810,12 @@ int main(int argc, char** argv) {
         test_image_prefix();
         return g_failures ? 1 : 0;
     }
+#if KIMI_VISION
+    if (argc == 2 && std::strcmp(argv[1], "--image-concurrency") == 0) {
+        test_concurrent_images();
+        return g_failures ? 1 : 0;
+    }
+#endif
     // --dynk-tip: only the --turbo dynamic-experts tip limit (sched_v7/Makefile test_dynk_tip_cpu, host stubs).
     if (argc == 2 && std::strcmp(argv[1], "--dynk-tip") == 0) {
 #if KIMI_PARTIAL_TIP_CACHE && KIMI_TURBO_PREFILL_DYNK

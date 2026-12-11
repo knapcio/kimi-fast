@@ -2410,6 +2410,17 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
         }
         #[cfg(feature = "KIMI_VISION")]
         if enabled && !single {
+            let jpeg = include_bytes!("fixtures/vision/progressive-41x27.jpg");
+            for bytes in [&[0xff, 0xd8, 0, 0xff, 0xd9][..], &jpeg[..jpeg.len() - 1],
+                          include_bytes!("fixtures/vision/cmyk.jpg").as_slice()] {
+                let url = format!("data:image/jpeg;base64,{}", base64::encode(bytes));
+                let req = json!({"messages":[{"role":"user","content":[
+                    {"type":"image_url","image_url":{"url":url}}]}]});
+                let (status, body) = read_body(dispatch(Method::POST, "/v1/chat/completions",
+                    &serde_json::to_vec(&req).unwrap(), state.clone()).await).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                assert!(body.contains("JPEG"), "{body}");
+            }
             let grid = include_bytes!("fixtures/vision/grid3x3_840x840.png");
             let mut trailing = grid.to_vec();
             trailing.push(0);

@@ -91,7 +91,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 27 | `KIMI_PREFILL_DSA_THRESH` (v1.6.0; when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
 | | 28 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed, v1.6.0) | effective | no |
 | | 29 | `KIMI_MLA_MIRROR_COMPACT` (v1.6.0; bit 19 on its branch, 17 and 18 earlier protocols without the hard-error allocation vote) | compiled | no |
-| | 30 | `KIMI_VISION` image control protocol (v1.6.0; bit 21 on its branch, 19 and 20 earlier protocols without image cache spans or the tower placement vote) | compiled | no (image pages key on the image hashes and the vision pack checksum instead) |
+| | 30 | `KIMI_VISION` image control protocol (v1.6.0; bit 22 on its branch, 19 to 21 earlier protocols without image cache spans, the tower placement vote or per-sequence projection ownership; `78f81c4` put the bit-21 protocol on bit 30, never released) | compiled | no (image pages key on the image hashes and the vision pack checksum instead) |
 | | 31 | reserved: `KIMI_PREFILL_COMM_OPT` (`neon/prefill-comm-2`, not merged) | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
@@ -99,7 +99,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 16 on their branches. `n14` keeps its bits 16..26, because its `--turbo` NVMe fingerprint fields were measured with
 them; `n11`'s wire-only bits move from 16 to 27 (dispatch record) and from 17 to 28 (workspace geometry).
 `neon/mirror-compact` took bit 19 on its branch (17 and 18 for its earlier protocols) and moves to its reserved bit
-29; `work/a151-n15-vision-wiring` took bit 21 (19 and 20 for its earlier protocols) and moves to its reserved bit 30.
+29; `work/a151-n15-vision-wiring` took bit 22 (19 to 21 for its earlier protocols) and moves to its reserved bit 30.
 Bit 31 stays reserved for `neon/prefill-comm-2` (bit 16 on its branch); a static assertion in `src/startup_digest.h`
 keeps every assigned switch and field off it. `neon/coll-direct-chain` (`KIMI_COLL_DIRECT_STAGE`,
 `KIMI_COLL_ATTNRES_CHAIN`) claims no digest bit; it needs either proof that mixed builds share the wire format or a
@@ -163,8 +163,9 @@ Of the `v1.6.0` merges only `work/a151-n10-tip-cache-fixes` changes scheduler de
 `KIMI_PREFILL_DSA_THRESH`, `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` are kernel-side and agreed
 through `switch_flags`; `KIMI_MLA_MIRROR_COMPACT` changes the mirror's memory tiers and RAM accounting, not
 scheduling, and is agreed through `switch_flags` and the mirror votes. `KIMI_VISION` claims no policy bit either: text
-requests are scheduled as before, an image request is admitted only while no other sequence is active, and other
-requests get the admission error while it runs. No branch held back from `v1.6.0` claims a policy bit.
+requests are scheduled as before and batch with image requests; one image request at a time owns the tower and row
+injection until its last image row is prefilled (a second one gets the prefix-wait status and retries). No branch held
+back from `v1.6.0` claims a policy bit.
 
 | Bit | Switch |
 |---|---|

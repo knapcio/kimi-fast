@@ -1,113 +1,34 @@
-use super::{Image, ResizePlan, patchify, resize};
-use crate::ffi::DlHandle;
-use std::ffi::{c_int, c_ulong, c_void};
-use std::sync::OnceLock;
+use super::{Image, MAX_IMAGE_BYTES, ResizePlan, patchify, resize};
+use std::ffi::c_int;
 
-type Handle = *mut c_void;
-type Init = unsafe extern "C" fn() -> Handle;
-type Destroy = unsafe extern "C" fn(Handle) -> c_int;
-type Header = unsafe extern "C" fn(
-    Handle,
-    *const u8,
-    c_ulong,
-    *mut c_int,
-    *mut c_int,
-    *mut c_int,
-    *mut c_int,
-) -> c_int;
-type Decode = unsafe extern "C" fn(
-    Handle,
-    *const u8,
-    c_ulong,
-    *mut u8,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-) -> c_int;
-
-struct TurboJpeg {
-    _lib: DlHandle,
-    init: Init,
-    destroy: Destroy,
-    header: Header,
-    decode: Decode,
-}
-
-impl TurboJpeg {
-    fn load() -> Option<Self> {
-        #[cfg(target_os = "macos")]
-        let name = c"libturbojpeg.0.dylib";
-        #[cfg(not(target_os = "macos"))]
-        let name = c"libturbojpeg.so.0";
-        let lib = DlHandle::open_optional(name)?;
-        // The v0 soname exports these signatures on both ARM64 platforms.
-        unsafe {
-            Some(Self {
-                init: std::mem::transmute::<*mut c_void, Init>(lib.symbol(c"tjInitDecompress")?),
-                destroy: std::mem::transmute::<*mut c_void, Destroy>(lib.symbol(c"tjDestroy")?),
-                header: std::mem::transmute::<*mut c_void, Header>(
-                    lib.symbol(c"tjDecompressHeader3")?,
-                ),
-                decode: std::mem::transmute::<*mut c_void, Decode>(lib.symbol(c"tjDecompress2")?),
-                _lib: lib,
-            })
-        }
-    }
-}
-
-struct Decoder<'a>(&'a TurboJpeg, Handle);
-impl Drop for Decoder<'_> {
-    fn drop(&mut self) {
-        unsafe {
-            (self.0.destroy)(self.1);
-        }
-    }
-}
-
-fn decoder() -> Result<Decoder<'static>, String> {
-    static LIB: OnceLock<Option<TurboJpeg>> = OnceLock::new();
-    let lib = LIB
-        .get_or_init(TurboJpeg::load)
-        .as_ref()
-        .ok_or("JPEG decoder unavailable (libturbojpeg); send PNG")?;
-    let handle = unsafe { (lib.init)() };
-    if handle.is_null() {
-        return Err("cannot initialize JPEG decoder".into());
-    }
-    Ok(Decoder(lib, handle))
+unsafe extern "C" {
+    fn kimi_jpeg_dimensions(data: *const u8, len: c_int, w: *mut c_int, h: *mut c_int) -> c_int;
+    fn kimi_jpeg_read(
+        data: *const u8,
+        len: c_int,
+        dst: *mut u8,
+        w: c_int,
+        h: c_int,
+        budget: usize,
+    ) -> c_int;
 }
 
 pub(super) fn dimensions(data: &[u8]) -> Result<(usize, usize), String> {
-    let Decoder(lib, handle) = &decoder()?;
-    let (mut width, mut height, mut subsampling, mut color) = (0, 0, 0, 0);
-    let size = c_ulong::try_from(data.len()).map_err(|_| "JPEG too large")?;
-    // Header and decode operate on the same immutable compressed bytes. A zero pitch uses packed RGBA.
-    if unsafe {
-        (lib.header)(
-            *handle,
-            data.as_ptr(),
-            size,
-            &mut width,
-            &mut height,
-            &mut subsampling,
-            &mut color,
-        )
-    } != 0
-        || width < 1
-        || height < 1
+    if data.len() > MAX_IMAGE_BYTES
+        || !data.starts_with(&[0xff, 0xd8])
+        || !data.ends_with(&[0xff, 0xd9])
     {
-        return Err("invalid JPEG header".into());
+        return Err("invalid or truncated JPEG".into());
     }
-    if !(0..=2).contains(&color) {
-        return Err("JPEG requires grayscale, RGB or YCbCr color".into());
+    let (mut w, mut h) = (0, 0);
+    // Header mode parses the frame without allocating component planes.
+    if unsafe { kimi_jpeg_dimensions(data.as_ptr(), data.len() as c_int, &mut w, &mut h) } == 0 {
+        return Err("invalid or unsupported JPEG header".into());
     }
-    Ok((width as usize, height as usize))
+    Ok((w as usize, h as usize))
 }
 
 pub(super) fn decode(data: &[u8], plan: ResizePlan) -> Result<Image, String> {
-    let Decoder(lib, handle) = &decoder()?;
     let ResizePlan {
         w,
         h,
@@ -117,24 +38,49 @@ pub(super) fn decode(data: &[u8], plan: ResizePlan) -> Result<Image, String> {
         gw,
     } = plan;
     let mut rgba = vec![[0u8; 4]; w * h];
-    const TJPF_RGBA: c_int = 7;
-    const FLAGS: c_int = 4096 | 8192 | 32768; // accurate IDCT, stop on warning, limit progressive scans
-    if unsafe {
-        (lib.decode)(
-            *handle,
+    // MCU padding adds at most 31 pixels per axis. Each of three planes takes
+    // one byte per sample plus two for progressive coefficients, a scanline
+    // and alignment. The decoded RGBA raster uses the same pixel cap as PNG.
+    let scratch = 9 * (w + 31) * (h + 31) + 3 * (w + 3 + 30);
+    // Pillow uses the stored orientation. The decoder checks output capacity
+    // before writing and verifies the dimensions against the charged plan.
+    let ok = unsafe {
+        kimi_jpeg_read(
             data.as_ptr(),
-            data.len() as c_ulong,
+            data.len() as c_int,
             rgba.as_mut_ptr().cast(),
             w as c_int,
-            0,
             h as c_int,
-            TJPF_RGBA,
-            FLAGS,
+            scratch,
         )
-    } != 0
-    {
+    };
+    if ok == 0 {
         return Err("invalid or unsupported JPEG".into());
     }
     let rgba = resize(rgba, w, h, nw, nh, false, false);
     Ok(patchify(&rgba, nw, nh, gh, gw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_scratch_budget_is_hard_and_resets_after_failure() {
+        let data = include_bytes!("../../tests/fixtures/vision/progressive-41x27.jpg");
+        let (w, h) = dimensions(data).unwrap();
+        let mut dst = vec![0x5a; w * h * 4];
+        let mut read = |budget| unsafe {
+            kimi_jpeg_read(
+                data.as_ptr(),
+                data.len() as c_int,
+                dst.as_mut_ptr(),
+                w as c_int,
+                h as c_int,
+                budget,
+            )
+        };
+        assert_eq!(read(1024), 0);
+        assert_ne!(read(1 << 20), 0);
+    }
 }

@@ -4616,14 +4616,14 @@ static int32_t agree_restore_range(kimi::KimiEngine* eng, uint32_t start, uint32
 struct AcquireImageScope {
     SchedEngine* sched;
     std::shared_ptr<const kimi::prefix::Images> images;
-    void bind(kimi::KimiEngine* eng) {
+    void bind(kimi::KimiEngine* eng, uint32_t image_rows) {
 #if KIMI_VISION
-        if (eng->pending_vision_inject.num_embeds) {
+        if (image_rows) {
             images = std::make_shared<const kimi::prefix::Images>(eng->vision.cache_images);
             sched_v7_set_acquire_images(sched, images);
         }
 #else
-        (void)eng;
+        (void)eng; (void)image_rows;
 #endif
     }
     ~AcquireImageScope() { if (images) sched_v7_set_acquire_images(sched, nullptr); }
@@ -4633,7 +4633,7 @@ int32_t exec_batch_acquire_local(
     kimi::KimiEngine* eng,
     const uint32_t* prompt_tokens, uint32_t n_prompt,
     uint64_t seed, float temp, float top_p, uint32_t max_tokens,
-    uint32_t* out_seq_id, uint32_t* out_prefix_hit_tokens)
+    uint32_t* out_seq_id, uint32_t* out_prefix_hit_tokens, uint32_t image_rows = 0)
 {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
     AcquireImageScope acquire{eng->sched, {}};
@@ -4661,7 +4661,7 @@ int32_t exec_batch_acquire_local(
         }
     } spare_release{eng};
     try {
-        acquire.bind(eng);
+        acquire.bind(eng, image_rows);
         prompt_copy.assign(prompt_tokens, prompt_tokens + n_prompt);
         all_copy.reserve(size_t(eng->seq_token_bound(n_prompt)) + 1u);  // commits never reallocate
         all_copy = prompt_copy;
@@ -4892,6 +4892,9 @@ int32_t exec_batch_acquire_local(
 
     auto& m = reset_batch_seq(eng, sid, n_prompt);
     m.cache_images = acquire.images;
+#if KIMI_VISION
+    if (image_rows) eng->vision.lease.acquire(sid, eng->vision.descriptor(image_rows), pm.matched_tokens);
+#endif
     m.active            = true;
     m.seq_id            = sid;
     m.temp              = temp;
@@ -5009,17 +5012,19 @@ static int32_t prepare_prefill_draft(kimi::KimiEngine* eng, const kimi::BatchSeq
 }
 #endif  // KIMI_DSPARK_CTX_WITH_TIP
 
-// Agree on the KDA copy and arena allocation, then agree on page staging before gathering.
+// Agree on the KDA copy and arena allocation, then agree on page staging before gathering. Both outcomes are voted,
+// so a failure fails the request on every rank and the engine keeps serving: the caller has already flushed the
+// previous C=1 owner (c1_mirror_seq_id is invalid until a restore succeeds), and a held compact-mirror Tier 1 is
+// retired by the next mirror step of another sequence (begin_mirror_step), so nothing here needs abort_step.
 static int32_t restore_c1_target(kimi::KimiEngine* eng, uint32_t sid, uint32_t root_slot, uint32_t pos,
                                  bool restore_pages) {
     int32_t rc = eng->sync_kda_slot_to_engine(root_slot, eng->stream_main) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
     if (rc == KIMI_BATCH_OK && restore_pages && eng->sharded_kv && !eng->ensure_batch_arena_ready(false))
         rc = KIMI_BATCH_ERR_OOM;
     rc = eng->sync_ctrl_status(rc);
-    if (rc != KIMI_BATCH_OK) return abort_step(*eng, rc);
+    if (rc != KIMI_BATCH_OK) return rc;
     const bool restored = eng->sync_sched_pages_to_ctx_pools(sid, pos, eng->stream_main, restore_pages);
-    rc = eng->sync_ctrl_status(restored ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
-    return rc == KIMI_BATCH_OK ? rc : abort_step(*eng, rc);
+    return eng->sync_ctrl_status(restored ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
 }
 
 // A C=1 prefill that starts at m.prefill_pos > 0 (prefix hit, or a sequence entering C=1 mid-prefill after a
@@ -5704,6 +5709,21 @@ static KimiFastStatus exec_short_suffix(kimi::KimiEngine& e, uint32_t sid, const
 }
 #endif
 
+#if KIMI_VISION
+struct BatchInjectionScope {
+    kimi::KimiEngine& e;
+    uint32_t sid;
+
+    BatchInjectionScope(kimi::KimiEngine& engine, uint32_t sequence) : e(engine), sid(sequence) {
+        if (e.vision.lease.owner == sid) e.pending_vision_inject = e.vision.lease.rows;
+    }
+    ~BatchInjectionScope() {
+        e.clear_prefill_vision_inject();
+        e.vision.lease.committed(sid, e.batch_seqs[sid].prefill_pos);
+    }
+};
+#endif
+
 // Fast-path C=1 Prefill (prefill_v7 / sharded_v8 + exact 256-tok Radix Prefix Cache registration!)
 // One call runs the prompt's chunks (sched_v7/prefill_plan.h) up to and including the next one that ends on a page
 // boundary (every chunk but a prompt's last does), agrees the outcome on every rank, then returns with the sequence
@@ -5714,6 +5734,9 @@ static KimiFastStatus exec_short_suffix(kimi::KimiEngine& e, uint32_t sid, const
 // scheduler, as for any sequence entering C=1 mid-prefill.
 int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const kimi::KimiEngine::C1PrefillRun& run,
                                    KimiBatchSeqResult* out_res) {
+#if KIMI_VISION
+    BatchInjectionScope injection(*eng, sid);
+#endif
     auto& m = eng->batch_seqs[sid];
     // A continued run needs no mirror flush (done when the run started; any later C=1 user would have moved the
     // stamp) and no state restore.
@@ -6634,6 +6657,14 @@ struct SamplingGuard {
     }
 };
 
+static void idle_prefill_peer(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult& result) {
+    const auto& m = eng->batch_seqs[sid];
+    result = {};
+    result.seq_id = sid;
+    result.kv_pos = m.committed_pos();
+    result.flags = m.in_decode ? 0u : KIMI_BATCH_RES_PREFILLING;
+}
+
 // Time-sliced single-slot prefill_v7 chunk during concurrent C >= 2 serving.
 // Executes ONE page-aligned sharded prefill_v7 chunk on sid_pf = active_seqs[pf_idx] with
 // optional tap capture for a saved drafter tip,
@@ -6648,6 +6679,9 @@ int32_t exec_batch_conc_pf_v7_chunk(
     KimiBatchSeqResult* out_results)
 {
     const uint32_t sid_pf = active_seqs[pf_idx];
+#if KIMI_VISION
+    BatchInjectionScope injection(*eng, sid_pf);
+#endif
     auto& m = eng->batch_seqs[sid_pf];
     const uint32_t n_prompt = static_cast<uint32_t>(m.prompt_tokens.size());
     if (m.in_decode || m.prefill_pos >= n_prompt || n_prompt > eng->max_context_tokens) {
@@ -6857,7 +6891,6 @@ int32_t exec_batch_conc_pf_v7_chunk(
             auto& res = out_results[i];
             std::memset(&res, 0, sizeof(res));
             const uint32_t sid_i = active_seqs[i];
-            const auto& mi = eng->batch_seqs[sid_i];
             res.seq_id = sid_i;
             res.status = KIMI_BATCH_OK;
             if (i == pf_idx) {
@@ -6873,9 +6906,7 @@ int32_t exec_batch_conc_pf_v7_chunk(
                     res.flags |= KIMI_BATCH_RES_PREFILLING;
                 }
             } else {
-                res.num_tokens = 0u;
-                res.kv_pos = mi.committed_pos();
-                if (!mi.in_decode) res.flags = KIMI_BATCH_RES_PREFILLING;
+                idle_prefill_peer(eng, sid_i, res);
             }
         }
     }
@@ -7130,7 +7161,7 @@ struct PackedBatchMember {
 bool can_pack_prefills(kimi::KimiEngine& e, const uint32_t* ids) {
     if (!e.packed_prefill_enabled() || e.c1_mirror_seq_id != SCHED_INVALID_SEQ) return false;
 #if KIMI_VISION
-    if (e.pending_vision_inject.num_embeds > 0u) return false;
+    if (e.vision.lease.owner == ids[0] || e.vision.lease.owner == ids[1]) return false;
 #endif
     uint32_t rows[2];
     for (uint32_t i = 0; i < 2; ++i) {
@@ -7342,7 +7373,11 @@ static int32_t exec_batch_step_group(uint32_t total_active,
         }
     }
     // Time-sliced single-slot prefill_v7 chunking for concurrent C >= 2
-    if (n_active >= 2u && eng->sharded_kv &&
+    bool concurrent_prefill = n_active >= 2u;
+#if KIMI_VISION
+    concurrent_prefill |= eng->vision.lease.owner == active_seqs[0] && total_active > 1u;
+#endif
+    if (concurrent_prefill && eng->sharded_kv &&
         eng->rdma_enabled && eng->comm_mem.loopback_mode == 0u &&
         eng->use_prefill_v7 &&
         eng->graphs_captured && !eng->ctx_pools.empty()) {
@@ -7372,6 +7407,9 @@ static int32_t exec_batch_step_group(uint32_t total_active,
                 if (m.prefill_pos < n_prompt && n_prompt <= eng->max_context_tokens) {
                     const uint32_t rem = n_prompt - m.prefill_pos;
                     bool slice = rem >= eng->conc_pf_min_rem;
+#if KIMI_VISION
+                    slice |= eng->vision.lease.owner == sid;  // the short-row decode path cannot inject
+#endif
 #if KIMI_DSPARK_CTX_WITH_TIP
                     slice |= has_prefill_draft_tip(eng, m);
 #endif
@@ -7470,6 +7508,20 @@ static int32_t exec_batch_step_group(uint32_t total_active,
                                      out_results);
         }, burst);
     }
+#if KIMI_VISION
+    // The generic mixed-row forward cannot overwrite embeddings. Take one replicated
+    // prefill slice on configurations without the concurrent sharded path above.
+    for (uint32_t i = 0; eng->vision.lease.owner != UINT32_MAX && i < n_active; ++i) {
+        if (active_seqs[i] != eng->vision.lease.owner) continue;
+        for (uint32_t j = 0; j < n_active; ++j) {
+            if (j == i) continue;
+            const auto sid = active_seqs[j];
+            eng->batch_seqs[sid].last_logprobs.clear();
+            if (out_results) idle_prefill_peer(eng, sid, out_results[j]);
+        }
+        return exec_batch_c1_fast_prefill(eng, active_seqs[i], c1_run, out_results ? out_results + i : nullptr);
+    }
+#endif
     // True heterogeneous C=1..16 continuous batching + 1M-3M 6-way sharded BF16 KV path!
     KimiBatchSeqResult local_res[KIMI_BATCH_MAX_CONCURRENCY];
     KimiBatchSeqResult* dst = out_results ? out_results : local_res;
@@ -7673,8 +7725,7 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     for (auto& m : eng->batch_seqs) m.cold_producers &= ~(uint64_t{1} << seq_id);
 #endif
 #if KIMI_VISION
-    eng->vision.occupied = false;
-    eng->clear_prefill_vision_inject();
+    eng->vision.lease.release(seq_id);
 #endif
     eng->batch_seqs[seq_id].cache_images.reset();
     eng->charge_sequence_buffers();
@@ -7979,7 +8030,7 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             auto& v = eng->vision;
             if (!v.enabled || cmd.count > v.max_rows) return KIMI_FAST_ERR_INVALID_ARG;
             eng->clear_prefill_vision_inject();
-            v.occupied = cmd.count != 0;
+            v.single_active = cmd.count != 0;
             if (cmd.count) {
                 if (!kimi_comm_v5_recv_ctrl(eng->comm, v.positions, size_t(cmd.count) * sizeof(uint32_t)))
                     return KIMI_FAST_ERR_RDMA;
@@ -8089,18 +8140,11 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                                                           sizeof(eng->vision.cache_images))) return KIMI_FAST_ERR_RDMA;
             if (cmd.start_pos && eng->vision.cache_images.count > kimi::prefix::Images::capacity)
                 return KIMI_FAST_ERR_INVALID_ARG;
-            if (cmd.start_pos && !eng->vision.bind(tok_buf.data(), hdr.n_prompt, cmd.start_pos,
-                                                   eng->pending_vision_inject)) return KIMI_FAST_ERR_INVALID_ARG;
+            if (cmd.start_pos && !eng->vision.bind(tok_buf.data(), hdr.n_prompt, cmd.start_pos)) return KIMI_FAST_ERR_INVALID_ARG;
 #endif
             int32_t arc = exec_batch_acquire_local(eng, tok_buf.data(), hdr.n_prompt,
                                                    hdr.seed, hdr.temp, hdr.top_p, hdr.max_tokens,
-                                                   nullptr, nullptr);
-#if KIMI_VISION
-            if (cmd.start_pos) {
-                eng->vision.occupied = arc == KIMI_BATCH_OK;
-                if (!eng->vision.occupied) eng->clear_prefill_vision_inject();
-            }
-#endif
+                                                   nullptr, nullptr, cmd.start_pos);
 #if KIMI_COALESCE_COLD_PREFIX
             if (arc == KIMI_BATCH_ERR_PREFIX_WAIT) continue;
 #endif
@@ -8222,6 +8266,57 @@ static int32_t acquire_exception_status(KimiFastHandle* h, int32_t local_rc) {
     return kimi::stop_control_mesh(h ? h->eng : nullptr, local_rc);
 }
 
+static int32_t acquire_batch(
+    KimiFastHandle* h,
+    const uint32_t* prompt_tokens,
+    uint32_t n_prompt,
+    uint64_t seed,
+    float temp,
+    float top_p,
+    uint32_t max_tokens,
+    uint32_t* out_seq_id,
+    uint32_t* out_prefix_hit_tokens, uint32_t image_rows)
+{
+    try {
+    if (!h || !h->eng || !prompt_tokens || n_prompt == 0u || !out_seq_id || !out_prefix_hit_tokens ||
+        !std::isfinite(temp) || temp < 0.0f || temp >= 100.0f ||
+        !std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f ||
+        (temp > 0.0f && top_p < (1.0f - 1e-6f))) {
+        return KIMI_BATCH_ERR_INVALID_ARG;
+    }
+    auto* eng = h->eng;
+    if (!eng->sched) return KIMI_BATCH_ERR_STATE;
+    if (n_prompt > eng->max_context_tokens) return KIMI_BATCH_ERR_INVALID_ARG;
+#if KIMI_VISION
+    if (eng->vision.single_active) return KIMI_BATCH_ERR_ADMISSION;
+#endif
+    if (eng->cfg.rank == 0u && eng->has_ctrl) {
+        CtrlCmd cmd{CTRL_BATCH_ACQUIRE, 0u, n_prompt, image_rows};
+        CtrlBatchAcquireHdr hdr{seed, temp, top_p, n_prompt, max_tokens};
+        if (kimi_comm_v5_bcast_ctrl(eng->comm, &cmd, sizeof(cmd)) == 0 ||
+            kimi_comm_v5_bcast_ctrl(eng->comm, &hdr, sizeof(hdr)) == 0 ||
+            kimi_comm_v5_bcast_ctrl(eng->comm, prompt_tokens, uint64_t(n_prompt) * sizeof(uint32_t)) == 0) {
+            return KIMI_BATCH_ERR_RDMA;
+        }
+#if KIMI_VISION
+        if (cmd.start_pos && !kimi_comm_v5_bcast_ctrl(eng->comm, &eng->vision.cache_images,
+                                                     sizeof(eng->vision.cache_images))) return KIMI_BATCH_ERR_RDMA;
+#endif
+    }
+    return exec_batch_acquire_local(eng, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
+                                    out_seq_id, out_prefix_hit_tokens, image_rows);
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_seq_acquire\n");
+        return acquire_exception_status(h, KIMI_BATCH_ERR_OOM);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_seq_acquire: %s\n", e.what());
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
+    } catch (...) {
+        std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_seq_acquire\n");
+        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
+    }
+}
+
 #if KIMI_VISION
 int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* tokens, uint32_t n,
                                 const KimiVisionImage* images, uint32_t count) {
@@ -8231,7 +8326,8 @@ int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* tokens, uint3
     if (e.cfg.rank || !v.enabled || e.active_seq_count() || n > e.kv_cap) return KIMI_BATCH_ERR_INVALID_ARG;
     const auto rows = v.validate(images, count);
     if (count) {
-        if (!v.bind(tokens, n, rows, e.pending_vision_inject)) return KIMI_BATCH_ERR_INVALID_ARG;
+        if (!v.bind(tokens, n, rows)) return KIMI_BATCH_ERR_INVALID_ARG;
+        e.pending_vision_inject = v.descriptor(rows);
         bool ok = false;
         try { ok = v.project(images, count, e.stream_main); }
         catch (const std::exception&) { (void)cudaStreamSynchronize(e.stream_main); }
@@ -8242,7 +8338,7 @@ int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* tokens, uint3
     } else {
         e.clear_prefill_vision_inject();
     }
-    v.occupied = rows != 0;
+    v.single_active = rows != 0;
     CtrlCmd cmd{CTRL_SINGLE_VISION, 0, rows, 0};
     if (e.has_ctrl && (!kimi_comm_v5_bcast_ctrl(e.comm, &cmd, sizeof(cmd)) ||
         (rows && !kimi_comm_v5_bcast_ctrl(e.comm, v.positions, size_t(rows) * sizeof(uint32_t)))))
@@ -8263,19 +8359,15 @@ int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* t
     if (!h || !h->eng || !sid || !hit || !tokens) return KIMI_BATCH_ERR_INVALID_ARG;
     auto& e = *h->eng;
     if (e.cfg.rank || !e.vision.enabled || n > e.max_context_tokens || (!e.sharded_kv && n > e.kv_cap)) return KIMI_BATCH_ERR_INVALID_ARG;
-    if (e.active_seq_count()) return KIMI_BATCH_ERR_ADMISSION;
+    if (e.vision.lease.owner != UINT32_MAX) {
+        *sid = e.vision.lease.owner;
+        return KIMI_BATCH_ERR_PREFIX_WAIT;  // front retries on this sequence's next progress or release
+    }
     const auto rows = e.vision.validate(images, count);
-    if (!e.vision.bind(tokens, n, rows, e.pending_vision_inject)) return KIMI_BATCH_ERR_INVALID_ARG;
-    if (!e.vision.bind_cache_images(images, count, hashes)) {
-        e.clear_prefill_vision_inject();
+    if (!e.vision.bind(tokens, n, rows) || !e.vision.bind_cache_images(images, count, hashes))
         return KIMI_BATCH_ERR_INVALID_ARG;
-    }
-    int32_t rc = kimi_fast_seq_acquire(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit);
-    if (rc != KIMI_BATCH_OK) {
-        e.clear_prefill_vision_inject();
-        return rc;
-    }
-    e.vision.occupied = true;
+    int32_t rc = acquire_batch(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit, rows);
+    if (rc != KIMI_BATCH_OK || e.vision.lease.owner != *sid) return rc;
     try {
         if (e.vision.project(images, count, e.stream_main, *hit)) return KIMI_BATCH_OK;
     } catch (const std::exception&) { (void)cudaStreamSynchronize(e.stream_main); }
@@ -8295,47 +8387,8 @@ int32_t kimi_fast_seq_acquire(
     uint32_t* out_seq_id,
     uint32_t* out_prefix_hit_tokens)
 {
-    try {
-    if (!h || !h->eng || !prompt_tokens || n_prompt == 0u || !out_seq_id || !out_prefix_hit_tokens ||
-        !std::isfinite(temp) || temp < 0.0f || temp >= 100.0f ||
-        !std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f ||
-        (temp > 0.0f && top_p < (1.0f - 1e-6f))) {
-        return KIMI_BATCH_ERR_INVALID_ARG;
-    }
-    auto* eng = h->eng;
-    if (!eng->sched) return KIMI_BATCH_ERR_STATE;
-    if (n_prompt > eng->max_context_tokens) return KIMI_BATCH_ERR_INVALID_ARG;
-#if KIMI_VISION
-    if (eng->vision.occupied) return KIMI_BATCH_ERR_ADMISSION;
-#endif
-    if (eng->cfg.rank == 0u && eng->has_ctrl) {
-        CtrlCmd cmd{CTRL_BATCH_ACQUIRE, 0u, n_prompt, 0u};
-#if KIMI_VISION
-        cmd.start_pos = eng->pending_vision_inject.num_embeds;
-#endif
-        CtrlBatchAcquireHdr hdr{seed, temp, top_p, n_prompt, max_tokens};
-        if (kimi_comm_v5_bcast_ctrl(eng->comm, &cmd, sizeof(cmd)) == 0 ||
-            kimi_comm_v5_bcast_ctrl(eng->comm, &hdr, sizeof(hdr)) == 0 ||
-            kimi_comm_v5_bcast_ctrl(eng->comm, prompt_tokens, uint64_t(n_prompt) * sizeof(uint32_t)) == 0) {
-            return KIMI_BATCH_ERR_RDMA;
-        }
-#if KIMI_VISION
-        if (cmd.start_pos && !kimi_comm_v5_bcast_ctrl(eng->comm, &eng->vision.cache_images,
-                                                     sizeof(eng->vision.cache_images))) return KIMI_BATCH_ERR_RDMA;
-#endif
-    }
-    return exec_batch_acquire_local(eng, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
-                                    out_seq_id, out_prefix_hit_tokens);
-    } catch (const std::bad_alloc&) {
-        std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_seq_acquire\n");
-        return acquire_exception_status(h, KIMI_BATCH_ERR_OOM);
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_seq_acquire: %s\n", e.what());
-        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
-    } catch (...) {
-        std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_seq_acquire\n");
-        return acquire_exception_status(h, KIMI_BATCH_ERR_CUDA);
-    }
+    return acquire_batch(h, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
+                         out_seq_id, out_prefix_hit_tokens, 0);
 }
 
 int32_t kimi_fast_batch_step_wide(

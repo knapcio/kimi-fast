@@ -466,7 +466,10 @@ fn image_hash(patches: &[f32], gh: u32, gw: u32) -> [u64; 2] {
     let shape = (u64::from(gh) << 32) | u64::from(gw);
     // The CUDA ABI uses little-endian IEEE FP32. Every byte of this slice is initialized.
     let bytes = unsafe {
-        std::slice::from_raw_parts(patches.as_ptr().cast::<u8>(), std::mem::size_of_val(patches))
+        std::slice::from_raw_parts(
+            patches.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(patches),
+        )
     };
     [xxh64(bytes, shape), xxh64(bytes, !shape)]
 }
@@ -674,21 +677,78 @@ mod tests {
         }
     }
     #[test]
-    fn jpeg_keeps_original_orientation() {
-        let data = include_bytes!("../tests/fixtures/vision/exif_rot6_800x400.jpg");
-        match jpeg::dimensions(data) {
-            Ok((w, h)) => {
-                let plan = Budget {
-                    pixels: MAX_PIXELS,
-                    tokens: MAX_TOKENS,
-                }
-                .charge(w, h)
-                .unwrap();
-                let image = jpeg::decode(data, plan).unwrap();
-                assert_eq!((w, h, image.gh, image.gw), (800, 400, 30, 58));
-                assert_eq!(patch_crc(&image.patches), 0x1c7bca19);
+    fn jpeg_processor_goldens() {
+        // CRC32 over little-endian FP32 from the reference Python preprocess().
+        for (data, dims, grid, crc) in [
+            (
+                include_bytes!("../tests/fixtures/vision/exif_rot6_800x400.jpg").as_slice(),
+                (800, 400),
+                (30, 58),
+                0x1c7bca19,
+            ),
+            (
+                include_bytes!("../tests/fixtures/vision/progressive-41x27.jpg").as_slice(),
+                (41, 27),
+                (2, 4),
+                0xb15809cf,
+            ),
+        ] {
+            assert_eq!(jpeg::dimensions(data).unwrap(), dims);
+            let image = prepare_jpeg(data).unwrap();
+            assert_eq!((image.gh, image.gw), grid);
+            assert_eq!(patch_crc(&image.patches), crc);
+        }
+    }
+
+    fn prepare_jpeg(data: &[u8]) -> Result<Image, String> {
+        let (w, h) = jpeg::dimensions(data)?;
+        let plan = Budget {
+            pixels: MAX_PIXELS,
+            tokens: MAX_TOKENS,
+        }
+        .charge(w, h)?;
+        jpeg::decode(data, plan)
+    }
+
+    #[test]
+    fn jpeg_rejects_truncation_and_invalid_input() {
+        let valid = include_bytes!("../tests/fixtures/vision/progressive-41x27.jpg");
+        for end in 0..valid.len() {
+            assert!(prepare_jpeg(&valid[..end]).is_err(), "prefix {end}");
+        }
+        let mut rng = 43_u32;
+        for len in 0..512 {
+            let mut data = vec![0xff, 0xd8];
+            for _ in 0..len {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                data.push((rng >> 24) as u8);
             }
-            Err(err) => assert!(err.contains("decoder unavailable"), "{err}"),
+            data.extend([0xff, 0xd9]);
+            assert!(prepare_jpeg(&data).is_err());
+        }
+        // Exercise entropy decoding with valid framing and corrupted scan bytes.
+        let scan = valid.windows(2).position(|m| m == [0xff, 0xda]).unwrap();
+        for _ in 0..128 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let mut mutated = valid.to_vec();
+            let offset = scan + rng as usize % (valid.len() - scan - 2);
+            mutated[offset] ^= 1 << (rng >> 29);
+            if let Ok(image) = prepare_jpeg(&mutated) {
+                assert_eq!((image.gh, image.gw), (2, 4));
+            }
+        }
+        let mut corrupt = valid.to_vec();
+        let length = usize::from(u16::from_be_bytes([corrupt[scan + 2], corrupt[scan + 3]]));
+        corrupt.truncate(scan + 2 + length);
+        corrupt.extend([0xff, 0xd9]);
+        assert!(prepare_jpeg(&corrupt).is_err());
+
+        let frame = valid.windows(2).position(|m| m == [0xff, 0xc2]).unwrap();
+        for (w, h) in [(65535u16, 65535u16), (32769, 64), (4096, 1)] {
+            let mut oversized = valid.to_vec();
+            oversized[frame + 5..frame + 7].copy_from_slice(&h.to_be_bytes());
+            oversized[frame + 7..frame + 9].copy_from_slice(&w.to_be_bytes());
+            assert!(prepare_jpeg(&oversized).is_err());
         }
     }
 

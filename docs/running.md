@@ -716,9 +716,11 @@ settings are clamped by the engine's unified-RAM guard.
 Since `v1.6.0` both the engine (`KIMI_VISION`) and the server (cargo feature `KIMI_VISION`) are built with image input
 by default. Images are served only when `vision.kimi` (made by `scripts/fetch_and_pack_vision.py`) lies next to the
 rank-0 pack and the rank-0 memory plan fits it; otherwise boot logs `vision: off`, `/v1/models` reports
-`vision: false` and requests with images are rejected. Text requests run as in a text-only build. An image request
-runs alone: it is admitted only while no other sequence is active, and no other request is admitted until it ends.
-For a text-only build use `make EXTRA_CXXFLAGS=-DKIMI_VISION=0` (also in `KIMI_ALL_OFF_FLAGS`) and
+`vision: false` and requests with images are rejected. Text requests run as in a text-only build and are batched
+with image requests. Only the tower and the injection of image rows are exclusive: one image request at a time holds
+them until its last image row is prefilled, and a second image request waits for that (in single-stream mode an image
+request still runs alone). JPEG uses the vendored `stb_image` decoder, PNG uses libpng. For a text-only build use
+`make EXTRA_CXXFLAGS=-DKIMI_VISION=0` (also in `KIMI_ALL_OFF_FLAGS`) and
 `cargo build --release --locked --no-default-features`; the engine library then also stops linking cuBLAS.
 
 ### Image tower placement

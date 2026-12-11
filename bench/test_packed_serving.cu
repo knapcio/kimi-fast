@@ -338,6 +338,48 @@ bool vision_cache_trial(KimiFastHandle* h, Request turn1, const KimiVisionImage 
            e.vision.projected_images == projections + 1 && kimi_fast_seq_release(h, turn2.sid) == KIMI_BATCH_OK;
 }
 
+// Exercise public admission, cancellation and three live handles with a real projection.
+// Put the placeholders on the first page so both image requests still have text to prefill.
+bool concurrent_vision_trial(KimiFastHandle* h) {
+    Request req[] = {{0, 272, 0, 71}, {0, 272, 0, 72}, {0, 48, 0, 73}};
+    std::vector<float> patches(4 * 588, 0.25f);
+    KimiVisionImage image{patches.data(), patches.size(), 2, 2};
+    auto admit = [&](unsigned i, uint32_t& sid) {
+        req[i].prompt[8] = 163605;
+        uint32_t hit;
+        return kimi_fast_seq_acquire_images(h, req[i].prompt.data(), req[i].prompt.size(),
+                                            req[i].seed, 0, 1, 128, &sid, &hit, &image, 1);
+    };
+    if (admit(0, req[0].sid) || !req[2].acquire(h)) return false;
+    uint32_t owner;
+    if (admit(1, owner) != KIMI_BATCH_ERR_PREFIX_WAIT || owner != req[0].sid ||
+        kimi_fast_seq_release(h, req[2].sid) || admit(1, owner) != KIMI_BATCH_ERR_PREFIX_WAIT ||
+        owner != req[0].sid || !req[2].acquire(h)) return false;
+    const uint32_t pair[] = {req[0].sid, req[2].sid};
+    for (unsigned step = 0;; ++step) {
+        KimiBatchSeqResult r[2]{};
+        if (step >= 512 || kimi_fast_batch_step(h, pair, 2, r)) return false;
+        int rc = admit(1, req[1].sid);
+        if (!rc) break;
+        if (rc != KIMI_BATCH_ERR_PREFIX_WAIT) return false;
+    }
+    const uint32_t ids[] = {req[0].sid, req[1].sid, req[2].sid};
+    for (unsigned step = 0; step < 512; ++step) {
+        KimiBatchSeqResult r[3]{};
+        if (kimi_fast_batch_step(h, ids, 3, r)) return false;
+        bool all = true;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (r[i].seq_id != ids[i] || r[i].status) return false;
+            all &= r[i].num_tokens != 0;
+        }
+        if (all) {
+            for (auto sid : ids) if (kimi_fast_seq_release(h, sid)) return false;
+            return true;
+        }
+    }
+    return false;
+}
+
 // The same 900x300 RGB bands as the PNG processor fixture, right/bottom padded to 924x308.
 bool vision_trial(KimiFastHandle* h) {
     auto& e = *h->eng;
@@ -416,16 +458,18 @@ bool vision_trial(KimiFastHandle* h) {
     return true;
 }
 
-int test_vision(const char* model) {
+int test_vision(const char* model, bool concurrency) {
     KimiFastConfig cfg{};
     cfg.pack_path = model;
     cfg.world_size = 1;
     cfg.max_context = 2048;
     KimiFastHandle* h = nullptr;
     if (kimi_fast_init(&cfg, &h) != KIMI_FAST_OK) return 1;
-    bool ok = vision_trial(h);
+    bool ok = concurrency ? concurrent_vision_trial(h) : vision_trial(h);
     kimi_fast_free(h);
-    if (!ok) std::fprintf(stderr, "vision FAIL (requires vision.kimi and four decoder layers)\n");
+    if (!ok) std::fprintf(stderr, "%s\n", concurrency
+        ? "vision concurrency FAIL (requires vision.kimi and at least three sequence slots)"
+        : "vision FAIL (requires vision.kimi and four decoder layers)");
     return ok ? 0 : 1;
 }
 #endif
@@ -433,7 +477,8 @@ int test_vision(const char* model) {
 
 int main(int argc, char** argv) {
 #if KIMI_VISION
-    if (argc == 3 && !std::strcmp(argv[1], "--vision")) return test_vision(argv[2]);
+    if (argc == 3 && !std::strcmp(argv[1], "--vision")) return test_vision(argv[2], false);
+    if (argc == 3 && !std::strcmp(argv[1], "--vision-concurrency")) return test_vision(argv[2], true);
 #endif
     if (argc != 5 || std::strlen(argv[2]) != 1 || argv[2][0] < '0' || argv[2][0] > '5') {
         fprintf(stderr, "usage: %s MODEL RANK PEERS VERBS\n", argv[0]);

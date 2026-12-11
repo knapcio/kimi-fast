@@ -44,6 +44,31 @@ struct InjectDesc {
 #endif
 };
 
+#if KIMI_VISION
+// The projected rows are shared device scratch. Only this sequence can read
+// them, until its committed prefill position passes the last placeholder.
+struct ProjectionLease {
+    uint32_t owner = UINT32_MAX;
+    InjectDesc rows{};
+
+    void acquire(uint32_t sid, InjectDesc desc, uint32_t prefix_hit) {
+        if (desc.num_embeds && prefix_hit <= desc.h_positions[desc.num_embeds - 1]) {
+            owner = sid;
+            rows = desc;
+        }
+    }
+    void release(uint32_t sid) {
+        if (sid == owner) {
+            rows = {};
+            owner = UINT32_MAX;
+        }
+    }
+    void committed(uint32_t sid, uint32_t end) {
+        if (sid == owner && end > rows.h_positions[rows.num_embeds - 1]) release(sid);
+    }
+};
+#endif
+
 // The position-less descriptor is validated by v7's single-chunk scan fallback.
 inline bool chunk_needs_injection(const InjectDesc& desc, uint32_t start_pos, uint32_t rows) {
     if (!desc.num_embeds || !rows) return false;

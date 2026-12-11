@@ -11,7 +11,7 @@
 
 namespace kimi::vision {
 
-// A single image sequence owns the projection slab until release.
+// Rank zero projects one image batch into the shared embedding slab.
 struct ServingTower {
     static constexpr uint32_t max_images = prefix::Images::capacity;
     static constexpr uint32_t max_rows = 4096;
@@ -27,7 +27,8 @@ struct ServingTower {
     ChunkInjectPlan plan;
     uint32_t preferred_rank = UINT32_MAX;
     bool enabled = false;
-    bool occupied = false;
+    bool single_active = false;
+    ProjectionLease lease;
     prefix::Images cache_images{};
     uint64_t projected_images = 0;
 
@@ -98,11 +99,13 @@ struct ServingTower {
         return rows;
     }
 
-    bool bind(const uint32_t* tokens, uint32_t n, uint32_t rows, InjectDesc& desc) {
-        if (!enabled || occupied || rows == 0 || rows > max_rows || !tokens) return false;
-        if (!collect_positions(tokens, n, positions, rows)) return false;
-        desc = {embeddings, positions, rows, kPlaceholderTokenId, &plan};
-        return true;
+    bool bind(const uint32_t* tokens, uint32_t n, uint32_t rows) {
+        if (!enabled || single_active || lease.owner != UINT32_MAX || rows == 0 || rows > max_rows || !tokens) return false;
+        return collect_positions(tokens, n, positions, rows);
+    }
+
+    InjectDesc descriptor(uint32_t rows) {
+        return {embeddings, positions, rows, kPlaceholderTokenId, &plan};
     }
 
     bool bind_cache_images(const KimiVisionImage* images, uint32_t count, const uint64_t (*hashes)[2]) {

@@ -79,6 +79,7 @@ typedef struct KimiVisionImage {
 } KimiVisionImage;
 // Single-stream callers install images under the generation lock and clear them with count=0.
 int32_t kimi_fast_single_images(KimiFastHandle*, const uint32_t*, uint32_t, const KimiVisionImage*, uint32_t);
+// A busy projection slab returns PREFIX_WAIT with its current owner in out_seq_id.
 int32_t kimi_fast_seq_acquire_images(KimiFastHandle*, const uint32_t*, uint32_t, uint64_t,
                                      float, float, uint32_t, uint32_t*, uint32_t*,
                                      const KimiVisionImage*, uint32_t);
