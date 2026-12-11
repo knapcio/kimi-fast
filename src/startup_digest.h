@@ -266,8 +266,8 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
-// Bit 17 identified the original compact protocol. Its ranks do not join the preparation votes.
-constexpr uint32_t kStartupSwitchMlaMirrorCompact    = 1u << 18;
+// Earlier compact peers (bits 17 and 18) cannot decode the hard-error allocation vote.
+constexpr uint32_t kStartupSwitchMlaMirrorCompact    = 1u << 19;
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
                                                        kStartupSwitchNearTailCkpt;

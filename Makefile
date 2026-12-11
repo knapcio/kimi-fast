@@ -455,9 +455,9 @@ src/engine_prefill.o src/kimi_prefill_v7_bridge.o: src/prefill_moe_dispatch.cuh
 src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/kimi_prefill_dynk.cuh
 $(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h src/packed_prefill.h
 src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
-src/engine_api.o: src/engine_ctrl.h dspark_tree/d2_sibling.h sched_v7/prefill_pick.h sched_v7/draft_tip.hpp dspark_tree/tip_window.hpp sched_v7/sched_internal.h sched_v7/packed_roots.h sched_v7/prefill_plan.h sched_v7/cold_prefix.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: include/kimi_retained_memory.h src/engine_ctrl.h dspark_tree/d2_sibling.h sched_v7/prefill_pick.h sched_v7/draft_tip.hpp dspark_tree/tip_window.hpp sched_v7/sched_internal.h sched_v7/packed_roots.h sched_v7/prefill_plan.h sched_v7/cold_prefix.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_decode.o: src/decode_l2_weights.cuh src/decode_pipeline_layout.h src/decode_l2_check.cuh src/decode_l2_replay.cuh
-src/engine_batch.o: src/uu_overlap_probe.h src/uu_union.cuh
+src/engine_batch.o: src/engine_ctrl.h src/uu_overlap_probe.h src/uu_union.cuh
 src/engine_batch.o src/kimi_comm_v5_ext.o: src/longctx_collectives.cuh src/longctx_ctrl.h
 src/kimi_prefill_v7_bridge.o: src/moe_rs_overlap.cuh sched_v7/prefill_plan.h prefill_v7/dsa_pack_shard.cuh
 
@@ -491,7 +491,7 @@ $(PACK_LIB): pack_v6/kimi_pack_v6.h pack_v6/kimi_packer_v6.cpp pack_v6/kimi_fast
 $(SCHED_LIB): FORCE include/kimi_dspark_tip.h sched_v7/cold_prefix.h sched_v7/sched_policy_version.h include/kimi_prefill_dynk.h include/kimi_ptx.cuh include/kimi_fast.h include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh include/kimi_kda_tree_dfs_opt.cuh include/kimi_kernels.cuh sched_v7/sched_page.h sched_v7/sched_v7.h sched_v7/sched_internal.h sched_v7/seq_pool.cpp sched_v7/prefix_cache.cpp sched_v7/batch_sched.cpp sched_v7/batched_kda_swap.cu
 	$(MAKE) -C sched_v7 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_sched_v7.a
 
-$(NVME_CACHE_LIB): nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
+$(NVME_CACHE_LIB): include/kimi_retained_memory.h nvme_cache_v8/kimi_nvme_cache.h nvme_cache_v8/nvme_cache.cpp
 	$(MAKE) -C nvme_cache_v8 libkimi_nvme_cache_v8.a
 
 ifneq ($(KIMI_PREFILL_V7),0)
@@ -616,7 +616,7 @@ build/test_prefill_down_owner_host: bench/test_prefill_down_owner_host.cpp src/p
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Ispec_boost_v7/host_stubs $< -o $@
 
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
-build/test_startup_digest_host: bench/test_startup_digest_host.cpp src/startup_digest.h src/mla_local_mirror.h src/profile_schedule.h prefill_v7/moe_down_plan.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h include/kimi_dspark_tip.h include/kimi_prefill_dynk.h src/decode_pipeline_layout.h src/remote_kv_cache.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
+build/test_startup_digest_host: bench/test_startup_digest_host.cpp include/kimi_retained_memory.h src/startup_digest.h src/mla_local_mirror.h src/profile_schedule.h prefill_v7/moe_down_plan.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h include/kimi_dspark_tip.h include/kimi_prefill_dynk.h src/decode_pipeline_layout.h src/remote_kv_cache.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc -Isched_v7 -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
 
 # Check the selected build and the complete C1 policy matrix independently of the pinned digest.
@@ -886,9 +886,9 @@ build/host/test_remote_kv_cache: bench/test_remote_kv_cache_host.cpp src/remote_
 
 COMPACT_TEST_EXTRA = $(filter-out -DKIMI_MLA_MIRROR_COMPACT=% -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=% -DKIMI_MLA_LOCAL_MIRROR=%,$(EXTRA_CXXFLAGS))
 
-build/host/test_mla_mirror_compact: bench/test_mla_mirror_compact_host.cpp src/mla_local_mirror.h src/remote_kv_cache.h include/kimi_fast.h $(FLAGS_STAMP) | build
+build/host/test_mla_mirror_compact: bench/test_mla_mirror_compact_host.cpp src/engine_ctrl.h src/mla_local_mirror.h src/remote_kv_cache.h include/kimi_fast.h $(FLAGS_STAMP) | build
 	mkdir -p $(@D)
-	$(CXX) -O2 -std=c++17 -Wall -Wextra $(COMPACT_TEST_EXTRA) -DKIMI_MLA_LOCAL_MIRROR=1 -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768 -DKIMI_MLA_MIRROR_COMPACT=1 -Isrc bench/test_mla_mirror_compact_host.cpp -o $@
+	$(CXX) -O2 -std=c++17 -Wall -Wextra $(COMPACT_TEST_EXTRA) -DKIMI_MLA_LOCAL_MIRROR=1 -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768 -DKIMI_MLA_MIRROR_COMPACT=1 -Ispec_boost_v7/host_stubs -Isrc bench/test_mla_mirror_compact_host.cpp -o $@
 
 build/test_mla_mirror_compact: bench/test_mla_mirror_compact.cu src/mla_local_mirror.h src/remote_kv_cache.h sched_v7/sched_page.h $(FLAGS_STAMP) | build
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -Iinclude -Isrc -Isched_v7 --expt-relaxed-constexpr --ptxas-options=-v $(COMPACT_TEST_EXTRA) -DKIMI_MLA_LOCAL_MIRROR=1 -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768 -DKIMI_MLA_MIRROR_COMPACT=1 $< -o $@

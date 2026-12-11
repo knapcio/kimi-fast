@@ -490,7 +490,7 @@ each switch is agreed between the ranks: [v151-switches.md](v151-switches.md); t
 | `KIMI_DSPARK_SHORTLIST_MERGE` | the drafter merges the ranks' sorted shortlists after the all-gather (`include/kimi_dspark_shortlist.h`) | yes | — |
 | `KIMI_DSA_GLOBAL_THRESHOLD` | sharded DSA prefill selects in two stages with a certified seed floor (`prefill_v7/dsa_threshold.h`) | yes | readiness vote |
 | `KIMI_LONGCTX_CTRL_SLIM` | one-stream sharded DSA sends scores and slots; the KV gather uses at most two rounds and one tail launch (`src/longctx_ctrl.h`) | yes | readiness vote |
-| `KIMI_MLA_MIRROR_COMPACT` | share 162 MiB with the remote-KV cache at boot and acquire Tier 1 on demand | yes | `switch_flags` bit `18` |
+| `KIMI_MLA_MIRROR_COMPACT` | share 162 MiB with the remote-KV cache at boot and acquire Tier 1 on demand | yes | `switch_flags` bit `19` |
 | `KIMI_MLA_LOCAL_MIRROR` | each rank mirrors the committed MLA rows of one sequence in the 2304–32768 window (`src/mla_local_mirror.h`) | yes | `switch_flags` bit `1` |
 | `KIMI_IRLS_SHORT_PRIOR`, `DSPARK_WARM_SHORT_PROMPT_TOKENS=16384`, `DSPARK_WARM_MARGIN_SHORT_*` | default mode only: prompts of up to `16,384` tokens start from the short-prompt prior fitted to the k1p5-tuned drafter (`dspark_tree/kimi_dspark_tree.h`) | draft trees change, verified output does not | `dspark_irls_variant` bit `16`, `KIMISP01` record |
 | `KIMI_IRLS_FIRST_REFIT=24` | default mode only: the estimator refits first after `24` observed steps, then every `100` | draft trees change, verified output does not | `dspark_irls_variant` bits `0..15` |
@@ -511,6 +511,32 @@ engine's dispatch all read them. The device code of a plain build equals that of
 with (same `cuobjdump -sass` up to the path hash in anonymous-namespace names).
 
 ---
+
+## Compact mirror failure handling
+
+On a fatal step exit, `abort_step` faults the communicator and closes its control sockets before waiting on CUDA. A rank holding an owned Tier 1 then drains its streams, evicts graphs referencing that allocation, frees it and removes its RAM charge. A pre-forward admission refusal agreed by the ranks keeps the channel and allocation available for retry.
+
+| Step boundary | Fatal exits routed to `abort_step`, directly or through ticket completion |
+|---|---|
+| Step command | Command broadcast, follower header or payload receive, invalid batch size, idle peer disconnect, failed step status, step or follower exception |
+| Isolated wide copy | Arena borrow/readiness exchange, failed fallback status, borrowed arena drain, exception during preparation or forward |
+| C=1 preparation and restore | Previous mirror flush, sequence lookup, KDA root or tip restore, arena readiness, page restore or invalid page map, reserve/reclaim/scratch failure, local refusal on a vote-free reservation, failed status or capacity exchange |
+| Wide batch preparation | Missing scheduler or graphs, arena setup, flush, active-set validation, draft/tap/slot preparation, pending commit wait, reclaim, scheduler fault, token reservation, batch build, empty-plan or admission digest failure |
+| Wide graph preparation | Page and sampling row staging, scratch allocation, upload, capture begin/body/end, graph instantiation, plan digest rejection or transport error |
+| Mirror and Tier 1 | Invalid window or missing base, borrow vote transport, headroom query, hard CUDA allocation error, allocation vote transport, layer/page validation, fill planning/launch and readiness exchange |
+| Forward and commit | Sharded readiness, eager or graph submission, profiled body, sampling and logprobs, stream/communicator/scheduler errors, verify, commit, suffix or mirror append, tap copy, writeback and publication |
+| Optional checks | Fatal mirror, remote-KV, decode, residual, collective, shortlist, pipeline, L2, short-pass or overdraft check failures |
+
+The lazy vote starts with the startup reservation for weights, draft storage, scheduler slabs, workspaces, graph executables, pipeline scratch, resident checks, superchunk host maps and the base mirror. The following charges cover separately retained storage.
+
+| Owner | Retained reservation |
+|---|---|
+| NVMe and near-tail checkpoints | KV and KDA staging capacities shared by spill and restore, spill page IDs, cache handle and directory, index and child tables, queued and in-flight writes |
+| Prefill and checks | Replica buffer, persistent DSA bounds, long-context collective reference row and counters, optional overlap probe pinned buffers and host history |
+| Engine and scheduler | Follower command buffer, session tokens, result logprobs, page and graph vectors, host staging, profiler tables, scheduler and per-sequence page, token, pin and reclaim storage, retirement and pending-event queues, prefix nodes, sequence SAM contexts and histories |
+| Mirror | Full Tier 1 size on successful ownership. Borrowing reuses the prefill arena's existing charge. |
+
+The cold allocation vote checks physical headroom and the configured ceiling. Debug builds verify the running sum and check live buffer capacities against their charges. A single AND reduction distinguishes success, an OOM fallback and a hard error. Every rank discards its temporary on a failed allocation vote. Warm replay skips this accounting and vote.
 
 ## Startup agreement
 

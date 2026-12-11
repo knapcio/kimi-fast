@@ -1035,6 +1035,14 @@ struct KimiEngine {
 #endif
     std::vector<uint8_t> nvme_stage_kv;
     std::vector<uint8_t> nvme_stage_kda;
+    mla_mirror::RamPlan ram_plan;
+
+    void charge_serving_buffers();
+    void charge_sequence_buffers();
+    void resize_nvme_staging(const SchedPhysicalPlan& plan) {
+        ram_plan.resize(mla_mirror::RamPlan::nvme_kv, nvme_stage_kv, plan.local_total_page_bytes);
+        ram_plan.resize(mla_mirror::RamPlan::nvme_kda, nvme_stage_kda, plan.kda_slot_bytes);
+    }
 
     struct BatchGraphKey {
         bool all_pages_replicated = false;
@@ -1905,8 +1913,7 @@ struct KimiEngine {
     KimiFastStatus prepare_mirror(uint32_t rows);
     KimiFastStatus fill_mirror(uint32_t rows);
 #if KIMI_MLA_MIRROR_COMPACT
-    uint64_t mirror_ram_used    = 0ull;
-    uint64_t mirror_ram_ceiling = 0ull;
+    uint64_t lazy_ram_total();
     KimiFastStatus agree_mirror_preparation(KimiFastStatus rc);
     KimiFastStatus acquire_mirror_tier(uint32_t rows);
     void release_mirror_hi();

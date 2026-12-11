@@ -16,7 +16,7 @@ This file lists where each switch is agreed between the six ranks.
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0x7729e781` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0xa5dac8e9` and NVMe fingerprint crc
 `0x44986f72`. The fingerprint differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default
 build use) by exactly `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so a `v1.5.2` default build uses a different
 NVMe key from `v1.5.0` and `v1.5.1`. `--turbo` keys entries of its own as before.
@@ -54,7 +54,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
-| | 18 | `KIMI_MLA_MIRROR_COMPACT` with preparation votes (17 was the original protocol) | compiled | no |
+| | 19 | `KIMI_MLA_MIRROR_COMPACT` with hard-error allocation votes (17 and 18 were earlier protocols) | compiled | no |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` 8192–16384 window.

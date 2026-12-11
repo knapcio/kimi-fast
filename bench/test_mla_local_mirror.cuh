@@ -777,19 +777,19 @@ int test() {
         auto& ba = e.batch_arena;
         e.cfg.world_size = 1;
         ba.mirror_hi = nullptr;  // gpu[0] still owns its simulated prefill storage
-        const auto initial = e.mirror_ram_used;
+        const auto initial = e.lazy_ram_total();
         const auto bytes = mirror::full_bytes(layers);
-        e.mirror_ram_ceiling = initial + bytes;
+        e.ram_plan.ceiling = initial + bytes;
         auto a = e.begin_mirror_step(1, nullptr);
         require(e.acquire_mirror_tier(cap) == KIMI_FAST_OK && ba.mirror_state.owned_by == 1 &&
-                e.mirror_ram_used == initial + bytes, "lazy Tier 1 acquisition and charge");
+                e.ram_plan.total() == initial + bytes, "lazy Tier 1 acquisition and charge");
         a.finish(true);
         auto b = e.begin_mirror_step(2, nullptr);
-        require(!ba.mirror_hi && e.mirror_ram_used == initial, "owner switch without a sharded pass");
+        require(!ba.mirror_hi && e.ram_plan.total() == initial, "owner switch without a sharded pass");
         auto* sched = e.sched;
         e.sched = nullptr;  // fail the layer-view lookup after reacquisition
         require(e.prepare_mirror(cap) == KIMI_FAST_ERR_CUDA && !ba.mirror_hi &&
-                e.mirror_ram_used == initial, "failed fill retained owned storage");
+                e.ram_plan.charged(mirror::RamPlan::tier_one) == 0, "failed fill retained owned storage");
         e.sched = sched;
         b.finish(false);
     }

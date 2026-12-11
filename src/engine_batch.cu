@@ -1,5 +1,6 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#include "engine_ctrl.h"
 #include "../include/kimi_prefill_dynk.cuh"
 #include "short_routed.cuh"
 #include "longctx_collectives.cuh"
@@ -3153,6 +3154,7 @@ int32_t KimiEngine::sync_ctrl_status(int32_t local_status, bool admission_recove
 // Rank 0 only. The pass's graph copies every MLA layer's unique keys, uu_meta and merged per-row selections into
 // pinned buffers (the device buffers are reused by the next layer); uu_probe_observe reads them after synchronizing
 // the stream.
+static constexpr uint64_t kUuProbeLayerKeys = uint64_t(CTX_V6_MAX_TREE_M) * KIMI_IDX_KEEP;
 struct UuProbeBuffers {
     uint64_t* keys   = nullptr;  // [layers][CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP]
     uint32_t* meta   = nullptr;  // [layers][8], [0] = U
@@ -3162,8 +3164,12 @@ struct UuProbeBuffers {
     bool      failed = false;
     uu_probe::OverlapProbe probe;
     std::vector<uint64_t>  fresh;
+
+    uint64_t pinned_bytes() const {
+        return layers * (kUuProbeLayerKeys * (sizeof(*keys) + sizeof(*slots)) +
+                         8u * sizeof(*meta) + CTX_V6_MAX_TREE_M * sizeof(*counts));
+    }
 };
-static constexpr uint64_t kUuProbeLayerKeys = uint64_t(CTX_V6_MAX_TREE_M) * KIMI_IDX_KEEP;
 
 static UuProbeBuffers& uu_probe_state() {
     static UuProbeBuffers s;
@@ -3171,9 +3177,9 @@ static UuProbeBuffers& uu_probe_state() {
 }
 
 // Allocated before the first sharded pass, outside any capture; never freed because captured graphs point at it.
-static void uu_probe_reserve(uint32_t rank, uint32_t n_mla) {
+static void uu_probe_reserve(KimiEngine& engine, uint32_t n_mla) {
     UuProbeBuffers& p = uu_probe_state();
-    if (rank != 0u || p.keys || p.failed || n_mla == 0u) return;
+    if (engine.cfg.rank != 0u || p.keys || p.failed || n_mla == 0u) return;
     const bool clean = (cudaPeekAtLastError() == cudaSuccess);
     const auto alloc = [n_mla](auto*& ptr, uint64_t per_layer) {
         return cudaHostAlloc(reinterpret_cast<void**>(&ptr), n_mla * per_layer * sizeof(*ptr),
@@ -3196,6 +3202,7 @@ static void uu_probe_reserve(uint32_t rank, uint32_t n_mla) {
     }
     std::memset(p.meta, 0, n_mla * 8ull * 4ull);
     p.layers = n_mla;
+    engine.ram_plan.set(mla_mirror::RamPlan::probe_pinned, p.pinned_bytes());
 }
 
 static void uu_probe_copy(const BatchExecArena& ba, uint32_t rank, uint32_t mla_idx, uint32_t rows, cudaStream_t st) {
@@ -3366,8 +3373,7 @@ void KimiEngine::release_mirror_hi() {
         cudaFree(ba.mirror_hi);
         ba.mirror_hi       = nullptr;
         ba.mirror_state.owned_by = UINT32_MAX;
-        const uint64_t full_b = mla_mirror::full_bytes(uint32_t(ctx_pools.size()));
-        mirror_ram_used = (mirror_ram_used > full_b) ? (mirror_ram_used - full_b) : 0ull;
+        ram_plan.set(mla_mirror::RamPlan::tier_one, 0);
     }
     if (ba.mirror != ba.mirror_lo) {
         ba.mirror     = ba.mirror_lo;
@@ -3376,11 +3382,44 @@ void KimiEngine::release_mirror_hi() {
     }
 }
 
+uint64_t KimiEngine::lazy_ram_total() {
+    using Plan = mla_mirror::RamPlan;
+    charge_serving_buffers();
+    charge_sequence_buffers();
+    ram_plan.set(Plan::nvme_cache_host, nvme_cache_reserved_bytes(nvme_cache));
+#if KIMI_UU_OVERLAP_PROBE
+    const auto& probe = uu_probe_state();  // pinned buffers outlive individual engines
+    ram_plan.set(Plan::probe_pinned, probe.pinned_bytes());
+    ram_plan.set(Plan::probe_host, probe.probe.reserved_bytes() + Plan::buffer_bytes(probe.fresh));
+#endif
+#ifndef NDEBUG
+    assert(ram_plan.charged(Plan::nvme_kv) == Plan::buffer_bytes(nvme_stage_kv));
+    assert(ram_plan.charged(Plan::nvme_kda) == Plan::buffer_bytes(nvme_stage_kda));
+#if KIMI_PREFILL_NEAR_TAIL_CKPT
+    assert(ram_plan.charged(Plan::nvme_pages) == Plan::buffer_bytes(nvme_spill_pages));
+#endif
+#ifdef KIMI_HAS_PREFILL_V7
+    assert(ram_plan.charged(Plan::replicas) == pf_replicas.buf.alloc_bytes);
+#if KIMI_DSA_PERSIST_BOUNDS
+    assert(ram_plan.charged(Plan::bounds) == (pf_bounds ? pf_bounds->reservation_bytes(
+        pf_bounds->pages, pf_bounds->layers, pf_bounds->rows, cfg.world_size,
+        KIMI_DSA_ADAPTIVE_STAGE2 ? pf_v7_chunk_m : 0u) : 0u));
+#endif
+#endif
+#if KIMI_LONGCTX_CTRL_SLIM_CHECK
+    assert(ram_plan.charged(Plan::ctrl_check) == (batch_arena.ctrl_ref ? BatchExecArena::ctrl_check_bytes : 0u));
+#endif
+    assert(ram_plan.charged(Plan::tier_one) == (batch_arena.mirror_state.owned_by != UINT32_MAX ?
+        mla_mirror::full_bytes(uint32_t(ctx_pools.size())) : 0u));
+#endif
+    return ram_plan.total();
+}
+
 KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
     auto& ba = batch_arena;
-    if (!mla_mirror::in_window(rows)) return KIMI_FAST_ERR_CUDA;
+    if (!mla_mirror::in_window(rows)) return abort_step(*this, KIMI_FAST_ERR_CUDA);
     if (rows <= mla_mirror::base_capacity) {
-        if (!ba.mirror_lo) return KIMI_FAST_ERR_CUDA;
+        if (!ba.mirror_lo) return abort_step(*this, KIMI_FAST_ERR_CUDA);
         if (ba.needs_mirror_hi_release()) {
             release_mirror_hi();
         }
@@ -3391,11 +3430,9 @@ KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
     // propagates RDMA transport failures instead of collapsing them to OOM).
     const uint64_t full_b = mla_mirror::full_bytes(uint32_t(ctx_pools.size()));
     if (ba.mirror_hi == nullptr) {
-        auto vote_u8 = [&](bool local_ok) -> KimiFastStatus {
-            if (cfg.world_size > 1u && !has_ctrl) return KIMI_FAST_ERR_OOM;
-            return mla_mirror::agree_plan(has_ctrl, local_ok, [&](const uint8_t* l, uint8_t* a) {
-                return kimi_comm_v5_ctrl_allreduce_and_bytes(comm, l, a, 1u) != 0;
-            });
+        if (cfg.world_size > 1u && !has_ctrl) return KIMI_FAST_ERR_OOM;
+        auto reduce = [&](const uint8_t* local, uint8_t* all) {
+            return kimi_comm_v5_ctrl_allreduce_and_bytes(comm, local, all, 1u);
         };
         bool local_borrow = false;
 #ifdef KIMI_HAS_PREFILL_V7
@@ -3403,8 +3440,8 @@ KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
                        !ba.borrowed && pf_v7_ws.dev_arena != ba.dev_ptr &&
                        pf_v7_ws.arena_bytes >= full_b;
 #endif
-        const KimiFastStatus brc = vote_u8(local_borrow);
-        if (brc == KIMI_FAST_ERR_RDMA) return KIMI_FAST_ERR_RDMA;
+        const KimiFastStatus brc = mla_mirror::agree_plan(has_ctrl, local_borrow, reduce);
+        if (brc == KIMI_FAST_ERR_RDMA) return abort_step(*this, brc);
         if (brc == KIMI_FAST_OK) {
 #ifdef KIMI_HAS_PREFILL_V7
             ba.mirror_hi       = static_cast<__nv_bfloat16*>(pf_v7_ws.dev_arena);
@@ -3412,24 +3449,20 @@ KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
 #endif
         } else {
             uint64_t available = 0;
-            const bool ram_fits = host_mem_available_bytes(available) == cudaSuccess &&
-                                  mla_mirror::lazy_fits(mirror_ram_used, mirror_ram_ceiling, available, full_b);
+            const cudaError_t query = host_mem_available_bytes(available);
+            KimiFastStatus status = query == cudaSuccess ? KIMI_FAST_ERR_OOM : KIMI_FAST_ERR_CUDA;
             __nv_bfloat16* p = nullptr;
-            if (ram_fits && (cfg.world_size == 1u || has_ctrl)) {
+            if (query == cudaSuccess &&
+                mla_mirror::lazy_fits(lazy_ram_total(), ram_plan.ceiling, available, full_b)) {
                 const cudaError_t ce = cudaMalloc(&p, full_b);
-                if (ce == cudaErrorMemoryAllocation) (void)cudaGetLastError();
-                else if (ce != cudaSuccess) {
-                    if (p) { cudaFree(p); p = nullptr; }
-                }
+                status = mla_mirror::allocation_status(ce, cudaSuccess, cudaErrorMemoryAllocation,
+                                                       [] { return cudaGetLastError(); });
             }
-            const KimiFastStatus arc = vote_u8(p != nullptr);
-            if (arc != KIMI_FAST_OK) {
-                if (p) cudaFree(p);
-                return arc;
-            }
+            status = mla_mirror::agree_allocation(has_ctrl, status, reduce, [&] { if (p) cudaFree(p); });
+            if (status != KIMI_FAST_OK) return status == KIMI_FAST_ERR_OOM ? status : abort_step(*this, status);
             ba.mirror_hi       = p;
             ba.mirror_state.owned_by = c1_pass_state.sid;
-            mirror_ram_used   += full_b;
+            ram_plan.set(mla_mirror::RamPlan::tier_one, full_b);
         }
     }
     if (ba.mirror != ba.mirror_hi) {
@@ -3443,7 +3476,7 @@ KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
 
 KimiFastStatus KimiEngine::prepare_mirror(uint32_t rows) {
     auto& ba = batch_arena;
-    if (!mla_mirror::in_window(rows)) return KIMI_FAST_ERR_CUDA;
+    if (!mla_mirror::in_window(rows)) return abort_step(*this, KIMI_FAST_ERR_CUDA);
 #if KIMI_MLA_MIRROR_COMPACT
     const KimiFastStatus trc = acquire_mirror_tier(rows);
     if (trc != KIMI_FAST_OK) return trc;
@@ -3455,13 +3488,7 @@ KimiFastStatus KimiEngine::prepare_mirror(uint32_t rows) {
     auto rc = fill_mirror(rows);
 #if KIMI_MLA_MIRROR_COMPACT
     rc = agree_mirror_preparation(rc);
-    if (rc != KIMI_FAST_OK) {
-        if (has_ctrl) {
-            kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
-            kimi_comm_v5_close_ctrl(comm);
-        }
-        release_mirror_hi();
-    }
+    if (rc != KIMI_FAST_OK) return abort_step(*this, rc);
 #endif
     if (rc == KIMI_FAST_OK) {
         ba.mirror_state.sid = c1_pass_state.sid;
@@ -3758,13 +3785,12 @@ struct C1ShardedPass {
     bool mirror_on = false;
 #endif
     KimiFastStatus prepare() {
-        if (!dsa_slab) return KIMI_FAST_ERR_INVALID_ARG;
 
         const uint32_t n_lp = (kv_len + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
         // Rank-uniform barrier decision: NEVER let rank-local arena/scratch state trigger a one-sided barrier!
         const bool need_prep_ctrl_sync = !scratch_already_synced;
         bool     scr_grew         = false;
-        int32_t  prep_rc          = KIMI_BATCH_OK;
+        int32_t  prep_rc          = dsa_slab ? KIMI_BATCH_OK : KIMI_BATCH_ERR_INVALID_ARG;
         uint32_t est_own_pages    = (n_lp + kv_world - 1u) / kv_world + 2u;
         uint32_t blks_bkt         = kimi::dsa_blks_bucket(est_own_pages + 1u);
         uint32_t need_keys_cap    = blks_bkt * SCHED_PAGE_TOKENS;
@@ -3873,9 +3899,6 @@ struct C1ShardedPass {
             if (need_prep_ctrl_sync) {
                 e.invalidate_batch_decode_graphs();
                 reset_synced_dsa_scr(&e.batch_arena);
-            }
-            if (!need_prep_ctrl_sync && e.has_ctrl && e.comm) {
-                kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
             }
             if (prep_rc == KIMI_BATCH_ERR_OOM) return KIMI_FAST_ERR_OOM;
             if (prep_rc == KIMI_BATCH_ERR_INVALID_ARG) return KIMI_FAST_ERR_INVALID_ARG;
@@ -4348,9 +4371,7 @@ struct C1ShardedPass {
                     const cudaError_t err = attn_res_take_launch_error();
                     if (err != cudaSuccess) {
                         latch_launch_error(err);
-                        if (e.rdma_enabled && e.comm) {
-                            kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
-                        }
+                        abort_step(e, KIMI_BATCH_ERR_CUDA);
                         if (opt_tap_ov) {
                             (void)cudaStreamSynchronize(e.stream_side);
                         }
@@ -4510,8 +4531,7 @@ struct C1ShardedPass {
             ++e.c1_graph_stats.replays;
         }
         if (rc == KIMI_FAST_OK) return launched();
-        if (e.has_ctrl && e.comm) kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
-        return rc;
+        return abort_step(e, rc);
     }
 
     // The pass is queued: its rows are staged in every pool (and the KV cache state moved on with it).
@@ -4539,8 +4559,7 @@ KimiFastStatus KimiEngine::mirror_report(bool release) {
     if (!ba.mirror_wanted) return KIMI_FAST_OK;
     // A side-stream append audit shares the AUX slot with the next forward.
     if (!wait_pending_side_commit(stream_main, true)) {
-        if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
-        return KIMI_FAST_ERR_CUDA;
+        return abort_step(*this, KIMI_FAST_ERR_CUDA);
     }
     if (!release) {
         ++ba.mirror_passes;
@@ -4551,13 +4570,12 @@ KimiFastStatus KimiEngine::mirror_report(bool release) {
     std::memset(local, 0xff, sizeof(local));
     if (cudaStreamSynchronize(stream_main) != cudaSuccess ||
         cudaMemcpy(local[cfg.rank], ba.mirror_counts, sizeof(local[0]), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
-        return KIMI_FAST_ERR_CUDA;
+        return abort_step(*this, KIMI_FAST_ERR_CUDA);
     }
     // In-process ranks have independent counters and no host control transport.
-    if (!has_ctrl) return local[cfg.rank][1] ? KIMI_FAST_ERR_CUDA : KIMI_FAST_OK;
+    if (!has_ctrl) return local[cfg.rank][1] ? abort_step(*this, KIMI_FAST_ERR_CUDA) : KIMI_FAST_OK;
     if (!kimi_comm_v5_ctrl_allreduce_and_bytes(comm, reinterpret_cast<const uint8_t*>(local),
-                                               reinterpret_cast<uint8_t*>(all), sizeof(all))) return KIMI_FAST_ERR_RDMA;
+                                               reinterpret_cast<uint8_t*>(all), sizeof(all))) return abort_step(*this, KIMI_FAST_ERR_RDMA);
     unsigned long long entries = 0, bad = 0;
     for (uint32_t r = 0; r < cfg.world_size; ++r) {
         entries += all[r][0];
@@ -4565,8 +4583,7 @@ KimiFastStatus KimiEngine::mirror_report(bool release) {
     }
     if (cfg.rank == 0) std::fprintf(stderr, "[mla-mirror-check] %s passes=%llu entries=%llu mismatches=%llu\n",
                                     release ? "release" : "pass", (unsigned long long)ba.mirror_passes, entries, bad);
-    if (bad && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
-    return bad ? KIMI_FAST_ERR_CUDA : KIMI_FAST_OK;
+    return bad ? abort_step(*this, KIMI_FAST_ERR_CUDA) : KIMI_FAST_OK;
 }
 #endif
 
@@ -4581,8 +4598,7 @@ KimiFastStatus KimiEngine::rkv_check_report(const char* why, bool force) {
     if (c.check == nullptr || cudaStreamSynchronize(stream_main) != cudaSuccess ||
         cudaMemcpy(&h, c.check, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
         std::fprintf(stderr, "[rkv-check] r%u %s: counters unavailable, failing the step\n", cfg.rank, why);
-        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
-        return KIMI_FAST_ERR_CUDA;
+        return abort_step(*this, KIMI_FAST_ERR_CUDA);
     }
     if (!force) passes++;
     const unsigned long long bad = h.row_mismatches + h.entry_mismatches;
@@ -4635,8 +4651,7 @@ KimiFastStatus KimiEngine::decode_check_report(const char* why, bool force) {
 #endif
     if (!ok) {
         std::fprintf(stderr, "[decode-check] r%u %s: counters unavailable, failing the step\n", cfg.rank, why);
-        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
-        return KIMI_FAST_ERR_CUDA;
+        return abort_step(*this, KIMI_FAST_ERR_CUDA);
     }
     if (!force) steps++;
     if (!force && steps != 1ull && bad == last_bad && (steps % 64ull) != 0ull) return KIMI_FAST_OK;
@@ -4666,8 +4681,7 @@ KimiFastStatus KimiEngine::residual_check_report(bool release) {
     if (cudaMemcpyAsync(h_residual_mismatches, residual_mismatches, sizeof(*h_residual_mismatches),
                         cudaMemcpyDeviceToHost, stream_main) != cudaSuccess ||
         cudaStreamSynchronize(stream_main) != cudaSuccess) {
-        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
-        return KIMI_FAST_ERR_CUDA;
+        return abort_step(*this, KIMI_FAST_ERR_CUDA);
     }
     const auto bad = *h_residual_mismatches;
     if (cfg.rank == 0u || bad != 0) {
@@ -4686,8 +4700,7 @@ KimiFastStatus KimiEngine::ctrl_check_report(bool release) {
     longctx::CheckCounts h{};
     if (cudaStreamSynchronize(stream_main) != cudaSuccess ||
         cudaMemcpy(&h, ba.ctrl_counts, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        if (has_ctrl && comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
-        return KIMI_FAST_ERR_CUDA;
+        return abort_step(*this, KIMI_FAST_ERR_CUDA);
     }
     if (has_ctrl) {
         // Each rank supplies one lane of the AND exchange. Ones leave the other ranks' lanes intact.
@@ -4695,7 +4708,7 @@ KimiFastStatus KimiEngine::ctrl_check_report(bool release) {
         std::memset(local, 0xff, sizeof(local));
         local[cfg.rank] = h;
         if (!kimi_comm_v5_ctrl_allreduce_and_bytes(comm, reinterpret_cast<uint8_t*>(local),
-                reinterpret_cast<uint8_t*>(all), cfg.world_size * sizeof(h))) return KIMI_FAST_ERR_RDMA;
+                reinterpret_cast<uint8_t*>(all), cfg.world_size * sizeof(h))) return abort_step(*this, KIMI_FAST_ERR_RDMA);
         h = {};
         for (uint32_t r = 0; r < cfg.world_size; ++r) {
             h.keys += all[r].keys;
@@ -4725,13 +4738,13 @@ KimiFastStatus run_short_suffix_pass(KimiEngine& e, const KimiStepState& state, 
             : KIMI_FAST_ERR_INVALID_ARG;
     }
     if (rc == KIMI_FAST_OK) rc = e.upload_step_state(state) ? pass.prepare() : KIMI_FAST_ERR_CUDA;
-    if (rc != KIMI_FAST_OK && e.comm) kimi_comm_v5_inject_error(e.comm, COMM_V5_ERR_STOPPED);
+    if (rc != KIMI_FAST_OK) return abort_step(e, rc);
     if (e.has_ctrl) rc = static_cast<KimiFastStatus>(e.sync_ctrl_status(rc));
     if (rc == KIMI_FAST_OK) rc = pass.launch();
 #if KIMI_REMOTE_KV_CACHE_CHECK
     if (rc == KIMI_FAST_OK) rc = e.rkv_check_report("suffix", false);
 #endif
-    return rc;
+    return rc == KIMI_FAST_OK ? rc : abort_step(e, rc);
 }
 #endif
 
@@ -4740,12 +4753,12 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     bool scratch_already_synced, ProfileAcc* prof)
 {
     if (!eng || !eng->sched || !eng->rdma_enabled || eng->ctx_pools.empty()) {
-        return KIMI_FAST_ERR_INVALID_ARG;
+        return eng ? abort_step(*eng, KIMI_FAST_ERR_INVALID_ARG) : KIMI_FAST_ERR_INVALID_ARG;
     }
     C1ShardedPass pass{*eng, sid, eff_state, with_head, scratch_already_synced};
     pass.prof = prof;
 #if KIMI_UU_OVERLAP_PROBE
-    uu_probe_reserve(eng->cfg.rank, uint32_t(eng->ctx_pools.size()));
+    uu_probe_reserve(*eng, uint32_t(eng->ctx_pools.size()));
 #endif
 #if KIMI_MLA_LOCAL_MIRROR
     pass.mirror_on = eng->mirror_active(sid, eff_state.kv_len);
@@ -4761,7 +4774,7 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     if (pass.mirror_on && eff_state.kv_len > mla_mirror::base_capacity && !eng->batch_arena.mirror_hi)
         rc = eng->agree_mirror_preparation(rc);
 #endif
-    if (rc != KIMI_FAST_OK) return rc;
+    if (rc != KIMI_FAST_OK) return abort_step(*eng, rc);
 #if KIMI_MLA_LOCAL_MIRROR
     if (pass.mirror_on) {
         rc = eng->prepare_mirror(eff_state.kv_len);
@@ -4774,7 +4787,7 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
         }
 #endif
     }
-    if (rc != KIMI_FAST_OK) return rc;
+    if (rc != KIMI_FAST_OK) return abort_step(*eng, rc);
 #endif
     rc = pass.launch();
 #if KIMI_C1_RESIDUAL_FUSED_CHECK
@@ -4790,7 +4803,7 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     // Every check build reports, whatever other measurement is compiled in.
     if (rc == KIMI_FAST_OK) rc = eng->rkv_check_report("pass", false);
 #endif
-    return rc;
+    return rc == KIMI_FAST_OK ? rc : abort_step(*eng, rc);
 }
 
 KimiFastStatus KimiEngine::run_dynamic_ctx_v6_sharded_pass(uint32_t sid, const KimiStepState& eff_state, bool with_head) {
@@ -4944,13 +4957,12 @@ struct BatchStep {
 #endif
 
     int32_t fail_fast_closed(int32_t err_rc, const char* where = "unknown") {
-        if (engine.has_ctrl && engine.comm) kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
         std::fprintf(stderr,
                      "[kimi_fast r%u] exec_batched_forward_v8 fail_fast_closed at %s: rc=%d (S=%u cuda=%s)\n",
                      engine.cfg.rank, where, err_rc, n_active,
                      cudaGetErrorString(cudaPeekAtLastError()));
         // Fatal by definition; ADMISSION is reserved for the rejection every rank agreed on before the forward.
-        return err_rc == KIMI_BATCH_ERR_ADMISSION ? KIMI_BATCH_ERR_STATE : err_rc;
+        return abort_step(engine, err_rc == KIMI_BATCH_ERR_ADMISSION ? KIMI_BATCH_ERR_STATE : err_rc);
     }
 
     // Grow to sixteen draft slots at nine streams, but shrink only after the batch
@@ -5162,6 +5174,7 @@ struct BatchStep {
                         size_t cap = size_t(engine.max_context_tokens) + 1;
                         if (m.max_tokens) cap = std::min(cap, m.prompt_tokens.size() + m.max_tokens);
                         tokens.reserve(std::max(need, std::min(cap, 2 * tokens.capacity())));
+                        engine.charge_sequence_buffers();
                     }
                 }
             } catch (const std::bad_alloc&) {
@@ -5454,11 +5467,11 @@ struct BatchStep {
                     } catch (const std::bad_alloc&) {
                         m.all_tokens.reserve(need);
                     }
+                    engine.charge_sequence_buffers();
                 }
             }
         } catch (const std::bad_alloc&) {
             bst = SCHED_ERR_OOM;
-            if (det_plan_sync) (void)run_plan_digest(KIMI_BATCH_ERR_OOM);
             return fail_fast_closed(KIMI_BATCH_ERR_OOM, "all_tokens_reserve_oom");
         }
 
@@ -5467,18 +5480,12 @@ struct BatchStep {
             inputs.seq_tree_nodes, inputs.seq_parents_ptrs, inputs.seq_tokens_ptrs,
             inputs.pf_cap, 0.7f, &batch, st);
         if (bst != SCHED_OK) {
-            if (bst == SCHED_ERR_OOM) {
-                if (det_plan_sync) (void)run_plan_digest(KIMI_BATCH_ERR_OOM);
-                return fail_fast_closed(KIMI_BATCH_ERR_OOM, "sched_build_batch_oom");
+            if (bst != SCHED_ERR_ADMISSION) {
+                return fail_fast_closed(bst == SCHED_ERR_OOM ? KIMI_BATCH_ERR_OOM : KIMI_BATCH_ERR_STATE,
+                                        "sched_build_batch_active");
             }
-            if (det_plan_sync || bst == SCHED_ERR_ADMISSION) {
-                int32_t drc = run_plan_digest(KIMI_BATCH_OK);
-                if (drc != KIMI_BATCH_OK) return drc;
-            } else {
-                return fail_fast_closed(KIMI_BATCH_ERR_STATE, "sched_build_batch_active");
-            }
-            if (bst == SCHED_ERR_ADMISSION) return KIMI_BATCH_ERR_ADMISSION;
-            return KIMI_BATCH_ERR_STATE;
+            const int32_t rc = run_plan_digest(KIMI_BATCH_OK);
+            return rc == KIMI_BATCH_OK ? KIMI_BATCH_ERR_ADMISSION : abort_step(engine, rc);
         }
 #if KIMI_BATCH_DRAFT_TRIM
         if (!copy_step && !n_pf && batch.tree_log_decode && n_dec >= 2 && n_dec <= DSPARK_MULTI_KV_SLOTS) {
@@ -5495,7 +5502,7 @@ struct BatchStep {
     int32_t finish_empty_plan() {
         if (det_plan_sync) {
             int32_t drc = run_plan_digest(KIMI_BATCH_OK);
-            if (drc != KIMI_BATCH_OK) return drc;
+            if (drc != KIMI_BATCH_OK) return abort_step(engine, drc);
         }
         for (uint32_t i = 0u; i < n_active; i++) {
             std::memset(&out_results[i], 0, sizeof(KimiBatchSeqResult));
@@ -5929,8 +5936,8 @@ struct BatchStep {
         const uint32_t copy_pos = batch.rows[batch.seqs[0].row_start].abs_pos;
         copy_mirror = copy_sid != SCHED_INVALID_SEQ && engine.mirror_active(copy_sid, copy_pos);
 #if KIMI_MLA_MIRROR_COMPACT
-        // Never vote on the control socket before run_plan_digest(prep_rc): if Tier 1 is cold (mirror_hi == nullptr),
-        // run this single transition step eager after run_plan_digest agrees across all ranks; subsequent steps have
+        // A cold Tier 1 runs eagerly after agreement on the plan.
+        // Subsequent steps have
         // mirror_hi != nullptr and capture/replay the Tier-1 CUDA graph (bit 14) with 0 TCP votes.
         const bool tier1_cold = copy_mirror &&
                                 copy_pos > mla_mirror::base_capacity &&
@@ -6013,9 +6020,7 @@ struct BatchStep {
                 cold_entry.key = key;
                 cold_entry.last_use = ++engine.batch_graph_tick;
                 reserve_batch_graphs(engine);
-                // Evict before instantiating (peak = cap executables). Only ranks whose preparation succeeded get
-                // here; the plan digest below fails the step on every rank otherwise, and that path empties the
-                // cache everywhere.
+                // Evict before instantiating to keep the peak at the executable cap.
                 if (kRawGraphCacheLegacy == 0) evict_batch_graphs_for_capture(engine, false, KIMI_BATCH_GRAPH_CACHE_CAP);
                 log_cap = graph_capture_logged(engine.batch_graph_stats.captures + 1u);
                 if (log_cap) cap_free0 = device_free_bytes();
@@ -6041,31 +6046,23 @@ struct BatchStep {
             }
         }
 
-        // Agree on BatchPlanDigest + ALL prep/alloc/graph readiness on deterministic sync steps;
-        // on steady-decode fast path (0 TCP hops), fail closed via comm error injection on local fault!
+        // A failed rank can have different scratch or graph state from its peers.
+        // Close before choosing a digest that a healthy rank could skip.
         det_plan_sync = det_plan_sync || dsa_need_realloc || (graph_eligible && !replay_exec);
+        auto abort_preparation = [&](int32_t rc) {
+            abort_step(engine, rc);
+            if (has_cold_entry && cold_entry.exec) cudaGraphExecDestroy(cold_entry.exec);
+            if (any_seq_needs_dsa || kRawGraphCacheLegacy == 0) engine.invalidate_batch_decode_graphs();
+            if (any_seq_needs_dsa) reset_synced_dsa_scr(&ba);
+            return rc;
+        };
+        if (prep_rc != KIMI_BATCH_OK) return abort_preparation(prep_rc);
         if (engine.has_ctrl && det_plan_sync) {
-            int32_t drc = run_plan_digest(prep_rc);
-            if (drc != KIMI_BATCH_OK || prep_rc != KIMI_BATCH_OK) {
-                if (any_seq_needs_dsa) {
-                    engine.invalidate_batch_decode_graphs();
-                    reset_synced_dsa_scr(&ba);
-                } else if (kRawGraphCacheLegacy == 0) {
-                    engine.invalidate_batch_decode_graphs();  // some ranks may have evicted for this capture
-                }
-                if (has_cold_entry && cold_entry.exec) cudaGraphExecDestroy(cold_entry.exec);
-                return (drc != KIMI_BATCH_OK) ? drc : prep_rc;
-            }
+            const int32_t drc = run_plan_digest(KIMI_BATCH_OK);
+            if (drc != KIMI_BATCH_OK) return abort_preparation(drc);
             if (any_seq_needs_dsa && dsa_need_realloc) {
                 note_synced_dsa_scr(&ba, batch_dsa_need_cap, std::min(b_cap, CTX_V6_MAX_TREE_M));
             }
-        } else if (prep_rc != KIMI_BATCH_OK) {
-            if (any_seq_needs_dsa && dsa_need_realloc) {
-                engine.invalidate_batch_decode_graphs();
-                reset_synced_dsa_scr(&ba);
-            }
-            if (has_cold_entry && cold_entry.exec) cudaGraphExecDestroy(cold_entry.exec);
-            return fail_fast_closed(prep_rc);
         } else if (any_seq_needs_dsa && dsa_need_realloc) {
             note_synced_dsa_scr(&ba, batch_dsa_need_cap, std::min(b_cap, CTX_V6_MAX_TREE_M));
         }
@@ -6752,9 +6749,7 @@ struct BatchStep::Recorder {
 #endif
 
     bool fail_body(const char* where, uint32_t layer, int32_t code) {
-        if ((!in_graph || timing) && engine.has_ctrl && engine.comm) {
-            kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
-        }
+        if (!in_graph || timing) abort_step(engine, KIMI_BATCH_ERR_CUDA);
         std::fprintf(stderr,
                      "[kimi_fast r%u] exec_batched_forward_v8 body failed at %s (l=%u S=%u B=%u B_grid=%u code=%d cuda=%s)\n",
                      engine.cfg.rank, where, layer, step.S, step.B, B_grid, code,
@@ -7749,9 +7744,7 @@ struct BatchStep::Recorder {
         const cudaError_t err = attn_res_take_launch_error();
         if (err != cudaSuccess) {
             latch_launch_error(err);
-            if ((!in_graph || timing) && engine.rdma_enabled && engine.comm) {
-                kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
-            }
+            if (!in_graph || timing) abort_step(engine, KIMI_BATCH_ERR_CUDA);
             return false;
         }
         if (engine.rdma_enabled) {
@@ -7878,10 +7871,10 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
 #if !KIMI_PARTIAL_TIP_CACHE
     touch_c1_work();
 #endif
-    if (!sched || !graphs_captured) return KIMI_BATCH_ERR_STATE;
+    if (!sched || !graphs_captured) return abort_step(*this, KIMI_BATCH_ERR_STATE);
     BatchStep step{*this, active_seqs, n_active, out_results};
     auto rc = step.prepare_arena_and_validate();
-    if (rc != KIMI_BATCH_OK) return rc;
+    if (rc != KIMI_BATCH_OK) return rc == KIMI_BATCH_ERR_ADMISSION ? rc : abort_step(*this, rc);
 #if KIMI_PARTIAL_TIP_CACHE
     touch_c1_work();  // prepare has flushed the previous mirror.
 #endif
@@ -7891,9 +7884,9 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
 
     BatchDraftInputs inputs{};
     rc = step.prepare_draft_inputs(inputs);
-    if (rc != KIMI_BATCH_OK) return rc;
+    if (rc != KIMI_BATCH_OK) return rc == KIMI_BATCH_ERR_ADMISSION ? rc : abort_step(*this, rc);
     rc = step.build_plan(inputs);
-    if (rc != KIMI_BATCH_OK) return rc;
+    if (rc != KIMI_BATCH_OK) return rc == KIMI_BATCH_ERR_ADMISSION ? rc : abort_step(*this, rc);
     if (step.batch.num_rows == 0u || step.batch.num_seqs == 0u) return step.finish_empty_plan();
 
     // The scheduler puts admitted decode rows first, including on mixed steps.
@@ -7906,16 +7899,16 @@ int32_t KimiEngine::exec_batched_forward_v8(const uint32_t* active_seqs, uint32_
     step.stage_sampling_rows();
     step.prepare_graph_shape_and_upload(geometry);
     rc = step.launch_forward();
-    if (rc != KIMI_BATCH_OK) return rc;
+    if (rc != KIMI_BATCH_OK) return abort_step(*this, rc);
 
     BatchCommit result{};
     rc = step.verify_and_commit(result);
-    if (rc != KIMI_BATCH_OK) return rc;
+    if (rc != KIMI_BATCH_OK) return abort_step(*this, rc);
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
-    if (step.copy_mirror && mirror_report(false) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
+    if (step.copy_mirror && mirror_report(false) != KIMI_FAST_OK) return abort_step(*this, KIMI_BATCH_ERR_CUDA);
 #endif
     rc = step.copy_accepted_taps(result);
-    if (rc != KIMI_BATCH_OK) return rc;
+    if (rc != KIMI_BATCH_OK) return abort_step(*this, rc);
     step.set_profile_shape();
     return step.publish_results(result);
 }

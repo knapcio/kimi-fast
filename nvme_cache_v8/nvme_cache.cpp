@@ -1,8 +1,8 @@
 // nvme_cache.cpp — Model-Agnostic L2 NVMe Prefix-Tree Block Cache
 #include "kimi_nvme_cache.h"
+#include "../include/kimi_retained_memory.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -12,6 +12,7 @@
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
+#include <memory_resource>
 #include <mutex>
 #include <new>
 #include <string>
@@ -179,14 +180,15 @@ struct WriteJob {
     NvmeBlockKey         key{};
     uint64_t             namespace_hash = 0ull;
     uint32_t             tokens[KBLK_TOKENS];
-    std::vector<uint8_t> kv_data;
-    std::vector<uint8_t> kda_data;
+    std::pmr::vector<uint8_t> kv_data, kda_data;
+    explicit WriteJob(kimi::RetainedMemory& memory) : kv_data(&memory), kda_data(&memory) {}
 };
 
 }  // namespace
 
 struct NvmeCacheHandle {
-    std::string base_dir;
+    kimi::RetainedMemory memory;
+    std::pmr::string base_dir{&memory};
     uint64_t    env_fingerprint = 0ull;
     uint64_t    max_disk_bytes = DEF_MAX_DISK;
     uint64_t    min_free_bytes = DEF_MIN_FREE;
@@ -196,8 +198,9 @@ struct NvmeCacheHandle {
     uint32_t    max_pending_writes = DEF_MAX_PENDING;
 
     mutable std::mutex mu;
-    std::unordered_map<NvmeBlockKey, BlockMeta, KeyHash, KeyEq> index;
-    std::unordered_map<NvmeBlockKey, std::unordered_set<NvmeBlockKey, KeyHash, KeyEq>, KeyHash, KeyEq> children;
+    std::pmr::unordered_map<NvmeBlockKey, BlockMeta, KeyHash, KeyEq> index{&memory};
+    using ChildSet = std::pmr::unordered_set<NvmeBlockKey, KeyHash, KeyEq>;
+    std::pmr::unordered_map<NvmeBlockKey, ChildSet, KeyHash, KeyEq> children{&memory};
     uint64_t bytes_on_disk = 0ull;
     uint64_t lru_clock = 0ull;
     uint64_t tmp_seq = 0ull;
@@ -216,7 +219,7 @@ struct NvmeCacheHandle {
     std::mutex              q_mu;
     std::condition_variable q_cv;
     std::condition_variable q_idle_cv;
-    std::deque<WriteJob>    queue;
+    std::pmr::deque<WriteJob> queue{&memory};
     bool                    stop_worker = false;
     bool                    worker_busy = false;
     std::thread             worker;
@@ -224,7 +227,7 @@ struct NvmeCacheHandle {
     std::string shard_dir(NvmeBlockKey k) const {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%02x", static_cast<unsigned>(k.lo & 0xFFu));
-        return base_dir + "/" + buf;
+        return std::string(base_dir) + "/" + buf;
     }
 
     std::string block_path(NvmeBlockKey k) const {
@@ -233,7 +236,7 @@ struct NvmeCacheHandle {
                       static_cast<unsigned>(k.lo & 0xFFu),
                       static_cast<unsigned long long>(k.lo),
                       static_cast<unsigned long long>(k.hi));
-        return base_dir + "/" + buf;
+        return std::string(base_dir) + "/" + buf;
     }
 
     bool is_expired(const BlockMeta& m, uint64_t now_s) const {
@@ -350,7 +353,7 @@ struct NvmeCacheHandle {
         for (uint32_t sh = 0u; sh < 256u; sh++) {
             char sub[8];
             std::snprintf(sub, sizeof(sub), "%02x", sh);
-            std::string dir_path = base_dir + "/" + sub;
+            std::string dir_path = std::string(base_dir) + "/" + sub;
             DIR* d = ::opendir(dir_path.c_str());
             if (!d) continue;
             struct dirent* ent = nullptr;
@@ -497,7 +500,7 @@ struct NvmeCacheHandle {
 
     void worker_loop() {
         while (true) {
-            WriteJob job;
+            WriteJob job(memory);
             {
                 std::unique_lock<std::mutex> lk(q_mu);
                 q_cv.wait(lk, [&]() { return stop_worker || !queue.empty(); });
@@ -788,7 +791,7 @@ int nvme_cache_spill_async(
             return 1;  // Already cached
         }
     }
-    WriteJob job;
+    WriteJob job(h->memory);
     job.parent         = parent_key;
     job.key            = key;
     job.namespace_hash = namespace_hash;
@@ -817,6 +820,10 @@ int nvme_cache_spill_async(
     }
     h->q_cv.notify_one();
     return 0;
+}
+
+uint64_t nvme_cache_reserved_bytes(const NvmeCacheHandle* h) {
+    return h ? sizeof(*h) + h->memory.bytes() : 0;
 }
 
 void nvme_cache_flush(NvmeCacheHandle* h) {

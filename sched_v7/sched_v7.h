@@ -742,8 +742,8 @@ SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, 
                                              uint32_t* out_pages_before, cudaStream_t stream);
 void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
                                         const uint32_t* ckpt_slots, uint32_t n_ckpt);
-#if KIMI_PREFILL_SUPERCHUNK
 uint64_t sched_v7_prefix_reservation_bytes(uint32_t pages);
+#if KIMI_PREFILL_SUPERCHUNK
 SchedStatus sched_v7_reserve_prefill_prefix(SchedEngine* eng);
 void sched_v7_release_prefill_prefix(SchedEngine* eng);
 SchedStatus sched_v7_stage_prefill_prefix(SchedEngine* eng, uint32_t seq_id, uint32_t end);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "sched_v7.h"
+#include "../include/kimi_retained_memory.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -173,7 +174,8 @@ struct KvPagePool {
     std::vector<uint8_t>  in_prefix_cache;
     // Owner-bucketed free lists: owner_free[r] stores free global pages p with (p % world_size) == r.
     std::vector<std::vector<uint32_t>> owner_free;
-    std::deque<RetiredKvPage> retired;
+    kimi::RetainedMemory queue_memory;
+    std::pmr::deque<RetiredKvPage> retired{&queue_memory};
 
     std::vector<uint32_t> repl_free;
     uint32_t sharded_pages = 0;
@@ -367,7 +369,8 @@ struct KdaSlabPool {
     std::vector<uint64_t> last_gpu_use_epoch;
     std::vector<uint8_t>  in_prefix_cache;
     std::vector<uint32_t> free_list;
-    std::deque<RetiredKdaSlot> retired;
+    kimi::RetainedMemory queue_memory;
+    std::pmr::deque<RetiredKdaSlot> retired{&queue_memory};
 
     void init(uint32_t n) {
         total_slots = n;
@@ -654,7 +657,8 @@ struct SchedEngine {
     kimi::sched::PrefixTreeCache prefix_cache;
     kimi::sched::ExecutionArena  arena;
     std::vector<kimi::sched::SequenceState> seqs;
-    std::deque<kimi::sched::PendingEpochEvent> pending_events;
+    kimi::RetainedMemory queue_memory;
+    std::pmr::deque<kimi::sched::PendingEpochEvent> pending_events{&queue_memory};
     // Sticky fault: an error that may have left this rank's pools or cache different from the other ranks' (a failed
     // epoch-event wait, a host allocation failure in a reclaim scan). Once set, the entry points that start a step or
     // a sequence return SCHED_ERR_CUDA, which the engine's existing status votes turn into a fatal outcome.

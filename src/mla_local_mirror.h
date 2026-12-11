@@ -1,4 +1,6 @@
 #pragma once
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include "../include/kimi_fast.h"
 
@@ -106,6 +108,72 @@ struct MirrorState {
 
 inline bool lazy_fits(uint64_t used, uint64_t ceiling, uint64_t available, uint64_t need) {
     return available >= need && (!ceiling || (used <= ceiling && need <= ceiling - used));
+}
+
+// The startup estimate already reserves scheduler slabs, workspaces, graph executables, draft
+// storage and the base mirror arena. These separately owned reservations can change afterwards.
+struct RamPlan {
+    enum Charge { startup, bounds, replicas, ctrl_check, nvme_pages, nvme_kv, nvme_kda,
+                  serving_host, scheduler_host, sequence_host, sequence_sams, nvme_cache_host, probe_pinned, probe_host, tier_one, count };
+    uint64_t ceiling{};
+
+    void set(Charge owner, uint64_t bytes) {
+        total_ -= charges_[owner];
+        charges_[owner] = bytes;
+        total_ += bytes;
+    }
+
+    template<class Vector>
+    static uint64_t buffer_bytes(const Vector& buffer) {
+        return buffer.capacity() * sizeof(typename Vector::value_type);
+    }
+
+    template<class Vector>
+    void resize(Charge owner, Vector& buffer, size_t n) {
+        buffer.resize(n);
+        set(owner, buffer_bytes(buffer));
+    }
+
+    uint64_t charged(Charge owner) const { return charges_[owner]; }
+
+    uint64_t total() const {
+#ifndef NDEBUG
+        uint64_t sum = 0;
+        for (auto bytes : charges_) sum += bytes;
+        assert(total_ == sum);
+#endif
+        return total_;
+    }
+
+private:
+    uint64_t charges_[count]{};
+    uint64_t total_{};
+};
+
+template<class Error, class LastError>
+KimiFastStatus allocation_status(Error rc, Error success, Error oom, LastError last_error) {
+    if (rc == success) return KIMI_FAST_OK;
+    if (rc == oom) {
+        const auto pending = last_error();
+        if (pending == success || pending == oom) return KIMI_FAST_ERR_OOM;
+    }
+    return KIMI_FAST_ERR_CUDA;
+}
+
+// One AND reduction carries both "all allocations succeeded" and "no hard CUDA error".
+// Successful ranks own only a temporary until everyone has observed the allocation outcome.
+template<class Reduce, class Discard>
+KimiFastStatus agree_allocation(bool vote, KimiFastStatus status, Reduce reduce, Discard discard) {
+    constexpr uint8_t allocated = 1u, healthy = 2u;
+    const uint8_t local = status == KIMI_FAST_OK ? allocated | healthy :
+                          status == KIMI_FAST_ERR_OOM ? healthy : 0u;
+    uint8_t all = local;
+    if (vote && !reduce(&local, &all)) status = KIMI_FAST_ERR_RDMA;
+    else if (!(all & healthy)) status = KIMI_FAST_ERR_CUDA;
+    else if (!(all & allocated)) status = KIMI_FAST_ERR_OOM;
+    else return KIMI_FAST_OK;
+    discard();
+    return status;
 }
 
 constexpr bool custom_window = first_length != 8192u || capacity != 16384u;

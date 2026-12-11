@@ -610,8 +610,8 @@ void test_partial_pass_failure() {
     C1PassState state;
     uint64_t gen = 0;
     uint32_t stops = 0;
-    { TicketStep step(state, 1u, &gen, count_stop, &stops); step.finish(false); }
-    CHECK(stops == 0u, "failure before launch");
+    { TicketStep step(state, 1u, &gen, count_stop, &stops); step.finish(false, true); }
+    CHECK(stops == 0u, "admission before launch");
     { TicketStep step(state, 1u, &gen, count_stop, &stops); state.launched = true; step.finish(true); }
     CHECK(stops == 0u, "successful partial step");
     { TicketStep step(state, 1u, &gen, count_stop, &stops); state.launched = true; step.finish(false); }
@@ -659,8 +659,8 @@ void test_ticket() {
     { TicketStep s(t, 4u, &gen, count_stop, &stops); CHECK(t.pass_epoch(4u) == e0 + 9u, "a failed step ends the cache"); t.pass_launched(); s.finish(true); }
     CHECK(stops == 2u, "a step that failed after its pass asks to stop the mesh (unfinished and failed steps): %u",
           stops);
-    { TicketStep s(t, 4u, &gen, count_stop, &stops); s.finish(false); }
-    CHECK(stops == 2u, "a step that failed before any pass does not stop the mesh");
+    { TicketStep s(t, 4u, &gen, count_stop, &stops); s.finish(false, true); }
+    CHECK(stops == 2u, "agreed admission leaves peers connected");
 
     // Two ranks, one rank-local failure after the pass (e.g. a failed token readback submission on rank 0): the
     // failing rank stops the mesh, so no later step can plan with the differing tickets.
@@ -680,7 +680,6 @@ void test_ticket() {
 #if KIMI_MLA_LOCAL_MIRROR
     {
         TicketStep step(t, 4u, &gen, count_stop, &stops);
-        t.arm_stop();
         step.finish(false);  // metadata upload failed before pass_launched
     }
     CHECK(stops == 3u && !t.valid, "cold-fill preparation failure must stop peers");

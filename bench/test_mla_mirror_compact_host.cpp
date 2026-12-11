@@ -7,6 +7,10 @@
 //   5. Bit-exact KV row lookup across 24 MLA layers x 32,768 tokens (replicated + sharded pages, rank 0..5).
 #include "../src/mla_local_mirror.h"
 #include "../src/remote_kv_cache.h"
+#include "../src/engine_ctrl.h"
+
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -14,6 +18,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+// Host transport for the engine's fatal-step helper. recv(MSG_DONTWAIT) distinguishes
+// immediate EOF from a still-open fd without introducing timing thresholds.
+struct CommV5Handle { int fd; CommV5Status error; };
+void kimi_comm_v5_inject_error(CommV5Handle* comm, CommV5Status error) { comm->error = error; }
+void kimi_comm_v5_close_ctrl(CommV5Handle* comm) {
+    if (comm->fd >= 0) close(comm->fd);
+    comm->fd = -1;
+}
 
 namespace {
 
@@ -249,6 +262,58 @@ void test_lazy_headroom() {
     }
 }
 
+void test_staging_budget() {
+    using namespace kimi::mla_mirror;
+    constexpr uint64_t mib = 1u << 20;
+    RamPlan plan;
+    plan.ceiling = 116ull << 30;
+    const auto base = plan.ceiling - 880 * mib;
+    plan.set(RamPlan::startup, base);
+    const auto need = full_bytes(kMlaLayers);
+    CHECK(lazy_fits(plan.total(), plan.ceiling, need, need), "initial headroom");
+    std::vector<uint32_t> pages;
+    std::vector<uint8_t> kv, kda;
+    plan.resize(RamPlan::nvme_pages, pages, 1024);
+    plan.resize(RamPlan::nvme_kv, kv, 8 * mib);
+    plan.resize(RamPlan::nvme_kda, kda, 72 * mib);
+    plan.resize(RamPlan::nvme_kda, kda, 1);  // spill / restore reuses the allocation
+    const auto staging = pages.capacity() * sizeof(uint32_t) + kv.capacity() + kda.capacity();
+    CHECK(plan.total() == base + staging, "retained NVMe capacities lost or charged twice");
+    CHECK(!lazy_fits(plan.total(), plan.ceiling, need, need), "NVMe staging breached configured ceiling");
+}
+
+void test_lazy_allocation_vote() {
+    namespace mm = kimi::mla_mirror;
+    enum Error { success, oom, hard };
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        uint8_t combined = 0xff;
+        KimiFastStatus local[kRanks];
+        for (unsigned r = 0; r < kRanks; ++r) {
+            Error fault = scenario && r == 1 ? oom : success;
+            if (scenario >= 2 && r == 4) fault = hard;
+            local[r] = mm::allocation_status(fault, success, oom, [&] { return fault; });
+            mm::agree_allocation(true, local[r], [&](auto in, auto out) {
+                combined &= *in;
+                *out = *in;
+                return true;
+            }, [] {});
+        }
+        for (unsigned r = 0; r < kRanks; ++r) {
+            bool temporary = local[r] == KIMI_FAST_OK;
+            auto rc = mm::agree_allocation(true, local[r], [&](auto, auto out) {
+                *out = combined;
+                return scenario != 3;
+            }, [&] { temporary = false; });
+            const KimiFastStatus expected[] = {KIMI_FAST_OK, KIMI_FAST_ERR_OOM,
+                                                KIMI_FAST_ERR_CUDA, KIMI_FAST_ERR_RDMA};
+            CHECK(rc == expected[scenario], "wrong allocation vote on rank %u, case %u", r, scenario);
+            CHECK(temporary == (rc == KIMI_FAST_OK), "allocation survived failed vote on rank %u", r);
+        }
+    }
+    CHECK(mm::allocation_status(oom, success, oom, [] { return hard; }) == KIMI_FAST_ERR_CUDA,
+          "pending CUDA error collapsed to OOM");
+}
+
 void test_owned_tier() {
     kimi::mla_mirror::MirrorState state;
     kimi::rkv::Ticket ticket;
@@ -262,6 +327,49 @@ void test_owned_tier() {
     CHECK(state.release_sequence(a), "replaced ticket hid the allocation on release");
     state.owned_by = UINT32_MAX;
     CHECK(!state.retire_before_step(b), "borrowed prefill buffer treated as owned");
+}
+
+// A follower can fail while rank zero is waiting in the plan digest or reservation vote.
+void test_prevote_failure(bool owned) {
+    using Plan = kimi::mla_mirror::RamPlan;
+    struct Rank {
+        struct Arena {
+            kimi::mla_mirror::MirrorState state;
+            bool needs_mirror_hi_release() const { return state.owned_by != UINT32_MAX; }
+        } batch_arena;
+        CommV5Handle* comm;
+        bool has_ctrl = true;
+        Plan plan;
+        void release_mirror_hi() {
+            CHECK(comm->fd < 0 && comm->error == COMM_V5_ERR_STOPPED, "GPU drain preceded peer notification");
+            batch_arena.state.owned_by = UINT32_MAX;
+            plan.set(Plan::tier_one, 0);
+        }
+        static void abort(void* ctx) { kimi::abort_step(*static_cast<Rank*>(ctx), KIMI_FAST_ERR_CUDA); }
+    };
+    int fd[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0, "could not create test channel");
+    CommV5Handle comm{fd[0], COMM_V5_OK};
+    Rank rank{};
+    rank.comm = &comm;
+    const auto charge = owned ? kimi::mla_mirror::full_bytes(kMlaLayers) : 0;
+    if (owned) rank.batch_arena.state.owned_by = 1;
+    rank.plan.set(Plan::tier_one, charge);
+    kimi::rkv::Ticket state;
+    uint64_t generation = 1;
+    {
+        kimi::rkv::TicketStep step(state, 1, &generation, Rank::abort, &rank);
+        step.finish(false, true);  // agreed admission before the forward
+    }
+    CHECK(comm.fd == fd[0] && rank.plan.total() == charge, "admission retired live state");
+    {
+        kimi::rkv::TicketStep step(state, 1, &generation, Rank::abort, &rank);
+        step.finish(false);  // build_plan OOM, KDA restore or graph capture before prepare_mirror
+    }
+    char byte;
+    CHECK(recv(fd[1], &byte, 1, MSG_DONTWAIT) == 0, "peer still waiting for the pre-launch vote");
+    close(fd[1]);
+    CHECK(rank.plan.total() == 0, "pre-launch graph failure retained owned Tier 1");
 }
 
 void test_suffix_writeback() {
@@ -289,8 +397,12 @@ void test_suffix_writeback() {
 }  // namespace
 
 int main() {
+    test_prevote_failure(false);
+    test_prevote_failure(true);
     test_failed_upload();
     test_lazy_headroom();
+    test_staging_budget();
+    test_lazy_allocation_vote();
     test_owned_tier();
     test_suffix_writeback();
     test_bytes_per_rank();
