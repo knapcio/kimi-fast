@@ -43,6 +43,19 @@
 
 #include <stdint.h>
 
+// Per-request throughput gate and row levels for lossless wide verification (default off).
+#ifndef KIMI_WIDE_COPY_ADAPTIVE
+#define KIMI_WIDE_COPY_ADAPTIVE 0
+#endif
+#ifndef KIMI_WIDE_COPY_FIXED_CAP
+#define KIMI_WIDE_COPY_FIXED_CAP 0
+#endif
+#if KIMI_WIDE_COPY_ADAPTIVE != 0 && KIMI_WIDE_COPY_ADAPTIVE != 1
+#error "KIMI_WIDE_COPY_ADAPTIVE must be 0 or 1"
+#endif
+#if KIMI_WIDE_COPY_ADAPTIVE && KIMI_WIDE_COPY_FIXED_CAP != 0 && KIMI_WIDE_COPY_FIXED_CAP != 32 && KIMI_WIDE_COPY_FIXED_CAP != 64
+#error "KIMI_WIDE_COPY_FIXED_CAP must be 0, 32 or 64"
+#endif
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
@@ -153,7 +166,10 @@
 #define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) \
     (((wide_copy_gate) ? 14u : 15u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + \
      (((bits) & SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP) ? 2u : 0u) + (bits))
-#define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
+// Base pairs 118/119 (adaptive), 122/123 (fixed 32), 126/127 (fixed 64).
+#define SCHED_V7_COPY_REVISION (KIMI_WIDE_COPY_ADAPTIVE ? (104u + (KIMI_WIDE_COPY_FIXED_CAP / 8u)) : 0u)
+#define SCHED_V7_BUILD_POLICY_VERSION(gate, bits) (SCHED_V7_POLICY_VERSION(gate, bits) + SCHED_V7_COPY_REVISION)
+#define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_BUILD_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
 
 #ifdef __cplusplus
 // Every single-bit entry of the table (the wide-copy threshold field, bits 16..23, is checked on its own), for the

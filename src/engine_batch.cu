@@ -1,5 +1,6 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#include "batch_plan_digest.h"
 #include "../sched_v7/page_restore.h"
 #include "../sched_v7/tip_retry.h"
 #include "engine_ctrl.h"
@@ -5051,7 +5052,11 @@ struct BatchStep {
         st = engine.stream_main;
         const uint64_t cur_step_seq = engine.batch_step_seq++;
         want_batch_spec_init = engine.opt_batch_spec && !(n_active == 1u && active_seqs[0] < SCHED_MAX_SEQS &&
-            engine.copy_rows(active_seqs[0], SCHED_MAX_BATCH_ROWS)) && engine.has_dspark_ctx() && (engine.cfg.enable_dspark != 0u);
+            engine.copy_rows(active_seqs[0], SCHED_MAX_BATCH_ROWS)
+#if KIMI_WIDE_COPY_ADAPTIVE
+            && !engine.copy_needs_horizon
+#endif
+            ) && engine.has_dspark_ctx() && (engine.cfg.enable_dspark != 0u);
         const bool draft_slot_change = want_batch_spec_init &&
             (engine.batch_dspark_slots != slot_count() || !engine.batch_arena.dspark_taps_ptr);
         const bool had_cold_arena_or_flush = (!engine.batch_arena.initialized || !engine.batch_arena_ptrs_bound ||
@@ -5135,6 +5140,56 @@ struct BatchStep {
         return KIMI_FAST_OK;
     }
 
+    int32_t reserve_copy_tokens() {
+        // Reserve before planning: appending the accepted prefix cannot fail after GPU commit.
+        int32_t rc = KIMI_BATCH_OK;
+        try {
+            for (uint32_t i = 0; i < n_active; ++i) {
+                const uint32_t sid = active_seqs[i];
+                auto& tokens = engine.batch_seqs[sid].all_tokens;
+                const size_t need = tokens.size() + std::max(1u, copy_count[sid]);
+                if (need > tokens.capacity()) {
+                    const auto& m = engine.batch_seqs[sid];
+                    size_t cap = size_t(engine.max_context_tokens) + 1;
+                    if (m.max_tokens) cap = std::min(cap, m.prompt_tokens.size() + m.max_tokens);
+                    tokens.reserve(std::max(need, std::min(cap, 2 * tokens.capacity())));
+                    engine.charge_sequence_buffers();
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            rc = KIMI_BATCH_ERR_OOM;
+        }
+        if (engine.has_ctrl) rc = engine.sync_ctrl_status(rc);
+        return rc;
+    }
+
+    static uint32_t batch_launch_rows(uint32_t rows, bool tree, bool graph) {
+        if (!graph) return rows;
+        if (!tree) return rows <= 4 ? 4 : rows <= 8 ? 8 : 16;
+        return rows <= 8 ? 8 : rows <= 10 ? 10 : rows <= 12 ? 12 : 16;
+    }
+
+#if KIMI_WIDE_COPY_ADAPTIVE
+    int32_t compare_batch_copy(BatchDraftInputs& inputs) {
+        const uint32_t sid = active_seqs[0];
+        const uint32_t rows = inputs.seq_tree_nodes[sid];
+        const int idx = seq_tree_idx[sid];
+        const bool graph = engine.batch_seqs[sid].temp == 0 && engine.w_lm_head && engine.final_norm;
+        const auto launch = batch_launch_rows(rows, idx >= 0, graph);
+        if (!engine.finish_copy_choice(sid, rows, launch, idx >= 0 ? &batch_trees[idx] : nullptr,
+                                       inputs.dspark_synced_stream ? spec_boost::wide_draft_ms : 0.0)) return KIMI_BATCH_ERR_RDMA;
+        if (!engine.batch_seqs[sid].copy_count) return KIMI_BATCH_OK;
+        copy_step = prepare_copies(inputs);
+        seq_tree_idx[sid] = -1;
+        seq_sam_mask[sid] = 0;
+        batch_spec_ready = false;
+#if KIMI_SPEC_STEP_LOG > 0
+        slog.rule = 'c';
+#endif
+        return copy_step ? reserve_copy_tokens() : KIMI_BATCH_ERR_STATE;
+    }
+#endif
+
     int32_t prepare_draft_inputs(BatchDraftInputs& inputs) {
         bool all_micro_pf = true;
         for (uint32_t i = 0u; i < n_active; i++) {
@@ -5170,30 +5225,16 @@ struct BatchStep {
         for (uint32_t s = 0u; s < SCHED_MAX_SEQS; s++) seq_tree_idx[s] = -1;
         uint32_t num_spec_reqs = 0u;
 
-        copy_step = prepare_copies(inputs);
+        copy_step =
+#if KIMI_WIDE_COPY_ADAPTIVE
+            !engine.copy_needs_horizon &&
+#endif
+            prepare_copies(inputs);
 #if KIMI_SPEC_STEP_LOG > 0
         if (copy_step) slog.rule = 'c';
 #endif
         if (copy_step) {
-            // Reserve before planning: appending the accepted prefix cannot fail after GPU commit.
-            int32_t rc = KIMI_BATCH_OK;
-            try {
-                for (uint32_t i = 0; i < n_active; ++i) {
-                    const uint32_t sid = active_seqs[i];
-                    auto& tokens = engine.batch_seqs[sid].all_tokens;
-                    const size_t need = tokens.size() + std::max(1u, copy_count[sid]);
-                    if (need > tokens.capacity()) {
-                        const auto& m = engine.batch_seqs[sid];
-                        size_t cap = size_t(engine.max_context_tokens) + 1;
-                        if (m.max_tokens) cap = std::min(cap, m.prompt_tokens.size() + m.max_tokens);
-                        tokens.reserve(std::max(need, std::min(cap, 2 * tokens.capacity())));
-                        engine.charge_sequence_buffers();
-                    }
-                }
-            } catch (const std::bad_alloc&) {
-                rc = KIMI_BATCH_ERR_OOM;
-            }
-            if (engine.has_ctrl) rc = engine.sync_ctrl_status(rc);
+            const auto rc = reserve_copy_tokens();
             if (rc != KIMI_BATCH_OK) return rc;
         }
         if (try_batch_spec && !copy_step) {
@@ -5339,51 +5380,30 @@ struct BatchStep {
                 }
             }
         }
+#if KIMI_WIDE_COPY_ADAPTIVE
+        if (engine.copy_needs_horizon) return compare_batch_copy(inputs);
+#endif
         return KIMI_BATCH_OK;
     }
 
     int32_t run_plan_digest(int32_t local_err_rc) {
         if (!engine.has_ctrl) return KIMI_BATCH_OK;
         local_err_rc = engine.with_sched_fault(local_err_rc);
-        struct BatchPlanDigest {
-            int32_t  bst;
-            int32_t  prep_rc;
-            uint32_t num_rows;
-            uint32_t num_seqs;
-            uint32_t eff_flags;
-            uint32_t reserved;
-            uint64_t plan_hash;
-        };
-        // Preserve the plan digest bits for the fixed KV, graph, control and budget options.
-        constexpr uint32_t fixed_flags = (3u << 1) | (0x7Fu << 4) | (1u << 13);
-        const uint32_t eff_flags = fixed_flags | (engine.sharded_kv ? 1u : 0u) |
-                                   (engine.opt_batch_spec ? (1u << 11) : 0u);
-        uint64_t h = 14695981039346656037ull;
-        auto mix = [&](uint32_t v) { h ^= uint64_t(v); h *= 1099511628211ull; };
-        if (bst == SCHED_OK) {
-            SchedMemUsage rmu_d{};
-            sched_v7_get_mem_usage(engine.sched, &rmu_d);
-            mix(batch.tree_log_decode);
-            mix(rmu_d.kv_pages_used);
-            mix(rmu_d.kda_slots_used);
-            for (uint32_t si = 0u; si < batch.num_seqs; si++) {
-                uint32_t sid = batch.seqs[si].seq_id;
-                mix(sid);
-                mix(batch.seqs[si].row_start);
-                mix(batch.seqs[si].row_count);
-                mix(batch.seqs[si].is_prefill);
-                if (!batch.seqs[si].is_prefill) mix(batch.rows[batch.seqs[si].row_start].decode_page);
-                mix(engine.batch_seqs[sid].top_logprobs);
-                mix(uint32_t(engine.batch_seqs[sid].dspark_slot + 1));
-                mix(engine.batch_seqs[sid].dspark_pending_n);
-                SchedSeqInfo inf{};
-                if (sched_v7_seq_info(engine.sched, sid, &inf) == SCHED_OK) {
-                    mix(inf.committed_pos);
-                    mix(inf.num_kv_pages);
-                    mix(inf.all_pages_replicated);
-                    mix(inf.kda_root_slot);
-                }
+        SchedMemUsage usage{};
+        if (bst == SCHED_OK) sched_v7_get_mem_usage(engine.sched, &usage);
+        auto sequence = [&](uint32_t sid, auto mix) {
+            mix(engine.batch_seqs[sid].top_logprobs);
+            mix(uint32_t(engine.batch_seqs[sid].dspark_slot + 1));
+            mix(engine.batch_seqs[sid].dspark_pending_n);
+            SchedSeqInfo inf{};
+            if (sched_v7_seq_info(engine.sched, sid, &inf) == SCHED_OK) {
+                mix(inf.committed_pos);
+                mix(inf.num_kv_pages);
+                mix(inf.all_pages_replicated);
+                mix(inf.kda_root_slot);
             }
+        };
+        auto extra = [&]([[maybe_unused]] uint64_t& h, [[maybe_unused]] auto mix) {
 #if KIMI_TURBO_DECODE_DYNK
             if (dynk_staged) {
                 const auto& meta = staging->meta;
@@ -5392,24 +5412,12 @@ struct BatchStep {
                     h = decode_dynk::mix_plan_segment(h, meta.dynk_segments[i]);
             }
 #endif
-            for (uint32_t r = 0u; r < batch.num_rows; r++) {
-                mix(batch.rows[r].seq_id);
-                mix(batch.rows[r].abs_pos);
-                mix(batch.rows[r].token_id);
-                mix(batch.rows[r].flags);
-                mix(batch.rows[r].ancestor_mask);
-                mix(batch.rows[r].kv_page_off);
-                if (engine.sharded_kv) mix(batch.rows[r].kv_phys_page);
-            }
-        }
-        BatchPlanDigest local_pd{};
-        local_pd.bst       = int32_t(bst);
-        local_pd.prep_rc   = local_err_rc;
-        local_pd.num_rows  = (bst == SCHED_OK) ? batch.num_rows : 0u;
-        local_pd.num_seqs  = (bst == SCHED_OK) ? batch.num_seqs : 0u;
-        local_pd.eff_flags = eff_flags;
-        local_pd.reserved  = 0u;
-        local_pd.plan_hash = h;
+        };
+        auto local_pd = build_batch_plan_digest(batch, bst, local_err_rc, usage, engine.sharded_kv, engine.opt_batch_spec,
+#if KIMI_WIDE_COPY_ADAPTIVE
+                                                copy_count,
+#endif
+                                                sequence, extra);
         if (engine.cfg.rank == 0u) {
             if (kimi_comm_v5_bcast_ctrl(engine.comm, &local_pd, sizeof(local_pd)) == 0 ||
                 kimi_comm_v5_ctrl_ack(engine.comm, 0u) == 0) {
@@ -5848,10 +5856,7 @@ struct BatchStep {
 #if KIMI_TURBO_DECODE_DYNK
         stage_dynk_segments();
 #endif
-        b_cap = graph_eligible
-            ? (has_tree_spec ? ((B <= 8u) ? 8u : ((B <= 10u) ? 10u : ((B <= 12u) ? 12u : 16u)))
-                             : ((B <= 4u) ? 4u : ((B <= 8u) ? 8u : 16u)))
-            : B;
+        b_cap = batch_launch_rows(B, has_tree_spec, graph_eligible);
         s_cap = S;
 
         for (uint32_t r = B; r < b_cap && prep_rc == KIMI_BATCH_OK; r++) {
@@ -6542,7 +6547,31 @@ struct BatchStep {
         if (total_obs > 0u) dspark_tree_step_irls(engine.dspark_ctx);
     }
 
+#if KIMI_WIDE_COPY_ADAPTIVE
+    void observe_wide_policy(const BatchCommit& result) {
+        if (!engine.adaptive_wide) return;
+        for (uint32_t si = 0; si < S; ++si) {
+            const auto& seq = batch.seqs[si];
+            if (seq.is_prefill) continue;
+            const auto sid = seq.seq_id;
+            auto& history = engine.batch_seqs[sid].wide_history;
+            if (copy_count[sid]) {
+                history.observe(seq.row_count, result.seq_acc_draft[si]);
+                engine.committed_wide_rows = seq.row_count;
+                engine.committed_wide_kept = result.seq_acc_draft[si];
+            } else {
+                const auto idx = seq_tree_idx[sid];
+                history.narrow(seq.row_count, graph_eligible ? b_cap : B,
+                               idx >= 0 ? &batch_trees[idx] : nullptr, result.seq_emitted_cnt[si]);
+            }
+        }
+    }
+#endif
+
     int32_t publish_results(const BatchCommit& result) {
+#if KIMI_WIDE_COPY_ADAPTIVE
+        observe_wide_policy(result);
+#endif
 #if KIMI_TURBO_DECODE_DYNK
         for (uint32_t si = 0; si < S; ++si) {
             if (dynk_armed[si]) engine.commit_dynk(engine.batch_seqs[batch.seqs[si].seq_id].dynk, result.seq_acc_draft[si]);

@@ -90,7 +90,7 @@ test_batch_sam_host: $(BATCH_SAM_HOST_SRCS) seq_sam.hpp session_history.hpp sam_
 bench_batch_sam_host: bench_batch_sam_host.cpp sam_grace.cpp skeleton_sam.cpp seq_sam.hpp session_history.hpp sam_grace.hpp skeleton_sam.hpp $(HDRS)
 	$(CXX) $(HOST_SEL_CXXFLAGS) bench_batch_sam_host.cpp sam_grace.cpp skeleton_sam.cpp -o $@
 
-test_wide_copy: test_wide_copy.cpp copy_index.hpp sam_grace.o skeleton_sam.o
+test_wide_copy: ../src/batch_plan_digest.h wide_copy_policy.hpp spec_horizon.hpp test_wide_copy.cpp copy_index.hpp sam_grace.o skeleton_sam.o
 	$(CXX) $(CXXFLAGS) test_wide_copy.cpp sam_grace.o skeleton_sam.o -o $@
 
 test: test_wide_copy test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_spec_horizon_selected_host \
@@ -104,6 +104,14 @@ test: test_wide_copy test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host
 	./test_batch_sam_host
 	./test_spec_boost_v7
 
+ifneq ($(filter -DKIMI_WIDE_COPY_ADAPTIVE=1,$(EXTRA_CXXFLAGS)),)
+test_host: test_wide_policy_host
+test_wide_policy_host: ../src/batch_plan_digest.h test_wide_copy.cpp copy_index.hpp wide_copy_policy.hpp spec_horizon.hpp $(HDRS) sam_grace.cpp skeleton_sam.cpp
+	$(CXX) $(HOST_SEL_CXXFLAGS) $(if $(filter 1,$(HOST_STUBS)),-D__host__= -D__device__=) test_wide_copy.cpp sam_grace.cpp skeleton_sam.cpp -o $@
+	./$@
+.PHONY: test_wide_policy_host
+endif
+
 test_host: test_wave_l2_host test_spec_horizon_host test_spec_horizon_selected_host test_c1_prime_host \
            test_sam_history_host test_batch_sam_host
 	./test_wave_l2_host
@@ -116,4 +124,4 @@ test_host: test_wave_l2_host test_spec_horizon_host test_spec_horizon_selected_h
 clean:
 	rm -f $(OBJS) libkimi_spec_boost_v7.a test_spec_boost_v7 test_wave_l2_host test_spec_horizon_host test_wide_copy \
 	      test_spec_horizon_selected_host test_c1_prime_host test_sam_history_host test_batch_sam_host \
-	      bench_batch_sam_host extra_cxxflags.stamp
+	      test_wide_policy_host bench_batch_sam_host extra_cxxflags.stamp

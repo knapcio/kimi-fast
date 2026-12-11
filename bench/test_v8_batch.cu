@@ -46,6 +46,8 @@ static const char* get_dspark_dir() {
     return (d && d[0]) ? d : "/path/to/models/Kimi-K3.1-Pro-DSpark";
 }
 
+#include "test_wide_copy_policy.cuh"
+
 // Helper: run one sequence to completion in isolation via batch ABI (returns all generated tokens)
 static bool run_single_seq(KimiFastHandle* h, const std::vector<uint32_t>& prompt,
                            uint64_t seed, float temp, uint32_t max_toks,
@@ -3205,6 +3207,7 @@ int main(int argc, char** argv) {
 #endif
     }
     if (argc == 2 && std::strcmp(argv[1], "--profile") == 0) return test_profile_steps();
+    if (argc == 3 && std::strcmp(argv[1], "--wide-policy") == 0) return wide_policy_test::run(argv[2]);
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
 #if KIMI_DSPARK_CTX_WITH_TIP
     if (argc == 2 && !std::strcmp(argv[1], "--tip-window")) return test_tip_release_reacquire();

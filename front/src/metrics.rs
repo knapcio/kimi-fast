@@ -199,6 +199,15 @@ impl Metrics {
             let steps = counter.load(Ordering::Relaxed);
             writeln!(output, "kimi_fast:dynk_sequence_steps_total{{pct=\"{pct}\"}} {steps}").unwrap();
         }
+        if g.wide_copy_active.load(Ordering::Acquire) {
+            for (name, counts) in [("bets", &g.wide_copy[..5]), ("kept_tokens", &g.wide_copy[5..])] {
+                writeln!(output, "# TYPE kimi_fast:wide_copy_{name}_total counter").unwrap();
+                for (rows, count) in [24, 32, 40, 48, 64].iter().zip(counts) {
+                    let value = count.load(Ordering::Relaxed);
+                    writeln!(output, "kimi_fast:wide_copy_{name}_total{{rows=\"{rows}\"}} {value}").unwrap();
+                }
+            }
+        }
         output
     }
 }

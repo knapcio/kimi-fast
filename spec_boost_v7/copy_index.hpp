@@ -53,6 +53,10 @@ struct CopyBet {
     uint32_t match = 0;     // tokens the tail shares with the source (index: back match, SAM: match length)
     Source   source = none;
     bool     held = false;  // the gate kept this proposal narrow
+#if KIMI_WIDE_COPY_ADAPTIVE
+    uint32_t cap{};
+    double rate{}, narrow{};
+#endif
 };
 
 // Rows to verify for `bet` (0 = an ordinary narrow step). Records the verdict in `bet`.

@@ -577,6 +577,11 @@ void test_fingerprint_invariance() {
              d.sched_policy_version = SCHED_V7_POLICY_VERSION(
                  1u, SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP);
          }},
+#if KIMI_WIDE_COPY_ADAPTIVE
+        {"wide copy adaptive", [](StartupDigest& d) { d.sam_bypass |= kimi::startup_copy_policy_bits(0); }},
+        {"wide copy fixed 32", [](StartupDigest& d) { d.sam_bypass |= kimi::startup_copy_policy_bits(32); }},
+        {"wide copy fixed 64", [](StartupDigest& d) { d.sam_bypass |= kimi::startup_copy_policy_bits(64); }},
+#endif
         {"scheduler policy 2", [](StartupDigest& d) { d.sched_policy_version = 2u; }},
         {"logical context 1M", [](StartupDigest& d) {
              d.max_context_tokens = 1048576u;
@@ -1497,7 +1502,9 @@ static void test_switch_bits() {
               SCHED_V7_POLICY_VERSION(0, bits) == bits + 115u, "cache policy revision for mask %u", mask);
     }
     const uint32_t revision = (expect_bits & (7u << 26)) ? 100u : 0u;
-    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 14u : 15u) + revision + expect_bits;
+    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 14u : 15u) + revision + expect_bits +
+        (KIMI_WIDE_COPY_ADAPTIVE ? (KIMI_WIDE_COPY_FIXED_CAP == 64 ? 112u :
+                                    KIMI_WIDE_COPY_FIXED_CAP == 32 ? 108u : 104u) : 0u);
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }

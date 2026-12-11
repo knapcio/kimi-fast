@@ -191,6 +191,11 @@ KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t kv
                                          const uint32_t* ids, uint32_t count, KimiFastHandle** out_handle);
 #endif
 
+#if KIMI_WIDE_COPY_ADAPTIVE
+// Committed bets by row count (24, 32, 40, 48, 64), followed by accepted draft tokens in that order.
+KimiFastStatus kimi_fast_wide_copy_histogram(KimiFastHandle* h, uint64_t out[10]);
+#endif
+
 #if KIMI_TURBO_DECODE_DYNK
 // Cumulative committed filtered sequence-steps in base-level order (85, 80, 75, 70, 65, 60).
 KimiFastStatus kimi_fast_decode_dynk_histogram(KimiFastHandle* h, uint64_t out[6]);

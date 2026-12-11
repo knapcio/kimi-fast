@@ -199,7 +199,102 @@ static bool check_sam_match_len() {
     return ok;
 }
 
+#if KIMI_WIDE_COPY_ADAPTIVE
+#include "wide_copy_policy.hpp"
+#include "../src/batch_plan_digest.h"
+
+static bool check_wide_policy() {
+    using namespace kimi::spec_boost;
+    WideHistory h{};
+    if (h.narrow_rate != 3.0 / kHorizonStepMs) return false;
+    double narrow = 0.03;
+    auto choice = [&](uint32_t kv, uint32_t available, uint32_t cap) {
+        return choose_wide(h, kv, available, cap, copy_gate_min_match, narrow, 0);
+    };
+    if (choice(2047, 64, 0).rows != 24 || choice(2048, 64, 0).rows != 40 ||
+        choice(20479, 64, 0).rows != 40 || choice(20480, 64, 0).rows != 24) return false;
+    if (choice(20480, 23, 0).rows || choice(20480, 64, 32).rows != 32 ||
+        choice(20480, 63, 64).rows != 48 || choice(20480, 64, 64).rows != 64) return false;
+    for (uint32_t cap : {0u, 32u, 64u}) {
+        if (choose_wide(h, 20480, 64, cap, copy_gate_min_match - 1, narrow, 0).rows) return false;
+    }
+    // At k=1 half fail. The survivor is censored at 23 and carries KM=0.5 into the tail.
+    h.observe(24, 23);
+    h.observe(32, 0);
+    const double prior_sum = 4 + 20 * .6 + 7 * .05;
+    const auto mixed = choice(20480, 64, 64);
+    if (std::abs(mixed.rate * wide_ms(64, 20480) - (1 + (prior_sum + 63 * .5) / 2)) > 1e-8) return false;
+    // After censoring at 23 only the 64-row trial is at risk; its failure at 32 takes survival to zero.
+    h = {};
+    h.observe(24, 23);
+    h.observe(64, 31);
+    const auto censored = choice(20480, 64, 64);
+    if (std::abs(censored.rate * wide_ms(64, 20480) - (1 + (prior_sum + 31) / 2)) > 1e-8) return false;
+    for (unsigned i = 0; i < 8; ++i) h.observe(24, 23);
+    if (h.size != 8 || h.next != 2 || choice(20480, 64, 0).rows != 64) return false;
+    for (unsigned i = 0; i < 8; ++i) h.observe(64, 0);
+    if (!choice(20480, 64, 0).lost_to_narrow || choice(20480, 64, 0).rows) return false;
+    h = {};
+    auto best = choice(20480, 64, 0);
+    narrow = best.rate / 1.049;
+    if (!choice(20480, 64, 0).lost_to_narrow) return false;
+    narrow = best.rate / 1.051;
+    if (choice(20480, 64, 0).rows != best.rows) return false;
+
+    // A cached loss cannot override a current winning horizon. Charging the
+    // same candidate to a wide step can also reverse a near-break-even bet.
+    h.narrow_rate = 0.03;
+    if (choose_wide(h, 20480, 64, 0, copy_gate_min_match, 0.07, 0).rows) return false;
+    if (choose_wide(h, 20480, 64, 0, copy_gate_min_match, best.rate / 1.051, wide_draft_ms).rows) return false;
+
+    DSparkDraftTree tree{};
+    tree.num_nodes = 3;
+    tree.path_prob[1] = .75f;
+    tree.path_prob[2] = .5f;
+    h.narrow(3, 8, &tree, 1);
+    if (h.narrow_rate != 2.25 / spec_horizon_step_cost(8, SpecHorizonPolicy{})) return false;
+    WideCounters stats{};
+    stats.commit(24, 23, 500);
+    stats.commit(24, 0, 100);
+    stats.commit(64, 31, 1000);
+    if (stats.bets[0] != 2 || stats.kept[0] != 23 || stats.bets[4] != 1 || stats.kept[4] != 31 ||
+        stats.censored != 1 || stats.elapsed_us != 1600) return false;
+
+    return true;
+}
+
+static bool check_wide_plan_digest() {
+    using namespace kimi::spec_boost;
+    BatchedStepDescriptor batch{};
+    batch.num_rows = batch.seqs[0].row_count = 64;
+    batch.num_seqs = 1;
+    batch.seqs[0].seq_id = 3;
+    for (uint32_t i = 0; i < batch.num_rows; ++i) {
+        batch.rows[i].seq_id = 3;
+        batch.rows[i].parent_row = int32_t(i) - 1;
+        batch.rows[i].abs_pos = 20480 + i;
+        batch.rows[i].kv_page_off = i;
+        batch.rows[i].token_id = 1000 + i;
+    }
+    uint32_t counts[SCHED_MAX_SEQS]{};
+    uint64_t hashes[wide_levels_n + 1]{};
+    for (unsigned i = 0; i <= wide_levels_n; ++i) {
+        const uint32_t rows = i ? wide_levels[i - 1] : 0;
+        counts[3] = rows;
+        hashes[i] = kimi::build_batch_plan_digest(batch, SCHED_OK, 0, {}, false, true, counts,
+                                                  [](uint32_t, auto) {}, [](uint64_t&, auto) {}).plan_hash;
+        if (std::find(hashes, hashes + i, hashes[i]) != hashes + i) return false;
+    }
+    return true;
+}
+#endif
+
 int main() {
+#if KIMI_WIDE_COPY_ADAPTIVE
+    if (!check_wide_policy()) { std::fputs("Adaptive wide copy policy failed\n", stderr); return 1; }
+    if (!check_wide_plan_digest()) { std::fputs("Copy width missing from plan digest\n", stderr); return 1; }
+    std::puts("Adaptive wide copy history, levels, gate, counters and plan digest passed");
+#endif
     if (!check_copy_sources()) {
         std::fputs("Wide copy proposal mismatch\n", stderr);
         return 1;

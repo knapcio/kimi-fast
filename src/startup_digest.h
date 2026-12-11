@@ -44,7 +44,7 @@ struct StartupDigest {
     uint32_t dspark_nvfp4;
     uint32_t mla_mirror_window;  // startup_digest_mirror_window(), zero when disabled (former Dinkelbach word)
     uint32_t sam_enabled;
-    uint32_t sam_bypass;
+    uint32_t sam_bypass;  // bit 0 bypass enabled, bits 1..2 wide-copy policy (0 legacy, 1 adaptive, 2/3 fixed 32/64).
     uint32_t sam_ready;
     uint32_t temp_bits;
     uint32_t seed_lo;
@@ -104,6 +104,9 @@ constexpr uint32_t startup_digest_mirror_window(uint32_t first, uint32_t capacit
 inline void startup_digest_set_profile(StartupDigest& d, const ProfileSchedule* schedule) {
     d.profile_every = schedule ? schedule->every : 0u;
 }
+
+// The engine's copy policy is agreed independently of the linked scheduler's revision.
+constexpr uint32_t startup_copy_policy_bits(uint32_t cap) { return (1u + cap / 32u) << 1u; }
 
 // config_flags bits.
 constexpr uint32_t kStartupConfigEnableDspark = 1u << 0;  // KimiFastConfig.enable_dspark != 0
@@ -483,6 +486,9 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.spec_dyn_m8_bits = (d.switch_flags & kStartupSwitchEdvSpecial) ? k.edv_special_hash : 0x3f800000u;
     fp.batch_spec_cfg = (fp.batch_spec_cfg & ~0xFFFFu) | (k.max_decode_m << 8u) | 6u;
     fp.spec_dyn_m     &= 1u;
+#if KIMI_WIDE_COPY_ADAPTIVE
+    fp.sam_bypass &= ~6u;  // copy proposals do not change the stored target format or arithmetic
+#endif
     fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only
     fp.sharded_kv     &= (1u | (0x7FFu << 18u));
     fp.sched_ready    &= (1u | kStartupSchedTurboMlaTc | (0xFFu << 3u) | (1u << 12u) | (1u << 13u) | (1u << 14u) |
