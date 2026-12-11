@@ -1957,6 +1957,164 @@ void launch_dsa_k_norm_append(
                         k_proj, k_norm_w, k_norm_b, dsa_cache, start_pos, kv_cap, d_state, explicit_m, stage_dsa);
 }
 
+// Static barrier-free fusion of post-mla_in row-wise norms (0-ULP bit-identical):
+//   blockIdx.x == 0: kimi_rms_norm_quant (D=1536, 256 threads)
+//   blockIdx.x == 1: kimi_mla_kv_norm_append (576 dims, 256 threads)
+//   blockIdx.x == 2: kimi_dsa_k_norm_append (128 dims, tid < 128 active of 256 threads)
+__global__ __launch_bounds__(256, 4)
+void kimi_mla_post_in_norms_fused_kernel(
+    const __nv_bfloat16* __restrict__ qa_in,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    uint8_t* __restrict__ qr_fp8,
+    uint8_t* __restrict__ qr_sc,
+    const __nv_bfloat16* __restrict__ kva_in,
+    const __nv_bfloat16* __restrict__ kv_norm_w,
+    __nv_bfloat16* __restrict__ kv_cache,
+    __nv_bfloat16* __restrict__ tree_kv,
+    const __nv_bfloat16* __restrict__ dsa_k_in,
+    const __nv_bfloat16* __restrict__ dsa_knorm_w,
+    const __nv_bfloat16* __restrict__ dsa_knorm_b,
+    __nv_bfloat16* __restrict__ dsa_cache,
+    __nv_bfloat16* __restrict__ stage_dsa,
+    uint32_t start_pos,
+    uint32_t kv_cap,
+    const KimiStepState* __restrict__ d_state,
+    uint32_t explicit_m)
+{
+    const uint32_t M    = d_state ? d_state->active_rows : explicit_m;
+    const uint32_t row  = blockIdx.y;
+    const uint32_t role = blockIdx.x;
+    if (row >= M) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    __shared__ float sm_red[8];
+
+    if (role == 0u) {
+        constexpr uint32_t D = 1536u;
+        pdl_wait();
+        pdl_launch_dependents();
+        const __nv_bfloat16* xp = qa_in + uint64_t(row) * D;
+        float sq = 0.0f;
+        for (uint32_t c = tid; c < D; c += 256u) {
+            float v = __bfloat162float(xp[c]);
+            sq = fmaf(v, v, sq);
+        }
+        sq = warp_sum_f32(sq);
+        if (lane == 0u) sm_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0u) {
+            float t = (lane < 8u) ? sm_red[lane] : 0.0f;
+            t = warp_sum_f32(t);
+            if (lane == 0u) sm_red[0] = rsqrtf(t / float(D) + KIMI_RMS_EPS);
+        }
+        __syncthreads();
+        const float inv = sm_red[0];
+        constexpr uint32_t kb_total = D >> 5u;
+        for (uint32_t blk = warp; blk < kb_total; blk += 8u) {
+            const uint32_t col = blk * 32u + lane;
+            const float y = __bfloat162float(xp[col]) * inv * __bfloat162float(q_norm_w[col]);
+            const float amax = warp_max_f32(fabsf(y));
+            const uint32_t sb = act_scale_ue8m0(amax);
+            qr_fp8[uint64_t(row) * D + col] = quant_e4m3_byte(y, sb);
+            if (lane == 0u) qr_sc[uint64_t(row) * kb_total + blk] = static_cast<uint8_t>(sb);
+        }
+        return;
+    }
+
+    if (role == 1u) {
+        __nv_bfloat16* dst = nullptr;
+        if (tree_kv != nullptr) {
+            dst = tree_kv + uint64_t(row) * 576u;
+        } else {
+            const uint32_t pos = d_state ? d_state->positions[row] : (start_pos + row);
+            if (pos >= kv_cap) return;
+            dst = kv_cache + uint64_t(pos) * 576u;
+        }
+        pdl_wait();
+        const __nv_bfloat16* src = kva_in + uint64_t(row) * 576u;
+        const float v0 = __bfloat162float(src[tid * 2u]);
+        const float v1 = __bfloat162float(src[tid * 2u + 1u]);
+        const float sq = warp_sum_f32(v0 * v0 + v1 * v1);
+        if (lane == 0u) sm_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0u) {
+            float t = (lane < 8u) ? sm_red[lane] : 0.0f;
+            t = warp_sum_f32(t);
+            if (lane == 0u) sm_red[0] = rsqrtf(t * (1.0f / 512.0f) + KIMI_RMS_EPS);
+        }
+        __syncthreads();
+        pdl_launch_dependents();
+        const float inv = sm_red[0];
+        const float w0 = __bfloat162float(kv_norm_w[tid * 2u]);
+        const float w1 = __bfloat162float(kv_norm_w[tid * 2u + 1u]);
+        *reinterpret_cast<uint32_t*>(dst + tid * 2u) = f32x2_to_bf16x2(v0 * inv * w0, v1 * inv * w1);
+        if (tid < 64u) dst[512u + tid] = src[512u + tid];
+        return;
+    }
+
+    // role == 2u: DSA centered affine LayerNorm + append (128 dims, exact bit-order as kimi_dsa_k_norm_append_kernel)
+    __nv_bfloat16* dst = nullptr;
+    if (stage_dsa != nullptr) {
+        dst = stage_dsa + uint64_t(row) * KIMI_IDX_DIM;
+    } else {
+        const uint32_t pos = d_state ? d_state->positions[row] : (start_pos + row);
+        if (pos >= kv_cap) return;
+        dst = dsa_cache + uint64_t(pos) * KIMI_IDX_DIM;
+    }
+    pdl_wait();
+    float x = 0.0f;
+    if (tid < KIMI_IDX_DIM) {
+        x = __bfloat162float(dsa_k_in[uint64_t(row) * KIMI_IDX_DIM + tid]);
+        const float s = warp_sum_f32(x);
+        if (lane == 0u) sm_red[warp] = s;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float t = (lane < 4u) ? sm_red[lane] : 0.0f;
+        t = warp_sum_f32(t);
+        if (lane == 0u) sm_red[4] = t * (1.0f / float(KIMI_IDX_DIM));
+    }
+    __syncthreads();
+    float centered = 0.0f;
+    if (tid < KIMI_IDX_DIM) {
+        centered = x - sm_red[4];
+        const float sq = warp_sum_f32(centered * centered);
+        if (lane == 0u) sm_red[warp] = sq;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        float t = (lane < 4u) ? sm_red[lane] : 0.0f;
+        t = warp_sum_f32(t);
+        if (lane == 0u) sm_red[5] = rsqrtf(t * (1.0f / float(KIMI_IDX_DIM)) + KIMI_RMS_EPS);
+    }
+    __syncthreads();
+    pdl_launch_dependents();
+    if (tid < KIMI_IDX_DIM) {
+        const float y = centered * sm_red[5] * __bfloat162float(dsa_knorm_w[tid]) + __bfloat162float(dsa_knorm_b[tid]);
+        dst[tid] = __float2bfloat16_rn(y);
+    }
+}
+
+cudaError_t launch_mla_post_in_norms_fused(
+    const __nv_bfloat16* qa_in, const __nv_bfloat16* q_norm_w, uint8_t* qr_fp8, uint8_t* qr_sc,
+    const __nv_bfloat16* kva_in, const __nv_bfloat16* kv_norm_w, __nv_bfloat16* kv_cache, __nv_bfloat16* tree_kv,
+    const __nv_bfloat16* dsa_k_in, const __nv_bfloat16* dsa_knorm_w, const __nv_bfloat16* dsa_knorm_b,
+    __nv_bfloat16* dsa_cache, __nv_bfloat16* stage_dsa,
+    uint32_t start_pos, uint32_t kv_cap, const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream)
+{
+    const uint32_t gm = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
+    const bool has_dsa = (dsa_k_in != nullptr && dsa_knorm_w != nullptr && dsa_knorm_b != nullptr);
+    const dim3 grid(has_dsa ? 3u : 2u, gm);
+    const cudaError_t err = launch_pdl_if(
+        gm <= KIMI_MAX_DECODE_M, grid, dim3(256u), 0u, stream, kimi_mla_post_in_norms_fused_kernel,
+        qa_in, q_norm_w, qr_fp8, qr_sc, kva_in, kv_norm_w, kv_cache, tree_kv,
+        dsa_k_in, dsa_knorm_w, dsa_knorm_b, dsa_cache, stage_dsa, start_pos, kv_cap, d_state, explicit_m);
+    if (err != cudaSuccess) latch_launch_error(err);
+    return err;
+}
+
 // Fast causal MLA prefill for start_pos + M <= 2048 (1 CTA/row, 8 warps = 16 heads sharing SMEM KV!)
 template <bool PadLatent, bool Tiled>
 __global__ __launch_bounds__(256, 2)

@@ -6540,10 +6540,23 @@ struct BatchStep::Recorder {
                 return fail_body("kda_in_gemm", l, int32_t(KIMI_BATCH_ERR_CUDA));
             }
         }
+#if KIMI_STATIC_ROW_FUSE_FB
+        if (B_grid <= KIMI_MAX_DECODE_M) {
+            if (!launch_mxfp8_gemv_bf16_in_k128(ba.fa_out, L.w_fb, L.s_fb, ba.fb_out, 2048u, d_bs, B_grid, st, engine.weights_v7_repacked)) {
+                return fail_body("kda_fb_bf16_gemv", l, int32_t(KIMI_BATCH_ERR_CUDA));
+            }
+        } else {
+            launch_act_quant_bf16_to_mxfp8(ba.fa_out, ba.fa_fp8, ba.fa_sc, B_grid, 128u, d_bs, st);
+            if (!run_fp8(ba.fa_fp8, ba.fa_sc, L.w_fb, L.s_fb, ba.fb_out, 2048u, 128u)) {
+                return fail_body("kda_fb_gemm", l, int32_t(KIMI_BATCH_ERR_CUDA));
+            }
+        }
+#else
         launch_act_quant_bf16_to_mxfp8(ba.fa_out, ba.fa_fp8, ba.fa_sc, B_grid, 128u, d_bs, st);
         if (!run_fp8(ba.fa_fp8, ba.fa_sc, L.w_fb, L.s_fb, ba.fb_out, 2048u, 128u)) {
             return fail_body("kda_fb_gemm", l, int32_t(KIMI_BATCH_ERR_CUDA));
         }
+#endif
 
         stages.cut(ProfileAcc::B_KDA_DENSE);
         if (step.batch.tree_log_decode) {
@@ -6608,7 +6621,19 @@ struct BatchStep::Recorder {
                 return fail_body("mla_in_gemm", l, int32_t(KIMI_BATCH_ERR_CUDA));
             }
         }
+        __nv_bfloat16* cur_stage_m = ba.stage_mla + uint64_t(mla_idx) * BatchExecArena::MAX_B * 576ull;
+        __nv_bfloat16* cur_stage_d = ba.stage_dsa + uint64_t(mla_idx) * BatchExecArena::MAX_B * KIMI_IDX_DIM;
+#if KIMI_STATIC_ROW_FUSE
+        const bool has_dsa_k = (L.w_idx_wk != nullptr && L.idx_knorm_w != nullptr && L.idx_knorm_b != nullptr);
+        if (const cudaError_t err = launch_mla_post_in_norms_fused(
+                ba.mla_qa, L.q_norm, ba.mla_qr_fp8, ba.mla_qr_sc, ba.mla_kva, L.kv_norm, nullptr, cur_stage_m,
+                has_dsa_k ? ba.dsa_k_raw : nullptr, L.idx_knorm_w, L.idx_knorm_b, nullptr, cur_stage_d,
+                0u, engine.kv_cap, d_bs, B_grid, st); err != cudaSuccess) {
+            return fail_body("mla_post_in_norms_fused", l, int32_t(KIMI_BATCH_ERR_CUDA));
+        }
+#else
         launch_rms_norm_quant(ba.mla_qa, L.q_norm, nullptr, ba.mla_qr_fp8, ba.mla_qr_sc, 1536u, d_bs, B_grid, st);
+#endif
         if ((step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0)) && layer_has_dsa) {
             Fp8Seg q_segs[2] = {
                 {L.w_qb,     L.s_qb,     ba.mla_qb, 3072u},
@@ -6628,12 +6653,12 @@ struct BatchStep::Recorder {
         stages.cut(ProfileAcc::B_MLA_DENSE);
         launch_mla_absorb_q(ba.mla_qb, L.kv_b_bf16, ba.mla_q_abs, ba.mla_q_pe, d_bs, B_grid, st, L.wuk_stride_rows);
 
-        __nv_bfloat16* cur_stage_m = ba.stage_mla + uint64_t(mla_idx) * BatchExecArena::MAX_B * 576ull;
-        __nv_bfloat16* cur_stage_d = ba.stage_dsa + uint64_t(mla_idx) * BatchExecArena::MAX_B * KIMI_IDX_DIM;
+#if !KIMI_STATIC_ROW_FUSE
         launch_mla_kv_norm_append(ba.mla_kva, L.kv_norm, nullptr, 0u, engine.kv_cap, d_bs, B_grid, st, cur_stage_m);
         if (L.w_idx_wk && L.idx_knorm_w && L.idx_knorm_b) {
             launch_dsa_k_norm_append(ba.dsa_k_raw, L.idx_knorm_w, L.idx_knorm_b, nullptr, 0u, engine.kv_cap, d_bs, B_grid, st, cur_stage_d);
         }
+#endif
 
         const __nv_bfloat16* mla_base = nullptr;
         uint64_t page_stride = 0ull;
@@ -7354,12 +7379,18 @@ struct BatchStep::Recorder {
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0u; b < ap_attn.num_cands; b++) ap_attn.cands[b] = ba.bank[b];
+        __nv_bfloat16* zero_dst = nullptr;
         if (writes && bank_cnt < KIMI_MAX_BANK) {
             bank_cnt++;
+#if KIMI_STATIC_ROW_FUSE
+            zero_dst = ba.bank[bank_cnt];
+#else
             cudaMemsetAsync(ba.bank[bank_cnt], 0, uint64_t(B_grid) * KIMI_HIDDEN * 2ull, st);
+#endif
         }
         cudaError_t ares = launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                                                ba.norm_bf16, ba.norm_fp8, ba.norm_sc, d_bs, B_grid, st);
+                                                ba.norm_bf16, ba.norm_fp8, ba.norm_sc, d_bs, B_grid, st,
+                                                AttnResImpl::Auto, zero_dst, zero_dst ? B_grid : 0u);
         if (ares != cudaSuccess) return fail_body("attn_res_norm", l, int32_t(ares));
         stages.cut(ProfileAcc::B_ATTN_RES);
         __nv_bfloat16* prefix_ptr = ba.bank[bank_cnt];

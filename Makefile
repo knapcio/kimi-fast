@@ -27,6 +27,12 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        StartupDigest bit)
 #        Add -DKIMI_W6A8_REG80_CHECK=1 for BF16 comparisons on every rank. Rank 0 and followers with mismatches
 #        log local counters on the first step, every 64 steps and at release.
+#   make EXTRA_CXXFLAGS=-DKIMI_STATIC_ROW_FUSE=0 (default 1 since v1.5.2: exact 0-ULP barrier-free static row-wise
+#        decode fusions, no StartupDigest bit: the MLA input norms q_norm_quant + kv_norm_append + dsa_k_norm_append in
+#        one kernel (chain 2, 24x/step) and the AttnRes bank zeroing inside the AttnRes kernel (chain 3, 8x/step);
+#        build/test_static_row_fusion_ab)
+#        -DKIMI_STATIC_ROW_FUSE_FB=1 (default 0; needs KIMI_STATIC_ROW_FUSE=1): chain 1, KDA fa act_quant + the
+#        2048x128 fb GEMV as one kernel (69x/step); slower from 8 rows up (+40 % at 16 rows), so it stays off
 #   make EXTRA_CXXFLAGS=-DKIMI_GRAPH_CACHE_LEGACY=1 (decode graph cache: 1 = old shared 3/4-entry LRU; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_UU_OVERLAP_PROBE=1   (measurement: rank-0 "[i1ovl]" union-overlap log; default 0)
 #   make EXTRA_CXXFLAGS=-DKIMI_LONGCTX_CTRL_SLIM=0 (default 1. C=1 sharded DSA sends scores and slots. KV uses up
@@ -671,6 +677,9 @@ build/test_wide_single_read: bench/test_wide_single_read.cu bench/test_decode_pi
 build/test_wide_decode_ab: bench/test_wide_decode_ab.cu $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_wide_decode_ab.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+build/test_static_row_fusion_ab: bench/test_static_row_fusion_ab.cu bench/z2b_mxfp8_synth.h $(LIB_OBJS) $(ALL_LIBS) $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS) -Ibench bench/test_static_row_fusion_ab.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
+
 build/test_gumbel_golden: bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o | build
 	$(NVCC) $(NVCCFLAGS) bench/test_gumbel_golden.cu src/kernels_extra_dspark.o src/kernels_attnres_router.o $(LDFLAGS) -o $@
 
@@ -706,7 +715,8 @@ CHECK_CMD = python3 scripts/check_invariants.py \
 test-unit-build: build/test_gumbel_golden build/test_kda_ares_parity build/test_uu_union build/test_wide_single_read build/test_turbo_nvfp4 \
 		build/probe_turbo_w6a8_layout build/test_turbo_w6a8 \
 		build/test_z2b_mxfp8_codec_host build/test_z2b_mxfp8_parity build/test_gb10_carveout build/test_v8_batch \
-		build/test_startup_digest_host test-host-c1-fusion build/test_kda_decode_ab $(SWITCH_TEST_BINS) $(FLAGS_STAMP)
+		build/test_startup_digest_host test-host-c1-fusion build/test_kda_decode_ab build/test_static_row_fusion_ab \
+		$(SWITCH_TEST_BINS) $(FLAGS_STAMP)
 ifeq ($(call kimi_switch_on,KIMI_WIDE_DECODE_FAST),1)
 	$(MAKE) build/test_wide_decode_ab
 endif

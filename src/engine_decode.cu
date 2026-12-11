@@ -329,6 +329,39 @@ static void record_dspark_taps(KimiEngine& e, uint32_t l, __nv_bfloat16* prefix_
     }
 }
 
+static inline void launch_kda_fa_fb_step(
+    const __nv_bfloat16* fa_out, uint8_t* fa_fp8, uint8_t* fa_sc,
+    const uint8_t* w_fb, const uint8_t* s_fb, __nv_bfloat16* fb_out,
+    const KimiStepState* d_state, uint32_t m, cudaStream_t st, bool is_v7)
+{
+#if KIMI_STATIC_ROW_FUSE_FB
+    (void)fa_fp8; (void)fa_sc;
+    if (!launch_mxfp8_gemv_bf16_in_k128(fa_out, w_fb, s_fb, fb_out, 2048u, d_state, m, st, is_v7)) {
+        latch_launch_error(cudaErrorInvalidValue);
+    }
+#else
+    launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, m, 128u, d_state, st);
+    Fp8Seg fb_seg = {w_fb, s_fb, fb_out, 2048u};
+    launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, m, nullptr, st, is_v7);
+#endif
+}
+
+static inline cudaError_t launch_attn_res_norm_with_bank_zero(
+    const AttnResPtrs& ap, const LoadedLayer& L,
+    __nv_bfloat16* norm_bf16, uint8_t* norm_fp8, uint8_t* norm_sc,
+    __nv_bfloat16* zero_dst, const KimiStepState* d_state, uint32_t m, cudaStream_t st)
+{
+#if KIMI_STATIC_ROW_FUSE
+    return launch_attn_res_norm(ap, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                                norm_bf16, norm_fp8, norm_sc, d_state, m, st,
+                                AttnResImpl::Auto, zero_dst, zero_dst ? m : 0u);
+#else
+    if (zero_dst) cudaMemsetAsync(zero_dst, 0, uint64_t(m) * KIMI_HIDDEN * 2ull, st);
+    return launch_attn_res_norm(ap, L.attn_res_norm, L.attn_res_proj, L.input_ln,
+                                norm_bf16, norm_fp8, norm_sc, d_state, m, st);
+#endif
+}
+
 // Record exact 93-layer forward pass into a static CUDA Graph (kv_len + M <= 2048)!
 // Uses comm_v5 split-phase 0-SM decode RDMA + coalesced W_uv MLA (331x faster) + DSA key staging!
 void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_groups,
@@ -372,12 +405,8 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0; b < ap_attn.num_cands; b++) ap_attn.cands[b] = attn_bank[b];
-        if (writes && bank_cnt < KIMI_MAX_BANK) {
-            bank_cnt++;
-            cudaMemsetAsync(attn_bank[bank_cnt], 0, uint64_t(max_m) * KIMI_HIDDEN * 2ull, st);
-        }
-        launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                             norm_bf16, norm_fp8, norm_sc, d_state, max_m, st);
+        __nv_bfloat16* zero_dst = (writes && bank_cnt < KIMI_MAX_BANK) ? attn_bank[++bank_cnt] : nullptr;
+        launch_attn_res_norm_with_bank_zero(ap_attn, L, norm_bf16, norm_fp8, norm_sc, zero_dst, d_state, max_m, st);
         __nv_bfloat16* prefix_ptr = attn_bank[bank_cnt];
         { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_ATTN_RES); e_cur = e_nxt; }
 
@@ -395,9 +424,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
             check_attn_projection(norm_fp8, norm_sc, segs, 6u, d_state, max_m, st);
 #endif
-            launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, max_m, 128u, d_state, st);
-            Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
-            launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, max_m, nullptr, st, weights_v7_repacked);
+            launch_kda_fa_fb_step(fa_out, fa_fp8, fa_sc, L.w_fb, L.s_fb, fb_out, d_state, max_m, st, weights_v7_repacked);
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_KDA_DENSE); e_cur = e_nxt; }
 
             __nv_bfloat16* ch = conv_hist[kda_idx];
@@ -437,21 +464,32 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
             check_attn_projection(norm_fp8, norm_sc, mla_in_segs, n_in, d_state, max_m, st);
 #endif
+            __nv_bfloat16* tkv  = tree_mla ? pool.d_stage_mla : nullptr;
+            __nv_bfloat16* tdsa = tree_mla ? pool.d_stage_dsa : nullptr;
+#if KIMI_STATIC_ROW_FUSE
+            const bool has_dsa_k = (L.w_idx_wk != nullptr && L.idx_knorm_w != nullptr && L.idx_knorm_b != nullptr);
+            launch_mla_post_in_norms_fused(
+                mla_qa_out, L.q_norm, mla_qr_fp8, mla_qr_sc,
+                mla_kva_out, L.kv_norm, pool.d_mla_pages, tkv,
+                has_dsa_k ? dsa_k_out : nullptr, L.idx_knorm_w, L.idx_knorm_b, pool.d_dsa_pages, tdsa,
+                0u, kv_cap, d_state, max_m, st);
+#else
             launch_rms_norm_quant(mla_qa_out, L.q_norm, nullptr, mla_qr_fp8, mla_qr_sc, 1536u, d_state, max_m, st);
+#endif
             Fp8Seg qb_seg = {L.w_qb, L.s_qb, mla_qb_out, 3072u};
             launch_mxfp8_gemv_multi(mla_qr_fp8, mla_qr_sc, &qb_seg, 1u, 1536u, d_state, max_m, nullptr, st, weights_v7_repacked);
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_MLA_DENSE); e_cur = e_nxt; }
 
             launch_mla_absorb_q(mla_qb_out, L.kv_b_bf16, mla_q_nope, mla_q_rope, d_state, max_m, st, L.wuk_stride_rows);
 
-            __nv_bfloat16* tkv  = tree_mla ? pool.d_stage_mla : nullptr;
-            __nv_bfloat16* tdsa = tree_mla ? pool.d_stage_dsa : nullptr;
+#if !KIMI_STATIC_ROW_FUSE
             launch_mla_kv_norm_append(mla_kva_out, L.kv_norm, pool.d_mla_pages, 0u, kv_cap,
                                       d_state, max_m, st, tkv);
             if (L.w_idx_wk && L.idx_knorm_w && L.idx_knorm_b) {
                 launch_dsa_k_norm_append(dsa_k_out, L.idx_knorm_w, L.idx_knorm_b, pool.d_dsa_pages,
                                          0u, kv_cap, d_state, max_m, st, tdsa);
             }
+#endif
 #if defined(KIMI_TURBO_MLA_TC) && KIMI_TURBO_MLA_TC
             if (turbo_mla_tc()) {
                 launch_mla_dsa_decode_tc(mla_q_nope, mla_q_rope, pool.d_mla_pages, qkvg_out,
@@ -994,12 +1032,8 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
         for (uint32_t b = 0; b < ap_attn.num_cands; b++) ap_attn.cands[b] = attn_bank[b];
-        if (writes && bank_cnt < KIMI_MAX_BANK) {
-            bank_cnt++;
-            cudaMemsetAsync(attn_bank[bank_cnt], 0, uint64_t(M) * KIMI_HIDDEN * 2ull, st);
-        }
-        launch_attn_res_norm(ap_attn, L.attn_res_norm, L.attn_res_proj, L.input_ln,
-                             norm_bf16, norm_fp8, norm_sc, d_state, M, st);
+        __nv_bfloat16* zero_dst = (writes && bank_cnt < KIMI_MAX_BANK) ? attn_bank[++bank_cnt] : nullptr;
+        launch_attn_res_norm_with_bank_zero(ap_attn, L, norm_bf16, norm_fp8, norm_sc, zero_dst, d_state, M, st);
         stages.cut(ProfileAcc::B_ATTN_RES);
         __nv_bfloat16* prefix_ptr = attn_bank[bank_cnt];
 
@@ -1016,9 +1050,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
             check_attn_projection(norm_fp8, norm_sc, segs, 6u, d_state, M, st);
 #endif
-            launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, M, 128u, d_state, st);
-            Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
-            launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, M, nullptr, st, weights_v7_repacked);
+            launch_kda_fa_fb_step(fa_out, fa_fp8, fa_sc, L.w_fb, L.s_fb, fb_out, d_state, M, st, weights_v7_repacked);
 
             stages.cut(ProfileAcc::B_KDA_DENSE);
             __nv_bfloat16* ch = conv_hist[kda_idx];

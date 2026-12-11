@@ -7,7 +7,8 @@ described in [internals.md](internals.md#default-build-switches)); every other o
 This file lists where each switch is agreed between the six ranks.
 
 `v1.5.2` turns on by default: `KIMI_L2_PF_WIDE`, `KIMI_WIDE_DECODE_FAST`, `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`,
-`KIMI_PREFILL_KDA_L2`, `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX`, and moves the
+`KIMI_PREFILL_KDA_L2`, `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` and
+`KIMI_STATIC_ROW_FUSE` (its chains 2 and 3; chain 1 is the separate `KIMI_STATIC_ROW_FUSE_FB`, default 0), and moves the
 MLA mirror window to 2304–16384 (`KIMI_MLA_MIRROR_FIRST_TOKENS=2304`). The run-time options `--kv-admission-cap` and
 `--incremental-tokenize` stay off.
 
@@ -19,9 +20,9 @@ prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layo
 `0x80295202`. The fingerprint differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default
 build use) by exactly `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4) and `KIMI_PARTIAL_TIP_CACHE` (`switch_flags`
 bit 12), so a `v1.5.2` default build does not read NVMe entries written by `v1.5.0` or `v1.5.1`; `--turbo` keys
-entries of its own as before. (`v1.5.1` default build: wire crc `0xac174627`.) Columns: **compiled** bits are set whenever the switch is built in;
-**effective** bits only when it acts (for example with `--turbo`); **NVMe** says whether the bit changes the
-fingerprint (yes = stored KV / KDA state differs).
+entries of its own as before. (`v1.5.1` default build: wire crc `0xac174627`.) Columns: **compiled** bits are set
+whenever the switch is built in; **effective** bits only when it acts (for example with `--turbo`); **NVMe** says
+whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 
 | Word (offset) | Bits | Switch | Kind | NVMe |
 |---|---|---|---|---|
@@ -66,16 +67,17 @@ Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DE
 `KIMI_PREFILL_KDA_SMEM_OPT`, `KIMI_C1_RESIDUAL_FUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_PREFILL_GROUP_PARALLEL`,
 `KIMI_PREFILL_DOWN_LOCAL_AGG`, `KIMI_PREFILL_DOWN_OWNER_ROWS`, `KIMI_PREFILL_SUPERCHUNK`, `KIMI_PREFILL_KDA_L2`,
 `KIMI_W6A8_REG80`, `KIMI_L2_PF_WIDE` (default on since v1.5.2: decode collective wait warps prefetch the next
-attention weights, `KIMI_L2_PF_BYTES` window), `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
+attention weights, `KIMI_L2_PF_BYTES` window), `KIMI_STATIC_ROW_FUSE` and `KIMI_STATIC_ROW_FUSE_FB` (v1.5.2, fused
+decode row-wise kernels), `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
 
 Readiness vote (one byte, AND over ranks, `src/engine_api.cu`): bit 0 ready; 1 / 2 `KIMI_DSA_GLOBAL_THRESHOLD`
 (+ `_CHECK`); 3 / 4 `KIMI_LONGCTX_CTRL_SLIM` (+ `_CHECK`); 5 / 6 / 7 `KIMI_DSA_PERSIST_BOUNDS` pool (+ `_CHECK`,
 + `KIMI_DSA_ADAPTIVE_STAGE2`). A failed reservation clears the whole byte.
 
-A window other than 8192–16384 (so also the default one) requests a RAM-plan vote through the second rail’s unused self-QP in the bootstrap
-hello. All ranks must support that vote and pass it before scheduler allocation and digest exchange. On these
-boots the final readiness vote includes a second byte for outstanding prefill workspace headroom. A shortfall on
-any rank clears both bytes.
+A mirror window other than 8192–16384 (so also the default one) requests a RAM-plan vote through the second rail’s
+unused self-QP in the bootstrap hello. All ranks must support that vote and pass it before scheduler allocation and
+digest exchange. On these boots the final readiness vote includes a second byte for outstanding prefill workspace
+headroom. A shortfall on any rank clears both bytes.
 
 Startup records exchanged after the digest: `KIMISP01` short prior (`KIMI_IRLS_SHORT_PRIOR`), depth-2 sibling
 thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`).
@@ -125,3 +127,5 @@ DSA bounds, 21 KDA L2, 22 packed prefill, 23 alpha on weights, 24 DSA global thr
 `--longctx-ctrl`, `--mla-mirror`, `--rank-partial-lse`, `--profile`, `--tip-window`. `test_sched_v7`: `--head-demote`,
 `--partial-tip`, `--cold-prefix`, `--kv-admission`, `--near-tail-ckpt`. `test_dspark_tree`: `--batch-trim`,
 `--tip-window`. `test_wide_single_read`: `--c1-residual`, `--pipeline`, `--pipeline-eager`, `--unit`.
+`test_z2b_engine_wire --l2-prefetch` and `build/host/test_l2_prefetch` (`KIMI_L2_PF_WIDE`);
+`build/test_static_row_fusion_ab` (`KIMI_STATIC_ROW_FUSE` chains 1..3, any build).

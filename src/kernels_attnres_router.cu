@@ -36,6 +36,18 @@ __device__ __forceinline__ uint32_t pack_e4m3x4(
     return uint32_t(p01) | (uint32_t(p23) << 16u);
 }
 
+__device__ __forceinline__ void ar_zero_bank_rows(
+    __nv_bfloat16* __restrict__ dst_base, uint32_t zero_rows, uint32_t r0, uint32_t r_step,
+    uint32_t idx0, uint32_t idx1)
+{
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    for (uint32_t row = r0; row < zero_rows; row += r_step) {
+        __nv_bfloat16* dst = dst_base + uint64_t(row) * KIMI_HIDDEN;
+        *reinterpret_cast<uint4*>(dst + idx0) = z4;
+        *reinterpret_cast<uint4*>(dst + idx1) = z4;
+    }
+}
+
 __global__ __launch_bounds__(AR_THREADS, 2)
 void kimi_attn_res_norm_kernel(
     const __nv_bfloat16* __restrict__ c0,
@@ -55,10 +67,13 @@ void kimi_attn_res_norm_kernel(
     uint8_t* __restrict__ out_fp8,
     uint8_t* __restrict__ out_fp8_scales,
     const KimiStepState* __restrict__ d_state,
-    uint32_t explicit_m)
+    uint32_t explicit_m,
+    __nv_bfloat16* __restrict__ zero_bank_dst,
+    uint32_t zero_rows)
 {
     uint32_t m = d_state ? d_state->active_rows : explicit_m;
-    if (blockIdx.x >= m) return;
+    const bool do_zero = (zero_bank_dst != nullptr && blockIdx.x < zero_rows);
+    if (blockIdx.x >= m && !do_zero) return;
 
     uint32_t tid  = threadIdx.x;
     uint32_t warp = tid >> 5u;
@@ -72,40 +87,44 @@ void kimi_attn_res_norm_kernel(
     __shared__ alignas(16) float sm_red_dot[KIMI_MAX_BANK + 1][AR_WARPS];
     __shared__ alignas(16) float sm_probs[KIMI_MAX_BANK + 1];
 
-    if (tid == 0u) {
-        sm_cands[0] = c0; sm_cands[1] = c1; sm_cands[2] = c2;
-        sm_cands[3] = c3; sm_cands[4] = c4; sm_cands[5] = c5;
-        sm_cands[6] = c6; sm_cands[7] = c7; sm_cands[8] = c8;
-    }
-
-    // Preload out_norm and (res_norm * res_proj) ONCE per CTA with coalesced 16B uint4 loads!
-#pragma unroll
-    for (uint32_t s = 0u; s < 2u; s++) {
-        uint32_t idx = (s * AR_THREADS + tid) * 8u;
-        uint4 ow4 = *reinterpret_cast<const uint4*>(out_norm + idx);
-        *reinterpret_cast<uint4*>(sm_on + idx) = ow4;
-        if (n > 1u) {
-            uint4 rn4 = *reinterpret_cast<const uint4*>(res_norm + idx);
-            uint4 rp4 = *reinterpret_cast<const uint4*>(res_proj + idx);
-            const __nv_bfloat162* rn2 = reinterpret_cast<const __nv_bfloat162*>(&rn4);
-            const __nv_bfloat162* rp2 = reinterpret_cast<const __nv_bfloat162*>(&rp4);
-            float4 gp_lo = make_float4(
-                __bfloat162float(rn2[0].x) * __bfloat162float(rp2[0].x),
-                __bfloat162float(rn2[0].y) * __bfloat162float(rp2[0].y),
-                __bfloat162float(rn2[1].x) * __bfloat162float(rp2[1].x),
-                __bfloat162float(rn2[1].y) * __bfloat162float(rp2[1].y));
-            float4 gp_hi = make_float4(
-                __bfloat162float(rn2[2].x) * __bfloat162float(rp2[2].x),
-                __bfloat162float(rn2[2].y) * __bfloat162float(rp2[2].y),
-                __bfloat162float(rn2[3].x) * __bfloat162float(rp2[3].x),
-                __bfloat162float(rn2[3].y) * __bfloat162float(rp2[3].y));
-            *reinterpret_cast<float4*>(sm_gp + idx)      = gp_lo;
-            *reinterpret_cast<float4*>(sm_gp + idx + 4u) = gp_hi;
+    if (blockIdx.x < m) {
+        if (tid == 0u) {
+            sm_cands[0] = c0; sm_cands[1] = c1; sm_cands[2] = c2;
+            sm_cands[3] = c3; sm_cands[4] = c4; sm_cands[5] = c5;
+            sm_cands[6] = c6; sm_cands[7] = c7; sm_cands[8] = c8;
         }
+
+        // Preload out_norm and (res_norm * res_proj) ONCE per CTA with coalesced 16B uint4 loads!
+#pragma unroll
+        for (uint32_t s = 0u; s < 2u; s++) {
+            uint32_t idx = (s * AR_THREADS + tid) * 8u;
+            uint4 ow4 = *reinterpret_cast<const uint4*>(out_norm + idx);
+            *reinterpret_cast<uint4*>(sm_on + idx) = ow4;
+            if (n > 1u) {
+                uint4 rn4 = *reinterpret_cast<const uint4*>(res_norm + idx);
+                uint4 rp4 = *reinterpret_cast<const uint4*>(res_proj + idx);
+                const __nv_bfloat162* rn2 = reinterpret_cast<const __nv_bfloat162*>(&rn4);
+                const __nv_bfloat162* rp2 = reinterpret_cast<const __nv_bfloat162*>(&rp4);
+                float4 gp_lo = make_float4(
+                    __bfloat162float(rn2[0].x) * __bfloat162float(rp2[0].x),
+                    __bfloat162float(rn2[0].y) * __bfloat162float(rp2[0].y),
+                    __bfloat162float(rn2[1].x) * __bfloat162float(rp2[1].x),
+                    __bfloat162float(rn2[1].y) * __bfloat162float(rp2[1].y));
+                float4 gp_hi = make_float4(
+                    __bfloat162float(rn2[2].x) * __bfloat162float(rp2[2].x),
+                    __bfloat162float(rn2[2].y) * __bfloat162float(rp2[2].y),
+                    __bfloat162float(rn2[3].x) * __bfloat162float(rp2[3].x),
+                    __bfloat162float(rn2[3].y) * __bfloat162float(rp2[3].y));
+                *reinterpret_cast<float4*>(sm_gp + idx)      = gp_lo;
+                *reinterpret_cast<float4*>(sm_gp + idx + 4u) = gp_hi;
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
     pdl_wait();
+    if (do_zero) ar_zero_bank_rows(zero_bank_dst, zero_rows, blockIdx.x, gridDim.x, tid * 8u, (AR_THREADS + tid) * 8u);
     pdl_launch_dependents();
+    if (blockIdx.x >= m) return;
 
     for (uint32_t row = blockIdx.x; row < m; row += gridDim.x) {
         float mix_lo0 = 0.0f, mix_lo1 = 0.0f, mix_lo2 = 0.0f, mix_lo3 = 0.0f;
@@ -421,11 +440,14 @@ void kimi_attn_res_norm_cluster_kernel(
     uint8_t* __restrict__ out_fp8,
     uint8_t* __restrict__ out_fp8_scales,
     const KimiStepState* __restrict__ d_state,
-    uint32_t explicit_m)
+    uint32_t explicit_m,
+    __nv_bfloat16* __restrict__ zero_bank_dst,
+    uint32_t zero_rows)
 {
     namespace cg = cooperative_groups;
     const uint32_t m = d_state ? d_state->active_rows : explicit_m;
-    if (blockIdx.y >= m) return;  // uniform across the cluster (same blockIdx.y)
+    const bool do_zero = (zero_bank_dst != nullptr && blockIdx.y < zero_rows);
+    if (blockIdx.y >= m && !do_zero) return;  // uniform across the cluster (same blockIdx.y)
     cg::cluster_group cluster = cg::this_cluster();
     const uint32_t n = ptrs.num_cands;
     const uint32_t tid = threadIdx.x, lw = tid >> 5u, lane = tid & 31u;
@@ -440,14 +462,18 @@ void kimi_attn_res_norm_cluster_kernel(
     __shared__ float sm_inv;
 
     float glo[8] = {}, ghi[8] = {}, onlo[8], onhi[8];
-    if (n > 1u) {
-        ar_gp8(res_norm, res_proj, idx0, glo);
-        ar_gp8(res_norm, res_proj, idx1, ghi);
+    if (blockIdx.y < m) {
+        if (n > 1u) {
+            ar_gp8(res_norm, res_proj, idx0, glo);
+            ar_gp8(res_norm, res_proj, idx1, ghi);
+        }
+        ar_unpack8(*reinterpret_cast<const uint4*>(out_norm + idx0), onlo);
+        ar_unpack8(*reinterpret_cast<const uint4*>(out_norm + idx1), onhi);
     }
-    ar_unpack8(*reinterpret_cast<const uint4*>(out_norm + idx0), onlo);
-    ar_unpack8(*reinterpret_cast<const uint4*>(out_norm + idx1), onhi);
     pdl_wait();
+    if (do_zero) ar_zero_bank_rows(zero_bank_dst, zero_rows, blockIdx.y, gridDim.y, idx0, idx1);
     pdl_launch_dependents();
+    if (blockIdx.y >= m) return;
 
     for (uint32_t row = blockIdx.y; row < m; row += gridDim.y) {
         uint4 va[KIMI_MAX_BANK + 1], vb[KIMI_MAX_BANK + 1];
@@ -648,15 +674,25 @@ static cudaError_t ar_launch(
     const KimiStepState* d_state,
     uint32_t explicit_m,
     cudaStream_t stream,
-    AttnResImpl impl)
+    AttnResImpl impl,
+    __nv_bfloat16* zero_bank_dst,
+    uint32_t zero_rows)
 {
+    if (zero_bank_dst != nullptr && zero_rows > 0u &&
+        (reinterpret_cast<uintptr_t>(zero_bank_dst) & 15u) != 0u) {
+        cudaError_t merr = cudaMemsetAsync(zero_bank_dst, 0, uint64_t(zero_rows) * KIMI_HIDDEN * 2ull, stream);
+        if (merr != cudaSuccess) return merr;
+        zero_bank_dst = nullptr;
+        zero_rows = 0u;
+    }
     const uint32_t rows = (explicit_m > 0u) ? explicit_m : KIMI_MAX_DECODE_M;
-    if (impl == AttnResImpl::Auto && rows <= AR_CL_MAX_ROWS) {
+    const uint32_t eff_rows = (zero_bank_dst != nullptr && zero_rows > rows) ? zero_rows : rows;
+    if (impl == AttnResImpl::Auto && eff_rows <= AR_CL_MAX_ROWS) {
         cudaLaunchAttribute attrs[2]{};
         attrs[0] = ar_cluster_attr();
         attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         attrs[1].val.programmaticStreamSerializationAllowed = 1;
-        const cudaLaunchConfig_t occ_cfg = ar_cluster_config(rows, stream, attrs[0]);
+        const cudaLaunchConfig_t occ_cfg = ar_cluster_config(eff_rows, stream, attrs[0]);
         bool supported = false;
         cudaError_t err = ar_cluster_supported(occ_cfg, supported);
         if (err != cudaSuccess) return err;
@@ -665,21 +701,19 @@ static cudaError_t ar_launch(
             cfg.attrs = attrs;
             cfg.numAttrs = 2u;
             err = cudaLaunchKernelEx(&cfg, kimi_attn_res_norm_cluster_kernel, ptrs, res_norm, res_proj, out_norm,
-                                     out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
+                                     out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m, zero_bank_dst, zero_rows);
             if (!ar_cluster_rejected(err)) return err;
             (void)cudaGetLastError();  // cluster could not be scheduled, retry the row on this stream
         }
     }
-    uint32_t grid_m = (explicit_m > 0u)
-        ? ((explicit_m > AR_PREFILL_CTAS) ? AR_PREFILL_CTAS : explicit_m)
-        : KIMI_MAX_DECODE_M;
-    return launch_pdl_if(rows <= KIMI_MAX_DECODE_M, dim3(grid_m), dim3(AR_THREADS), 0u, stream,
+    uint32_t grid_m = (eff_rows > AR_PREFILL_CTAS) ? AR_PREFILL_CTAS : eff_rows;
+    return launch_pdl_if(eff_rows <= KIMI_MAX_DECODE_M, dim3(grid_m), dim3(AR_THREADS), 0u, stream,
                          kimi_attn_res_norm_kernel,
                          ptrs.cands[0], ptrs.cands[1], ptrs.cands[2],
                          ptrs.cands[3], ptrs.cands[4], ptrs.cands[5],
                          ptrs.cands[6], ptrs.cands[7], ptrs.cands[8],
                          ptrs.num_cands, res_norm, res_proj, out_norm,
-                         out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m);
+                         out_bf16, out_fp8, out_fp8_scales, d_state, explicit_m, zero_bank_dst, zero_rows);
 }
 
 cudaError_t launch_attn_res_norm(
@@ -693,10 +727,12 @@ cudaError_t launch_attn_res_norm(
     const KimiStepState* d_state,
     uint32_t explicit_m,
     cudaStream_t stream,
-    AttnResImpl impl)
+    AttnResImpl impl,
+    __nv_bfloat16* zero_bank_dst,
+    uint32_t zero_rows)
 {
     return ar_latch(ar_launch(ptrs, res_norm, res_proj, out_norm, out_bf16, out_fp8, out_fp8_scales,
-                              d_state, explicit_m, stream, impl));
+                              d_state, explicit_m, stream, impl, zero_bank_dst, zero_rows));
 }
 
 // ============================================================================
