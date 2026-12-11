@@ -107,7 +107,11 @@ the same-boot repeat. The cold prefill runs come from both.
 | One-stream step at `16K` / `32K` / `64K` context | `83.9` / `85.3` / `86.6 ms` | **`83.7` / `85.2` / `86.3 ms`** | within `0.3 ms` |
 | `speedbench load`, total tok/s at `1 / 2 / 4 / 8 / 16` streams | `32.2 / 36.4 / 48.0 / 65.2 / 67.7` | **`32.7 / 38.7 / 53.4 / 68.4 / 72.6`** | `+1.6 / +6.3 / +11.3 / +4.9 / +7.2%` |
 | `speedbench load`, median first token at `1 / 2 / 4 / 8 / 16` streams | `0.47 / 1.62 / 1.79 / 3.46 / 11.1 s` | **`0.48 / 1.18 / 1.32 / 2.34 / 3.77 s`** | `+2 / -27 / -26 / -32 / -66%` |
+| `speedbench load`, total tok/s at `1 / 2 / 4 / 8 / 16` streams, `--turbo` | | **`40.9 / 50.3 / 62.2 / 74.9 / 83.0`** | |
+| `speedbench load`, median first token at `1 / 2 / 4 / 8 / 16` streams, `--turbo` | | **`0.49 / 1.03 / 1.14 / 3.37 / 3.51 s`** | |
+| Steady-state decode at `4 / 8 / 16` streams (rotating-prompt probe), `--turbo` | | **`86.5 / 93.7 / 110.2 tok/s`** | |
 | Cold prefill at `32K` (`36,022` prompt tokens) | `907.0 / 907.5 / 908.1 tok/s` | **`917.2 tok/s`** | `+1.0%` |
+| Cold prefill at `32K`, `--turbo` | `921.1 tok/s` | **`936.2 / 937.0 tok/s`** | |
 | RealMark lane 1 (`16` agentic tasks, about `105K` context): score | `940.8` | **`948.2`** | `+0.8%` |
 | RealMark lane 1: decode / wall time / tasks done | `33.9 tok/s` / `492.1 s` / `16/16` | **`34.3 tok/s` / `487.3 s` / `16/16`** | `+1.2%` / `-1.0%` |
 | RealMark lane 1, `--turbo`: score / decode / wall time | `970.9` / `41.1 tok/s` / `473.4 s` | **`972.9` / `41.1 tok/s` / `472.2 s`** | `+0.2%` / `0%` / `-0.2%` |
