@@ -391,6 +391,7 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
     seq.generated_tokens = 0u;
     seq.all_pages_replicated = true;
     seq.sharded_heads = false;
+    seq.images.reset();
     seq.prefix_cached_tokens = 0u;
 #if KIMI_PARTIAL_TIP_CACHE
     seq.tip_derived = false;
@@ -781,6 +782,7 @@ SchedStatus sched_v7_seq_create(
     if (seq.tokens.capacity() < prompt_len && eng->prompt_stage.capacity() >= prompt_len) {
         seq.tokens.swap(eng->prompt_stage);
     }
+    seq.images = eng->acquire_images;
     seq.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     seq.prompt_len = prompt_len;
 #if KIMI_COALESCE_COLD_PREFIX

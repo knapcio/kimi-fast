@@ -11,7 +11,7 @@ all: lib test
 
 lib: libkimi_nvme_cache_v8.a
 
-nvme_cache.o: nvme_cache.cpp kimi_nvme_cache.h ../include/kimi_retained_memory.h
+nvme_cache.o: nvme_cache.cpp kimi_nvme_cache.h ../include/kimi_retained_memory.h ../include/kimi_prefix_images.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 libkimi_nvme_cache_v8.a: nvme_cache.o

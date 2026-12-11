@@ -4,6 +4,7 @@
 # v1.5.2 additions from KIMI_L2_PF_WIDE on, then the v1.6.0 additions from KIMI_REPL_HEAD_DEMOTE on;
 # KIMI_MLA_MIRROR_FIRST_TOKENS is a value, 2304 since v1.5.2, KIMI_MLA_MIRROR_CAPACITY_TOKENS one, 32768 with
 # KIMI_MLA_MIRROR_COMPACT since v1.6.0 and 16384 without it, and KIMI_TURBO_DECODE_DYNK_PCT one, 75 since v1.6.0).
+# KIMI_VISION builds image input in; it serves images only with a vision.kimi pack (include/kimi_vision_switch.h).
 # Each stays overridable with -D<NAME>=0; the defaults themselves live in the switch's own header (docs/internals.md,
 # "Default build switches"; docs/v151-switches.md for the startup agreement). The --turbo switches among them
 # (KIMI_TURBO_*) act only with --turbo.
@@ -18,7 +19,7 @@ KIMI_DEFAULT_ON_SWITCHES := \
 	KIMI_L2_PF_WIDE KIMI_WIDE_DECODE_FAST KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS KIMI_PREFILL_KDA_L2 \
 	KIMI_STATIC_ROW_FUSE \
 	KIMI_REPL_HEAD_DEMOTE KIMI_PARTIAL_TIP_CACHE KIMI_COALESCE_COLD_PREFIX KIMI_PREFILL_DSA_THRESH \
-	KIMI_TURBO_DECODE_DYNK KIMI_TURBO_EDV_SPECIAL_GUARD KIMI_MLA_MIRROR_COMPACT
+	KIMI_TURBO_DECODE_DYNK KIMI_TURBO_EDV_SPECIAL_GUARD KIMI_MLA_MIRROR_COMPACT KIMI_VISION
 
 # Every default-on switch off, with the v1.5.0 estimator (no short-prompt prior, first refit after 100 steps): the
 # v1.5.0 configuration of these switches, for A/B builds. make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'

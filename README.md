@@ -88,7 +88,8 @@ hf download kindlingai/Kimi-K3.1-Pro-exlr8-k1p5 --local-dir ~/models/Kimi-K3.1-P
 hf download firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5 --local-dir ~/models/Kimi-K3.1-Pro-DSpark-exlr8-k1p5
 ```
 
-Build the engine and the server (CUDA with `sm_121a` support, `libibverbs`, Rust 1.88 or newer):
+Build the engine and the server (CUDA with `sm_121a` support and cuBLAS, `libibverbs`, `libpng-dev` for image input, Rust
+1.88 or newer):
 
 ```bash
 make -j$(nproc)

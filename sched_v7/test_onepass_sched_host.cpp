@@ -677,9 +677,67 @@ void test_dynk_tip_limit() {
 
 #endif
 
+void test_image_prefix() {
+    auto e = make_engine(32);
+    CHECK(e);
+    if (!e) return;
+    uint32_t page[kPage];
+    for (uint32_t i = 0; i < kPage; ++i) page[i] = i;
+    uint64_t lo, hi;
+    kimi::sched::prefix_hash_block(page, &lo, &hi);
+    CHECK(lo == 0x3356bb79b5ce1e77ull && hi == 0xd6e575d9ff1e53fcull);
+    auto tokens = make_prompt(900, 17);
+    kimi::prefix::Images images{2, 19, {{450, 580, {7, 11}}, {780, 800, {9, 17}}}};
+    for (uint32_t i = 0; i < images.count; ++i)
+        std::fill(tokens.begin() + images.spans[i].begin, tokens.begin() + images.spans[i].end, 163605);
+    uint32_t sid = SCHED_INVALID_SEQ;
+    auto start = [&](uint32_t len, uint32_t expected, const kimi::prefix::Images* input) {
+        sched_v7_set_acquire_images(e.get(), input ? std::make_shared<const kimi::prefix::Images>(*input) : nullptr);
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), len, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        sched_v7_set_acquire_images(e.get(), nullptr);
+        CHECK(pm.matched_tokens == expected);
+    };
+    auto cancel = [&] {
+        CHECK(sched_v7_seq_release(e.get(), sid, nullptr) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    };
+    start(840, 0, &images);
+    CHECK(chunk_step(e.get(), sid, 0, 256) && chunk_step(e.get(), sid, 256, 256));
+    cancel(); // page 2 is complete but its checkpoint ends inside image 1
+    start(840, 256, &images);
+    cancel();
+    // Start from an empty tree: a partial tip must own the same physical pages as its ancestors.
+    sched_v7_prefix_cache_evict_lru(e.get(), UINT64_MAX);
+    start(840, 0, &images);
+    CHECK(chunk_step(e.get(), sid, 0, 256) && chunk_step(e.get(), sid, 256, 256) && chunk_step(e.get(), sid, 512, 256));
+    CHECK(chunk_step(e.get(), sid, 768, 72));
+#if KIMI_PARTIAL_TIP_CACHE
+    CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+    sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    start(900, 840, &images);
+#else
+    cancel();
+    start(900, 768, &images);
+#endif
+    cancel();
+    ++images.spans[1].hash[1];
+    start(900, 768, &images);
+    cancel();
+    ++images.spans[0].hash[0];
+    start(900, 256, &images);
+    cancel();
+    start(900, 256, nullptr);
+    cancel();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--image-prefix") == 0) {
+        test_image_prefix();
+        return g_failures ? 1 : 0;
+    }
     // --dynk-tip: only the --turbo dynamic-experts tip limit (sched_v7/Makefile test_dynk_tip_cpu, host stubs).
     if (argc == 2 && std::strcmp(argv[1], "--dynk-tip") == 0) {
 #if KIMI_PARTIAL_TIP_CACHE && KIMI_TURBO_PREFILL_DYNK

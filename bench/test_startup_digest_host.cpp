@@ -152,7 +152,8 @@ StartupDigest all_off_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild:
 StartupDigest default_build_digest() {
     StartupDigest d = all_off_build_digest();
     d.switch_flags |= kimi::kStartupSwitchMlaMirror;                // KIMI_MLA_LOCAL_MIRROR (wire only)
-    d.switch_flags |= kimi::kStartupSwitchMlaMirrorCompact;
+    d.switch_flags |= kimi::kStartupSwitchMlaMirrorCompact;        // KIMI_MLA_MIRROR_COMPACT (wire only, v1.6.0)
+    d.switch_flags |= kimi::kStartupSwitchVision;                  // KIMI_VISION image protocol (wire only, v1.6.0)
     d.mla_mirror_window = kimi::startup_digest_mirror_window(2304u, 32768u);  // its default window (wire only)
     d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;        // KIMI_WIDE_DECODE_FAST (fingerprint)
     d.switch_flags |= kimi::startup_router_row_flags(true, false);  // KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS (wire only)
@@ -216,7 +217,7 @@ constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint i
 // all-off ones except word 12 (KIMI_PARTIAL_TIP_CACHE) and word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST).
 // v1.5.2's default build had wire crc 0x5f09149c and fingerprint crc 0x44986f72 (word 19 only); v1.5.1's had wire crc
 // 0xac174627 and the all-off fingerprint.
-constexpr uint32_t kDefaultWireCrc = 0x64d594ddu;
+constexpr uint32_t kDefaultWireCrc = 0x5384fe73u;
 constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
     0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
@@ -586,6 +587,7 @@ void test_fingerprint_invariance() {
         {"decode pipeline", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchDecodePipeline; }},
         {"decode L2 prefetch check", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchL2PrefetchCheck; }},
         {"decode pipeline check", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchDecodePipelineCheck; }},
+        {"vision image acquire", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchVision; }},
         {"packed prefill on", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchPackedPrefill; }},
         {"remote KV cache off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigRemoteKvCache; }},
         {"remote KV cache check", [](StartupDigest& d) {

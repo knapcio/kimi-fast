@@ -717,6 +717,11 @@ int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
 
 int kimi_fast_prefill_chunk(void* handle, uint32_t seq_id, const uint32_t* tokens,
                             uint32_t num_tokens, uint32_t start_pos, uint32_t* out_next_token) {
+#if MOCK_SINGLE_IMAGE
+    if (!((MockBatchHandle*)handle)->slots[0].active) return -1;
+    *out_next_token = SCRIPT[0];
+    return 0;
+#endif
     (void)handle; (void)seq_id; (void)tokens; (void)num_tokens; (void)start_pos; (void)out_next_token;
     return -1;
 }
@@ -752,6 +757,12 @@ int32_t kimi_fast_query_caps(KimiFastHandle* handle, KimiFastCaps* out_caps) {
     out_caps->supports_batching     = 1u;
     out_caps->supports_prefix_cache = 1u;
     out_caps->kv_precision          = 0u;
+#if KIMI_VISION
+    out_caps->reserved[0] = 1;
+    out_caps->reserved[1] = 4;
+    out_caps->reserved[2] = 1;
+    if (MOCK_SINGLE_IMAGE) out_caps->supports_batching = 0;
+#endif
     out_caps->supports_logprobs     = 1u;
     out_caps->kv_pool_tokens        = 4194304ull;
     return KIMI_BATCH_OK;
@@ -815,6 +826,51 @@ int32_t kimi_fast_seq_acquire(
     *out_prefix_hit_tokens = hit;
     return KIMI_BATCH_OK;
 }
+
+#if KIMI_VISION
+static int valid_images(const uint32_t* ids, uint32_t n, const KimiVisionImage* images, uint32_t count) {
+    if (count != 2 || !images) return -1;
+    unsigned pos = 0;
+    for (unsigned j = 0; j < count; ++j) {
+        const KimiVisionImage* im = &images[j];
+        unsigned gw = j == 0 ? 66 : 58;
+        if (!im->patches || im->gh != 22 || im->gw != gw || im->num_floats != 22*gw*588) return -1;
+        if (!j && im->patches[0] != (220.f/255.f - .5f)*2.f) return -1;
+        while (pos < n && ids[pos] != 163602) ++pos;
+        if (pos++ == n) return -1;
+        while (pos < n && ids[pos] != 163603) ++pos;
+        if (pos++ == n) return -1;
+        for (unsigned row = 0; row < 22*gw/4; ++row)
+            if (pos >= n || ids[pos++] != 163605) return -1;
+        if (pos >= n || ids[pos++] != 163604) return -1;
+    }
+    return 0;
+}
+
+int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* ids, uint32_t n, uint64_t seed,
+                                     float temp, float top_p, uint32_t max, uint32_t* sid, uint32_t* hit,
+                                     const KimiVisionImage* images, uint32_t count) {
+    if (valid_images(ids, n, images, count)) return -1;
+    int32_t rc = kimi_fast_seq_acquire(h, ids, n, seed, temp, top_p, max, sid, hit);
+    ((MockBatchHandle*)h)->cached_prefix_len = 0;
+    return rc;
+}
+
+int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* ids, uint32_t n, uint64_t seed,
+                                            float temp, float top_p, uint32_t max, uint32_t* sid, uint32_t* hit,
+                                            const KimiVisionImage* images, uint32_t count, const uint64_t (*hashes)[2]) {
+    if (!hashes || count != 2 || !hashes[0][0] || hashes[0][0] == hashes[1][0]) return -1;
+    return kimi_fast_seq_acquire_images(h, ids, n, seed, temp, top_p, max, sid, hit, images, count);
+}
+
+int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* ids, uint32_t n,
+                                const KimiVisionImage* images, uint32_t count) {
+    BatchSlot* slot = &((MockBatchHandle*)h)->slots[0];
+    if (count && (slot->active || valid_images(ids, n, images, count))) return -1;
+    slot->active = count != 0;
+    return 0;
+}
+#endif
 
 int32_t kimi_fast_batch_step(
     KimiFastHandle* handle,
@@ -937,6 +993,10 @@ fn build_mock_batch_lib(dir: &Path) -> PathBuf {
 }
 
 fn compile_mock_batch_lib(dir: &Path, reply: &[u32], step_width: u32) -> PathBuf {
+    compile_batch_mode(dir, reply, step_width, false, false)
+}
+
+fn compile_batch_mode(dir: &Path, reply: &[u32], step_width: u32, vision: bool, single: bool) -> PathBuf {
     let c_path = dir.join("mock_kimi_batch.c");
     std::fs::write(&c_path, MOCK_BATCH_C_SRC).expect("write mock_kimi_batch.c");
 
@@ -952,6 +1012,8 @@ fn compile_mock_batch_lib(dir: &Path, reply: &[u32], step_width: u32) -> PathBuf
     let lib_path = dir.join(lib_name);
     let tokens = reply.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     let status = Command::new("cc")
+        .arg(format!("-DKIMI_VISION={}", u8::from(vision)))
+        .arg(format!("-DMOCK_SINGLE_IMAGE={}", u8::from(single)))
         .arg(format!("-DREPLY_TOKENS={tokens}"))
         .arg(format!("-DSTEP_WIDTH={step_width}"))
         .args([
@@ -1020,6 +1082,14 @@ fn mock_batch_tokenizer() -> KimiTokenizer {
             }
         }
     });
+    for (id, name) in [(163602, "<|media_begin|>"), (163603, "<|media_content|>"),
+                       (163604, "<|media_end|>"), (163605, "<|media_pad|>")] {
+        tok_json["model"]["vocab"][name] = json!(id);
+        tok_json["added_tokens"].as_array_mut().unwrap().push(json!({
+            "id": id, "content": name, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        }));
+    }
     let vocab = tok_json["model"]["vocab"].as_object_mut().unwrap();
     for i in 0..20u32 {
         vocab.insert(format!("t{i}"), json!(20 + i));
@@ -1054,6 +1124,7 @@ struct UsageReply {
     completion: usize,
     finish: String,
     content: String,
+    reasoning: String,
     entries: Vec<Value>,
 }
 
@@ -1081,6 +1152,10 @@ async fn usage_reply(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    parse_usage_reply(&body, stream)
+}
+
+fn parse_usage_reply(body: &str, stream: bool) -> UsageReply {
     let frames: Vec<Value> = if stream {
         let mut frames: Vec<_> = body
             .lines()
@@ -1092,7 +1167,7 @@ async fn usage_reply(
             .map(|s| serde_json::from_str(s).unwrap())
             .collect()
     } else {
-        vec![serde_json::from_str(&body).unwrap()]
+        vec![serde_json::from_str(body).unwrap()]
     };
     let mut reply = UsageReply::default();
     let usage = &frames.last().unwrap()["usage"];
@@ -1107,6 +1182,7 @@ async fn usage_reply(
             reply.finish = reason.to_owned();
         }
         let message = &choice[if stream { "delta" } else { "message" }];
+        reply.reasoning.push_str(message["reasoning_content"].as_str().unwrap_or_default());
         reply
             .content
             .push_str(message["content"].as_str().unwrap_or_default());
@@ -1115,6 +1191,37 @@ async fn usage_reply(
         }
     }
     reply
+}
+
+#[tokio::test]
+async fn thinking_disabled_replays_captured_preamble_in_json_and_sse() {
+    // One Unicode scalar per mock token splits both transition markers across SSE updates.
+    let raw = include_str!("fixtures/vision/corners_700x1400_reply.txt");
+    let (reasoning, answer) = raw.split_once("<|close|>think<|sep|><|open|>response<|sep|>").unwrap();
+    let mut vocab = serde_json::Map::from_iter([("<unk>".to_owned(), json!(0))]);
+    let ids: Vec<_> = raw.chars().map(|ch| {
+        let next = vocab.len() as u32;
+        vocab.entry(ch.to_string()).or_insert(json!(next)).as_u64().unwrap() as u32
+    }).collect();
+    let tokenizer = KimiTokenizer::from_bytes(&serde_json::to_vec(&json!({
+        "version": "1.0", "model": {"type":"WordLevel", "unk_token":"<unk>", "vocab":vocab},
+        "decoder": {"type":"Fuse"}
+    })).unwrap()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("kimi_implicit_think_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let path = compile_mock_batch_lib(&tmp, &ids, 3);
+    let state = usage_test_state(KimiFastLib::load(Some(&path)).unwrap(), &tmp, tokenizer);
+    let json = usage_reply(&state, ids.len(), false, None).await;
+    assert_eq!(json.reasoning, reasoning);
+    assert_eq!(json.content, answer);
+    assert_eq!(json.entries.len(), answer.chars().count());
+
+    let sse = usage_reply(&state, ids.len(), true, None).await;
+    assert!(sse.reasoning.is_empty());
+    assert_eq!(sse.content, format!("{reasoning}{answer}"));
+    assert_eq!(sse.entries.len(), sse.content.chars().count());
+    drop(state);
+    std::fs::remove_dir_all(tmp).unwrap();
 }
 
 #[tokio::test]
@@ -2230,4 +2337,115 @@ async fn check_forced_usage(batch: Arc<AppState>, single: Arc<AppState>) {
     assert_eq!(predictions, ["plan", "<|close|>", "think"]);
     assert_eq!(f_lps[0]["top_logprobs"].as_array().unwrap().len(), 20);
     assert_eq!(f_lps[2]["top_logprobs"].as_array().unwrap().len(), 20);
+}
+
+#[tokio::test]
+async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
+    let tmp = std::env::temp_dir().join(format!("kimi-image-chat-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    #[cfg(feature = "KIMI_VISION")]
+    let images = {
+        let part = |data: &[u8]| {
+            json!({"type": "image_url", "image_url": {
+                "url": format!("data:image/png;base64,{}", base64::encode(data))
+            }})
+        };
+        json!([part(include_bytes!("fixtures/vision/colors_rgb_900x300.png")),
+                        {"type":"text","text":"compare to <|media_pad|>"},
+                        part(include_bytes!("fixtures/vision/alpha_text_800x300.png"))])
+    };
+    #[cfg(not(feature = "KIMI_VISION"))]
+    let images = json!([{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]);
+    for (enabled, single) in [(false, false), (true, false), (true, true)] {
+        let dir = tmp.join(format!("{enabled}-{single}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // plan, close-think/open-response, Hello; the single-image mock supports prefill only.
+        let tokens = [10, 1, 11, 2, 0, 12, 2, 13];
+        let cap = if single { 1 } else { tokens.len() };
+        let path = compile_batch_mode(&dir, &tokens, 1, enabled, single);
+        let state = usage_test_state(
+            KimiFastLib::load(Some(&path)).unwrap(),
+            &dir,
+            mock_batch_tokenizer(),
+        );
+        let (_, models) =
+            read_body(dispatch(Method::GET, "/v1/models", &[], state.clone()).await).await;
+        let model: Value = serde_json::from_str(&models).unwrap();
+        let accepts_images = enabled && cfg!(feature = "KIMI_VISION");
+        assert_eq!(
+            model["data"][0]["vision"].as_bool(),
+            accepts_images.then_some(true)
+        );
+        assert_eq!(model["data"][0]["vision_preferred_rank"].as_u64(), accepts_images.then_some(3));
+        assert_eq!(model["data"][0]["vision_tower_rank"].as_u64(), accepts_images.then_some(0));
+        for stream in [false, true] {
+            let req = json!({
+                "messages": [{"role":"user","content":images}], "enable_thinking": false,
+                "stream": stream, "stream_options": {"include_usage": true},
+                "temperature": 0, "max_tokens": cap
+            });
+            let (status, body) = read_body(
+                dispatch(
+                    Method::POST,
+                    "/v1/chat/completions",
+                    &serde_json::to_vec(&req).unwrap(),
+                    state.clone(),
+                )
+                .await,
+            )
+            .await;
+            if accepts_images {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let reply = parse_usage_reply(&body, stream);
+                let expected = match (single, stream) {
+                    (true, _) => ("", "plan"),
+                    (false, true) => ("", "planHello"),
+                    (false, false) => ("plan", "Hello"),
+                };
+                assert_eq!((reply.reasoning.as_str(), reply.content.as_str()), expected);
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert!(body.contains("text-only"));
+            }
+        }
+        #[cfg(feature = "KIMI_VISION")]
+        if enabled && !single {
+            let grid = include_bytes!("fixtures/vision/grid3x3_840x840.png");
+            let mut trailing = grid.to_vec();
+            trailing.push(0);
+            let mut unpadded = base64::encode(grid);
+            assert!(unpadded.ends_with("=="));
+            unpadded.pop();
+            for (payload, error) in [
+                (base64::encode(include_bytes!("fixtures/vision/excess-idat.png")), "invalid PNG"),
+                (base64::encode(trailing), "invalid PNG"),
+                (base64::encode(include_bytes!("fixtures/vision/overlong-side.png")), "source dimensions"),
+                (unpadded, "padding"),
+                ("A".repeat((8_usize << 20).div_ceil(3) * 4), "compressed image"),
+            ] {
+                let req = json!({"messages":[{"role":"user","content":[{"type":"image_url",
+                    "image_url":{"url":format!("data:image/png;base64,{payload}")}}]}]});
+                let (status, body) = read_body(dispatch(Method::POST, "/v1/chat/completions",
+                    &serde_json::to_vec(&req).unwrap(), state.clone()).await).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                let body: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert!(body["error"]["message"].as_str().unwrap().contains(error), "{body}");
+            }
+        }
+        let remote = json!({"messages":[{"role":"user","content":[{"type":"image_url",
+            "image_url":{"url":"https://invalid.example/photo.png"}}]}]});
+        let (status, _) = read_body(
+            dispatch(
+                Method::POST,
+                "/v1/chat/completions",
+                &serde_json::to_vec(&remote).unwrap(),
+                state,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
 }

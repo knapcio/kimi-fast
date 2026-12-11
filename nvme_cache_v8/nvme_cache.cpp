@@ -61,12 +61,7 @@ static inline uint64_t now_unix() {
             std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
-static inline uint64_t mix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
+using kimi::prefix::mix64;
 
 struct KeyHash {
     size_t operator()(const NvmeBlockKey& k) const noexcept {
@@ -541,14 +536,15 @@ NvmeBlockKey nvme_cache_chain_key(
     uint64_t env_fingerprint,
     uint64_t namespace_hash)
 {
+    return nvme_cache_image_chain_key(parent_key, tokens_256, env_fingerprint, namespace_hash, nullptr, 0);
+}
+
+NvmeBlockKey nvme_cache_image_chain_key(NvmeBlockKey parent_key, const uint32_t* tokens_256,
+    uint64_t env_fingerprint, uint64_t namespace_hash, const kimi::prefix::Images* images, uint32_t begin) {
     uint64_t h0 = mix64(0x243F6A8885A308D3ull ^ parent_key.lo ^ env_fingerprint);
     uint64_t h1 = mix64(0x13198A2E03707344ull ^ parent_key.hi ^ namespace_hash);
     if (tokens_256) {
-        for (uint32_t i = 0u; i < KBLK_TOKENS; i++) {
-            uint64_t v = uint64_t(tokens_256[i]) + (uint64_t(i) << 32u);
-            h0 = mix64(h0 ^ v);
-            h1 = mix64(h1 ^ (v * 0x9E3779B97F4A7C15ull));
-        }
+        kimi::prefix::mix_page(tokens_256, begin, KBLK_TOKENS, {images, begin, begin + KBLK_TOKENS}, h0, h1);
     }
     // Never return all-zero key (reserved for root sentinel)
     if (h0 == 0ull && h1 == 0ull) h0 = 1ull;
@@ -605,6 +601,13 @@ uint32_t nvme_cache_probe_prefix(
     uint8_t* out_has_kda,
     uint32_t max_out_blocks)
 {
+    return nvme_cache_probe_image_prefix(h, prompt_tokens, prompt_len, namespace_hash, out_total_blocks,
+                                         out_has_kda, max_out_blocks, nullptr);
+}
+
+uint32_t nvme_cache_probe_image_prefix(NvmeCacheHandle* h, const uint32_t* prompt_tokens, uint32_t prompt_len,
+    uint64_t namespace_hash, uint32_t* out_total_blocks, uint8_t* out_has_kda, uint32_t max_out_blocks,
+    const kimi::prefix::Images* images) {
     if (out_total_blocks) *out_total_blocks = 0u;
     if (!h || !prompt_tokens || prompt_len <= KBLK_TOKENS) return 0u;
 
@@ -616,16 +619,18 @@ uint32_t nvme_cache_probe_prefix(
 
     std::lock_guard<std::mutex> lk(h->mu);
     for (uint32_t b = 0u; b < max_blocks; b++) {
-        NvmeBlockKey k = nvme_cache_chain_key(
-            cur_parent, prompt_tokens + size_t(b) * KBLK_TOKENS, h->env_fingerprint, namespace_hash);
+        const uint32_t begin = b * KBLK_TOKENS;
+        NvmeBlockKey k = nvme_cache_image_chain_key(cur_parent, prompt_tokens + begin, h->env_fingerprint,
+                                                    namespace_hash, images, begin);
         auto it = h->index.find(k);
         if (it == h->index.end()) break;
         if (it->second.namespace_hash != namespace_hash || h->is_expired(it->second, now_s)) break;
         matched = b + 1u;
+        const bool resumable = it->second.has_kda && kimi::prefix::valid_boundary(images, begin + KBLK_TOKENS);
         if (out_has_kda && b < max_out_blocks) {
-            out_has_kda[b] = it->second.has_kda ? 1u : 0u;
+            out_has_kda[b] = resumable;
         }
-        if (it->second.has_kda) {
+        if (resumable) {
             deepest_kda_blocks = b + 1u;
         }
         cur_parent = k;

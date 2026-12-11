@@ -1,5 +1,6 @@
 #pragma once
 #include "../include/kimi_prefill_dynk.h"
+#include "../include/kimi_vision_switch.h"
 #include "mla_local_mirror.h"
 #include "../comm_v5/kimi_comm_v5.h"
 #include <cstdint>
@@ -15,6 +16,9 @@ enum CtrlOp : uint32_t {
     CTRL_BATCH_STEP         = 7u,
     CTRL_BATCH_RELEASE      = 8u,
     CTRL_SET_LOGPROBS       = 9u,
+#if KIMI_VISION
+    CTRL_SINGLE_VISION      = 12u,
+#endif
     CTRL_BATCH_SET_LOGPROBS = 10u,
 #if KIMI_TURBO_PREFILL_DYNK
     CTRL_PREFILL_REMAINING  = 11u,  // CTRL_PREFILL followed by the prompt's remaining length (--turbo)

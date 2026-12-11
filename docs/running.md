@@ -270,7 +270,8 @@ export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 # Core CUDA/C++ engine (build/libkimi_fast.so); a plain make builds the measured configuration
 make -j$(nproc)
 
-# Rust OpenAI server (front/target/release/kimi-serve; requires Rust >= 1.88)
+# Rust OpenAI server (front/target/release/kimi-serve; requires Rust >= 1.88 and, for the default image input,
+# libpng-dev: sudo apt-get install -y libpng-dev)
 (cd front && cargo build --release --locked)
 
 # Optional: server unit and mock-FFI integration tests
@@ -709,6 +710,27 @@ when every rank has room.
 settings are clamped by the engine's unified-RAM guard.
 
 ---
+
+### Image input
+
+Since `v1.6.0` both the engine (`KIMI_VISION`) and the server (cargo feature `KIMI_VISION`) are built with image input
+by default. Images are served only when `vision.kimi` (made by `scripts/fetch_and_pack_vision.py`) lies next to the
+rank-0 pack and the rank-0 memory plan fits it; otherwise boot logs `vision: off`, `/v1/models` reports
+`vision: false` and requests with images are rejected. Text requests run as in a text-only build. An image request
+runs alone: it is admitted only while no other sequence is active, and no other request is admitted until it ends.
+For a text-only build use `make EXTRA_CXXFLAGS=-DKIMI_VISION=0` (also in `KIMI_ALL_OFF_FLAGS`) and
+`cargo build --release --locked --no-default-features`; the engine library then also stops linking cuBLAS.
+
+### Image tower placement
+
+With `KIMI_VISION`, each rank samples its available memory before the scheduler reserves its pools.
+The boot log and `/v1/models` report the rank with the most headroom (lowest rank on a tie) and the
+rank that loaded the tower. In the API these are `vision_preferred_rank` and `vision_tower_rank`.
+The current transport accepts patches and loads `vision.kimi` on rank 0. If rank 0 cannot fit the pack
+and workspace, boot logs the refusal and the model reports `vision: false` and `vision_tower_rank: null`.
+
+Remote placement requires making the pack available on the selected rank, forwarding uncached patch tensors
+from rank 0 to that rank, and using it as the source of the projected-row broadcast.
 
 ## 9. Security
 

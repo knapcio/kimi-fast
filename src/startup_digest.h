@@ -297,10 +297,13 @@ constexpr uint32_t kStartupPrefillGeometry           = 1u << 28;
 // neon/mirror-compact (bit 19 on the branch; 17 and 18 were its earlier protocols, whose peers cannot decode the
 // hard-error allocation vote): KIMI_MLA_MIRROR_COMPACT, wire only.
 constexpr uint32_t kStartupSwitchMlaMirrorCompact    = 1u << 29;
-// Bits 30..31 are reserved for branches not merged yet (docs/v151-switches.md): 30 KIMI_VISION
-// (work/a151-n15-vision-wiring, 18 and 19), 31 KIMI_PREFILL_COMM_OPT (neon/prefill-comm-2, 16). No assigned switch
-// or field may use them.
-constexpr uint32_t kStartupSwitchReservedBits        = (1u << 30) | (1u << 31);
+// work/a151-n15-vision-wiring (bit 21 on the branch; 19 predates image cache spans, 20 the tower placement vote):
+// KIMI_VISION image control protocol, compiled. Text-only NVMe fingerprints exclude it; image pages carry the
+// vision pack checksum and image hashes in their own block keys (include/kimi_prefix_images.h).
+constexpr uint32_t kStartupSwitchVision              = 1u << 30;
+// Bit 31 is reserved for a branch not merged yet (docs/v151-switches.md): KIMI_PREFILL_COMM_OPT
+// (neon/prefill-comm-2, 16). No assigned switch or field may use it.
+constexpr uint32_t kStartupSwitchReservedBits        = 1u << 31;
 struct StartupPrefillGeometry {
     kimi_v7::PrefillWorkspaceGeometry primary, packed;
 };
@@ -351,7 +354,8 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
     kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
     kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchTurboDecodeDynk, kStartupSwitchEdvSpecial,
-    kStartupSwitchDsaDispatch, kStartupPrefillGeometry, kStartupSwitchMlaMirrorCompact};
+    kStartupSwitchDsaDispatch, kStartupPrefillGeometry, kStartupSwitchMlaMirrorCompact,
+    kStartupSwitchVision};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 // Multi-bit switch_flags fields (each a value, not a set of switches).

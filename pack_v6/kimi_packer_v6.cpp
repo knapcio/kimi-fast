@@ -1901,7 +1901,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         *out_summary = {};
         out_summary->total_file_bytes = hdr.total_file_bytes;
         for (const auto& s : pw.sections) {
-            if (s.kind < SEC_MAX) out_summary->section_bytes[s.kind] = s.logical_bytes;
+            if (s.kind < SEC_TEXT_MAX) out_summary->section_bytes[s.kind] = s.logical_bytes;
         }
         out_summary->num_tensors = hdr.num_tensors;
         out_summary->elapsed_sec = elapsed;

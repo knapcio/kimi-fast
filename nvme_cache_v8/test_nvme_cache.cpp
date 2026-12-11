@@ -1,6 +1,7 @@
 // test_nvme_cache.cpp — Unit tests for L2 NVMe Prefix-Tree Block Cache
 #include "kimi_nvme_cache.h"
 
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -27,7 +28,86 @@ static std::string block_file_path(const std::string& dir, uint64_t fp, NvmeBloc
     return std::string(buf);
 }
 
+static void test_image_chain() {
+    std::array<uint32_t, 1024> tokens{};
+    for (uint32_t i = 0; i < tokens.size(); ++i) tokens[i] = i;
+    auto chain = [&](const kimi::prefix::Images* images) {
+        std::array<NvmeBlockKey, 4> keys{};
+        NvmeBlockKey parent{};
+        for (uint32_t i = 0; i < keys.size(); ++i) {
+            uint32_t begin = i * 256;
+            parent = nvme_cache_image_chain_key(parent, tokens.data() + begin, 17, 0, images, begin);
+            keys[i] = parent;
+        }
+        return keys;
+    };
+    const auto text = chain(nullptr);
+    const NvmeBlockKey golden[] = {{0x4b4b6ee7f664a6ba, 0xc63f0d8e052ac242},
+                                    {0x733a8ebf257ead04, 0x348a57d0832c5dfe},
+                                    {0xb841724ac895bd1e, 0x1ea11a52a974db01},
+                                    {0xa84695948cb58962, 0x0a469de6dd0a541e}};
+    assert(!std::memcmp(text.data(), golden, sizeof(golden)));
+    kimi::prefix::Images images{2, 19, {{480, 540, {7, 11}}, {580, 600, {17, 13}}}};
+    const auto original = chain(&images);
+    auto check = [&](const auto& a, const auto& b, size_t shared) {
+        for (size_t i = 0; i < a.size(); ++i)
+            assert((a[i].lo == b[i].lo && a[i].hi == b[i].hi) == (i < shared));
+    };
+    check(original, text, 1);
+    check(original, chain(&images), 4);
+    auto straddling_page = [&] {
+        return nvme_cache_image_chain_key({}, tokens.data() + 512, 17, 0, &images, 512);
+    };
+    const auto middle = straddling_page();
+    ++images.spans[0].hash[0];
+    const auto changed = straddling_page();
+    assert(middle.lo != changed.lo || middle.hi != changed.hi);
+    --images.spans[0].hash[0];
+    ++images.spans[1].hash[1];
+    check(original, chain(&images), 2);
+    ++images.spans[0].hash[0];
+    check(original, chain(&images), 1);
+    --images.spans[0].hash[0];
+    --images.spans[1].hash[1];
+    ++images.pack_checksum;
+    check(original, chain(&images), 1);
+}
+
+static void test_disk_image_probe(NvmeCacheConfig cfg) {
+    cfg.env_fingerprint = 17;
+    auto* h = nvme_cache_open(&cfg);
+    assert(h);
+    std::array<uint32_t, 1025> tokens{};
+    kimi::prefix::Images images{2, 19, {{480, 540, {7, 11}}, {790, 820, {17, 13}}}};
+    std::fill(tokens.begin() + 480, tokens.begin() + 540, 163605);
+    std::fill(tokens.begin() + 790, tokens.begin() + 820, 163605);
+    NvmeBlockKey parent{};
+    uint8_t payload = 42;
+    for (uint32_t begin = 0; begin < 1024; begin += 256) {
+        auto key = nvme_cache_image_chain_key(parent, tokens.data() + begin, 17, 0, &images, begin);
+        assert(!nvme_cache_spill_async(h, parent, key, tokens.data() + begin, 0, &payload, 1, &payload, 1));
+        parent = key;
+    }
+    nvme_cache_close(h);
+    h = nvme_cache_open(&cfg);
+    assert(h);
+    auto probe = [&](uint32_t end, uint32_t blocks, uint32_t resumable) {
+        uint32_t matched = 0;
+        uint8_t kda[4]{};
+        assert(nvme_cache_probe_image_prefix(h, tokens.data(), end, 0, &matched, kda, 4, &images) == resumable);
+        assert(matched == blocks && !kda[1]); // 512 is inside the first image
+    };
+    probe(1025, 4, 4);
+    probe(513, 2, 1);
+    ++images.spans[1].hash[1];
+    probe(1025, 3, 3);
+    ++images.pack_checksum;
+    probe(1025, 1, 1);
+    nvme_cache_close(h);
+}
+
 int main() {
+    test_image_chain();
     // 1. Standard Castagnoli CRC32C vector ("123456789" -> 0xE3069283)
     uint32_t crc = nvme_cache_crc32c("123456789", 9u, 0u);
     assert(crc == 0xE3069283u);
@@ -64,6 +144,7 @@ int main() {
     cfg.max_disk_bytes  = 64ull << 20;
     cfg.min_free_bytes  = 1ull << 20;  // 1 MiB for local unit test
 
+    test_disk_image_probe(cfg);
     NvmeCacheHandle* h = nvme_cache_open(&cfg);
     assert(h != nullptr);
     const auto empty_reservation = nvme_cache_reserved_bytes(h);

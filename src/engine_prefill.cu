@@ -355,6 +355,9 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
     pargs.layers              = layers.data();
     pargs.num_layers          = num_layers;
     pargs.embed_table         = static_cast<const __nv_bfloat16*>(embed_buf.ptr);
+#if KIMI_VISION
+    pargs.vision_inject       = pending_vision_inject;
+#endif
     pargs.w_lm_head           = w_lm_head;
     pargs.s_lm_head           = s_lm_head;
     pargs.final_norm          = final_norm;
@@ -1728,6 +1731,12 @@ struct ShardedPrefillStep {
                 if (prep_rc == KIMI_BATCH_OK && sh_use_v7) prepare_bulk(seq_pages, prep_rc);
 #endif
                 if (prep_rc == KIMI_BATCH_OK && !sh_use_v7) {
+#if KIMI_VISION
+                    if (kimi::vision::chunk_needs_injection(engine.pending_vision_inject, start_pos, M)) {
+                        prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
+                    } else
+#endif
+                    {
                     for (uint32_t k = 0u; k < M; k++) {
                         uint32_t pos = start_pos + k;
                         pf_sr[k]  = k;
@@ -1740,7 +1749,24 @@ struct ShardedPrefillStep {
                         cudaMemcpyAsync(pf.sh_pf_off, pf_off, uint64_t(M) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess) {
                         prep_rc = KIMI_BATCH_ERR_CUDA;
                     }
+                    }
                 }
+#if KIMI_VISION
+                // Validate vision injection descriptor (including rank-0 d_embeds_r0 != nullptr) BEFORE
+                // sync_ctrl_status so a rank-0-only error fails unanimously without stranding peers.
+                if (prep_rc == KIMI_BATCH_OK && engine.pending_vision_inject.num_embeds > 0u) {
+                    kimi::vision::ChunkInjectLayout vchk_lay{};
+                    kimi::vision::ChunkInjectPlan local_plan{};
+                    auto* scratch = engine.pending_vision_inject.scratch;
+                    auto& vchk_plan = scratch ? *scratch : local_plan;
+                    const bool is_src = !engine.rdma_enabled || (engine.cfg.rank == 0u);
+                    if (!kimi::vision::plan_chunk_injection(tokens, M, start_pos,
+                                                            engine.pending_vision_inject,
+                                                            vchk_lay, is_src, vchk_plan)) {
+                        prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
+                    }
+                }
+#endif
                 }  // !has_page_hole
             }
             } catch (const std::bad_alloc&) {
@@ -1827,6 +1853,9 @@ struct ShardedPrefillStep {
         pargs.layers              = engine.layers.data();
         pargs.num_layers          = engine.num_layers;
         pargs.embed_table         = static_cast<const __nv_bfloat16*>(engine.embed_buf.ptr);
+#if KIMI_VISION
+        pargs.vision_inject       = engine.pending_vision_inject;
+#endif
         pargs.w_lm_head           = engine.w_lm_head;
         pargs.s_lm_head           = engine.s_lm_head;
         pargs.final_norm          = engine.final_norm;

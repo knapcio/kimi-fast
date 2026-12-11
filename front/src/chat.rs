@@ -50,7 +50,10 @@ pub enum ContentPart {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image_url")]
-    ImageUrl {},
+    ImageUrl { #[cfg(feature = "KIMI_VISION")] #[serde(default)] image_url: Value },
+    #[cfg(feature = "KIMI_VISION")]
+    #[serde(skip_deserializing)]
+    PreparedImage { width: usize, height: usize, tokens: usize },
     #[serde(other)]
     Other,
 }
@@ -278,7 +281,9 @@ fn render_content(out: &mut String, m: &ReservedMarkers, msg: &ChatMessage) -> R
             for part in parts {
                 match part {
                     ContentPart::Text { text } => joined.push_str(text),
-                    ContentPart::ImageUrl {} => {
+                    #[cfg(feature = "KIMI_VISION")]
+                    ContentPart::PreparedImage { .. } => return Err("image requires a user message".into()),
+                    ContentPart::ImageUrl { .. } => {
                         return Err(format!(
                             "{} message contains an image_url content part; this engine is text-only and does not accept images",
                             msg.role
@@ -527,6 +532,12 @@ enum Frame<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         thinking: Option<bool>,
     },
+    #[cfg(feature = "KIMI_VISION")]
+    ImageMessageHeader { name: Option<&'a str> },
+    #[cfg(feature = "KIMI_VISION")]
+    ImagePart(&'a ContentPart),
+    #[cfg(feature = "KIMI_VISION")]
+    ImageMessageEnd,
     Generation {
         thinking: bool,
     },
@@ -546,6 +557,25 @@ impl Frame<'_> {
                 tool,
                 thinking,
             } => render_message(out, m, budget, message, tool, thinking.unwrap_or(false))?,
+            #[cfg(feature = "KIMI_VISION")]
+            Frame::ImageMessageHeader { name } => {
+                render_message_header(out, m, "user", name, None);
+            }
+            #[cfg(feature = "KIMI_VISION")]
+            Frame::ImagePart(part) => match part {
+                ContentPart::Text { text } => out.push_str(&m.sanitize(text)),
+                ContentPart::PreparedImage { width, height, tokens } => {
+                    out.push_str(&format!("<|media_begin|>image {width}x{height}<|media_content|>"));
+                    for _ in 0..*tokens { out.push_str("<|media_pad|>"); }
+                    out.push_str("<|media_end|>");
+                }
+                _ => return Err("unsupported image message content part".into()),
+            },
+            #[cfg(feature = "KIMI_VISION")]
+            Frame::ImageMessageEnd => {
+                close_tag(out, "message");
+                out.push_str(END_OF_MSG);
+            }
             Frame::Generation { thinking } => {
                 open_tag(out, m, "message", &[("role", "assistant")]);
                 open_tag(out, m, if thinking { "think" } else { "response" }, &[]);
@@ -555,19 +585,8 @@ impl Frame<'_> {
     }
 }
 
-fn render_message(
-    out: &mut String,
-    m: &ReservedMarkers,
-    budget: &mut ArgumentBudget,
-    msg: &ChatMessage,
-    tool: Option<(&str, usize)>,
-    thinking: bool,
-) -> Result<(), String> {
-    let role = if msg.role == "developer" {
-        "system"
-    } else {
-        &msg.role
-    };
+fn render_message_header(out: &mut String, m: &ReservedMarkers, role: &str, name: Option<&str>, tool: Option<(&str, usize)>) {
+    let role = if role == "developer" { "system" } else { role };
     if let Some((tool, index)) = tool {
         open_tag(
             out,
@@ -579,12 +598,23 @@ fn render_message(
                 ("index", &index.to_string()),
             ],
         );
-    } else if let Some(name) = msg.name.as_deref().filter(|s| !s.is_empty()) {
+    } else if let Some(name) = name.filter(|s| !s.is_empty()) {
         open_tag(out, m, "message", &[("role", role), ("name", name)]);
     } else {
         open_tag(out, m, "message", &[("role", role)]);
     }
-    if role == "assistant" {
+}
+
+fn render_message(
+    out: &mut String,
+    m: &ReservedMarkers,
+    budget: &mut ArgumentBudget,
+    msg: &ChatMessage,
+    tool: Option<(&str, usize)>,
+    thinking: bool,
+) -> Result<(), String> {
+    render_message_header(out, m, &msg.role, msg.name.as_deref(), tool);
+    if msg.role == "assistant" {
         render_assistant(out, m, msg, thinking, budget)?;
     } else {
         render_content(out, m, msg)?;
@@ -716,6 +746,19 @@ fn render_with(
             }
             other => return Err(format!("unknown message role {other:?} at index {msg_idx}")),
         };
+        #[cfg(feature = "KIMI_VISION")]
+        if msg.role == "user" && let Some(MessageContent::Parts(parts)) = &msg.content
+            && parts.iter().any(|part| matches!(part, ContentPart::PreparedImage { .. }))
+        {
+            append(&mut out, &Frame::ImageMessageHeader { name: msg.name.as_deref() }, m, &mut budget)?;
+            for part in parts {
+                append(&mut out, &Frame::ImagePart(part), m, &mut budget)?;
+                too_large(out.len())?;
+            }
+            append(&mut out, &Frame::ImageMessageEnd, m, &mut budget)?;
+            too_large(out.len())?;
+            continue;
+        }
         let frame = Frame::Message {
             message: msg,
             tool,

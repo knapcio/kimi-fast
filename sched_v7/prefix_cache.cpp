@@ -24,37 +24,35 @@ void sched_v7_enable_dynk_prefill(SchedEngine* eng) {
 
 namespace kimi::sched {
 
-static inline uint64_t mix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
-
-void prefix_hash_block(const uint32_t* tokens_256, uint64_t* out_lo, uint64_t* out_hi) {
+static void hash_page(const uint32_t* tokens, uint32_t begin, prefix::ImageRange range,
+                      uint64_t* out_lo, uint64_t* out_hi) {
     uint64_t h0 = 0x243F6A8885A308D3ull;
     uint64_t h1 = 0x13198A2E03707344ull;
-    for (uint32_t i = 0u; i < SCHED_PAGE_TOKENS; i++) {
-        uint64_t v = uint64_t(tokens_256[i]) + (uint64_t(i) << 32);
-        h0 = mix64(h0 ^ v);
-        h1 = mix64(h1 ^ (v * 0x9E3779B97F4A7C15ull));
-    }
+    prefix::mix_page(tokens, begin, SCHED_PAGE_TOKENS, range, h0, h1);
     *out_lo = h0;
     *out_hi = h1;
 }
 
+void prefix_hash_block(const uint32_t* tokens, uint64_t* lo, uint64_t* hi) {
+    hash_page(tokens, 0, {nullptr, 0, 0}, lo, hi);
+}
+
 static PrefixNode* find_exact_child(
-    const PrefixTreeCache& cache, uint64_t parent_id, const uint32_t* block_tokens, uint64_t model_prec_id)
+    const PrefixTreeCache& cache, uint64_t parent_id, const uint32_t* block_tokens, uint64_t model_prec_id,
+    const prefix::Images* images, uint32_t block)
 {
     uint64_t hlo = 0, hhi = 0;
-    prefix_hash_block(block_tokens, &hlo, &hhi);
+    const uint32_t begin = block * SCHED_PAGE_TOKENS;
+    const prefix::ImageRange range(images, begin, begin + SCHED_PAGE_TOKENS);
+    hash_page(block_tokens, begin, range, &hlo, &hhi);
     PrefixBlockKey key{parent_id, hlo, hhi, model_prec_id};
     auto it = cache.index.find(key);
     if (it == cache.index.end()) return nullptr;
     for (uint64_t nid : it->second) {
         auto nit = cache.nodes.find(nid);
         if (nit == cache.nodes.end()) continue;
-        // Exact 256-token byte verification -> ZERO hash-collision risk!
+        // Verify both the token bytes and the intersecting image descriptors on a bucket hit.
+        if (!(range == prefix::ImageRange(nit->second->images.get(), begin, begin + SCHED_PAGE_TOKENS))) continue;
         if (std::memcmp(nit->second->tokens, block_tokens, SCHED_PAGE_TOKENS * sizeof(uint32_t)) == 0) {
             return nit->second.get();
         }
@@ -74,7 +72,7 @@ bool prefix_can_finalize(const SchedEngine* eng, const SequenceState& seq, uint3
     size_t b = seq.prefix_cached_blocks;
     for (; b < blocks; ++b) {
         const auto* node = find_exact_child(c, parent, seq.tokens.data() + b * SCHED_PAGE_TOKENS,
-                                            eng->cfg.model_precision_id);
+                                            eng->cfg.model_precision_id, seq.images.get(), b);
         if (!node) break;
         parent = node->node_id;
     }
@@ -203,7 +201,8 @@ static int32_t walk_prefix(SchedEngine* eng, const uint32_t* prompt_tokens, uint
     int32_t deepest_kda_idx = -1;
     for (uint32_t b = 0u; b < max_blocks; b++) {
         const uint32_t* blk_ptr = prompt_tokens + size_t(b) * SCHED_PAGE_TOKENS;
-        PrefixNode* node = find_exact_child(eng->prefix_cache, cur_parent, blk_ptr, eng->cfg.model_precision_id);
+        PrefixNode* node = find_exact_child(eng->prefix_cache, cur_parent, blk_ptr, eng->cfg.model_precision_id,
+                                            eng->acquire_images.get(), b);
         if (!node || node->kv_phys_page == SCHED_INVALID_SLOT) break;
 #if KIMI_REPL_HEAD_DEMOTE
         if (kimi::sched::noncanonical_long_head(eng, node->kv_phys_page, b, prompt_len)) break;
@@ -211,7 +210,8 @@ static int32_t walk_prefix(SchedEngine* eng, const uint32_t* prompt_tokens, uint
         (void)prompt_len;
 #endif
         matched_nodes.push_back(node);
-        if (node->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+        if (node->kda_ckpt_slot != SCHED_INVALID_SLOT &&
+            kimi::prefix::valid_boundary(eng->acquire_images.get(), (b + 1u) * SCHED_PAGE_TOKENS)) {
             deepest_kda_idx = int32_t(b);
         }
         cur_parent = node->node_id;
@@ -279,6 +279,10 @@ static TipPlan match_tip(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
         const uint32_t end = tip.blocks * SCHED_PAGE_TOKENS + tip.length;
         if (!tip_ready(eng, tip) || end <= longest || end >= limit || tip.blocks > chain.size()) continue;
         if (tip.parent != (tip.blocks ? chain[tip.blocks - 1u]->node_id : 0ull)) continue;
+        const auto begin = end - tip.length;
+        if (!prefix::valid_boundary(eng->acquire_images.get(), end) ||
+            !(prefix::ImageRange(eng->acquire_images.get(), begin, end) ==
+              prefix::ImageRange(tip.images.get(), begin, end))) continue;
         if (std::memcmp(tip.tokens, tokens + end - tip.length, tip.length * sizeof(*tokens))) continue;
 #if KIMI_REPL_HEAD_DEMOTE
         if (noncanonical_long_head(eng, tip.page, tip.blocks, len)) continue;
@@ -547,7 +551,7 @@ struct CapacityQuote {
     // A known replay block can fund its own replacement until it is published.
     // Unknown output tokens can follow any matching continuation below the known prefix.
     void reserve_path(uint64_t parent, uint32_t first, const uint32_t* tokens, uint32_t known,
-                      uint64_t end, bool incumbent, [[maybe_unused]] bool tip_derived) {
+                      uint64_t end, bool incumbent, [[maybe_unused]] bool tip_derived, const prefix::Images* images) {
         const uint32_t blocks = uint32_t(end >> SCHED_PAGE_SHIFT);
         auto mark = [&](const PrefixNode& n, uint32_t block) {
             auto& at = state(n).publish_at;
@@ -555,7 +559,8 @@ struct CapacityQuote {
         };
         uint32_t b = first;
         for (; b < std::min(blocks, known / SCHED_PAGE_TOKENS); ++b) {
-            const auto* n = find_exact_child(cache, parent, tokens + size_t(b) * SCHED_PAGE_TOKENS, eng.cfg.model_precision_id);
+            const auto* n = find_exact_child(cache, parent, tokens + size_t(b) * SCHED_PAGE_TOKENS,
+                                             eng.cfg.model_precision_id, images, b);
             if (!n) return;
 #if KIMI_PARTIAL_TIP_CACHE
             if (!incumbent && (tip_derived || n->tip_derived)) return; // private recomputation stops publication here
@@ -699,7 +704,7 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
         quote.state(n).publish_at = 0;
         parent = n.node_id;
     }
-    quote.reserve_path(parent, hit, prompt, len, end, false, tip_derived);
+    quote.reserve_path(parent, hit, prompt, len, end, false, tip_derived, eng.acquire_images.get());
     const bool sharded_heads = len > kHeadPages * SCHED_PAGE_TOKENS;
     demand.add(page_count(end), attached, sharded_heads);
     const bool incoming_growth = demand.range_count != 0;
@@ -708,7 +713,7 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
         const uint64_t last = token_end(context_limit, seq.prompt_len, seq.max_new_tokens);
         if (!seq.no_prefix_publish)
             quote.reserve_path(seq.prefix_tip_node, seq.prefix_cached_blocks, seq.tokens.data(), seq.tokens.size(),
-                               last, true, false);
+                               last, true, false, seq.images.get());
         demand.add(page_count(last), seq.kv_pages.size(), seq.sharded_heads);
     }
 #if KIMI_REPL_HEAD_DEMOTE
@@ -777,6 +782,7 @@ static void drop_ready_tip(SchedEngine* eng, PartialTip& tip) {
     if (tip.parent) --eng->prefix_cache.nodes.at(tip.parent)->pin_count;
     eng->kv_pool.release_immediate(tip.page, true);
     eng->kda_pool.release_immediate(tip.slot, true);
+    tip.images.reset();
     tip.length = 0;
 }
 
@@ -899,6 +905,7 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
             eng->kda_pool.in_prefix_cache[partial->slot] = 0u;
             seq.kda_root_slot = partial->slot;
             if (partial->parent) --matched_nodes[partial->blocks - 1u]->pin_count;
+            partial->images.reset();
             partial->length = 0;
         } else {
             partial->tick = tick;
@@ -1168,7 +1175,7 @@ bool tip_takes_new_ckpt(const SchedEngine* eng, const SequenceState& seq, uint32
     for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
         if (b >= seq.kv_pages.size() || size_t(b + 1u) * SCHED_PAGE_TOKENS > seq.tokens.size()) return false;
         last = find_exact_child(eng->prefix_cache, parent, seq.tokens.data() + size_t(b) * SCHED_PAGE_TOKENS,
-                                eng->cfg.model_precision_id);
+                                eng->cfg.model_precision_id, seq.images.get(), b);
         if (!last) {
             *fork_parent = parent;
             return true;
@@ -1256,8 +1263,10 @@ bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id) {
         kda.release_safe(victim->kda_ckpt_slot, victim->last_use_epoch, true, false);
     }
 #if KIMI_PREFILL_SUPERCHUNK
-    if (cache.reserve.nodes_free.size() < cache.reserve.capacity)
+    if (cache.reserve.nodes_free.size() < cache.reserve.capacity) {
+        victim->images.reset();
         cache.reserve.nodes_free.push_back(std::move(handle));
+    }
 #endif
     return true;
 }
@@ -1468,7 +1477,7 @@ void prefix_cache_register_completed_blocks(
         uint64_t tick = ++eng->prefix_cache.tick;
 
         PrefixNode* existing = find_exact_child(
-            eng->prefix_cache, seq.prefix_tip_node, blk_tokens, eng->cfg.model_precision_id);
+            eng->prefix_cache, seq.prefix_tip_node, blk_tokens, eng->cfg.model_precision_id, seq.images.get(), b);
         if (existing) {
 #if KIMI_PARTIAL_TIP_CACHE
             // A partial resume may have used different prefill boundaries to compute these same tokens.
@@ -1494,7 +1503,9 @@ void prefix_cache_register_completed_blocks(
         }
 
         uint64_t hlo = 0, hhi = 0;
-        prefix_hash_block(blk_tokens, &hlo, &hhi);
+        const uint32_t begin = b * SCHED_PAGE_TOKENS;
+        const kimi::prefix::ImageRange range(seq.images.get(), begin, begin + SCHED_PAGE_TOKENS);
+        hash_page(blk_tokens, begin, range, &hlo, &hhi);
         const PrefixBlockKey key{seq.prefix_tip_node, hlo, hhi, eng->cfg.model_precision_id};
         std::unique_ptr<PrefixNode> owned;
         PrefixNode* node;
@@ -1508,6 +1519,7 @@ void prefix_cache_register_completed_blocks(
             owned = std::make_unique<PrefixNode>();
             node = owned.get();
         }
+        node->images = range.count ? seq.images : nullptr;
         node->node_id = eng->prefix_cache.next_node_id++;
         node->parent_id = seq.prefix_tip_node;
         node->key = key;
@@ -1732,6 +1744,7 @@ uint32_t sched_v7_seq_can_cache_tip(const SchedEngine* eng, uint32_t sid) {
     const uint32_t blocks = seq.committed_pos >> SCHED_PAGE_SHIFT;
     const uint32_t len = seq.committed_pos % SCHED_PAGE_TOKENS;
     if (!len || (seq.state != SCHED_SEQ_DECODE && seq.state != SCHED_SEQ_FINISHED) ||
+        !kimi::prefix::valid_boundary(seq.images.get(), seq.committed_pos) ||
         seq.no_prefix_publish || !seq.pending_spec_kda_slots.empty() ||
         seq.tokens.size() < seq.committed_pos || seq.kv_pages.size() <= blocks ||
         seq.prefix_cached_blocks != blocks || seq.pinned_prefix_nodes.size() != blocks) return 0u;
@@ -1755,6 +1768,8 @@ uint32_t sched_v7_seq_can_cache_tip(const SchedEngine* eng, uint32_t sid) {
     const auto* tail = seq.tokens.data() + seq.committed_pos - len;
     for (const auto& tip : eng->prefix_cache.tips) {
         if (tip.parent == seq.prefix_tip_node && tip.length == len &&
+            kimi::prefix::ImageRange(seq.images.get(), seq.committed_pos - len, seq.committed_pos) ==
+            kimi::prefix::ImageRange(tip.images.get(), seq.committed_pos - len, seq.committed_pos) &&
             !std::memcmp(tip.tokens, tail, len * sizeof(*tail))) return 0u;
     }
     return 1u;
@@ -1781,6 +1796,8 @@ SchedStatus sched_v7_seq_release_with_tip(SchedEngine* eng, uint32_t sid, cudaSt
     fresh.parent = seq.prefix_tip_node;
     fresh.blocks = blocks;
     fresh.length = seq.committed_pos % SCHED_PAGE_TOKENS;
+    if (kimi::prefix::ImageRange(seq.images.get(), seq.committed_pos - fresh.length, seq.committed_pos).count)
+        fresh.images = seq.images;
     fresh.page = page;
     fresh.slot = slot;
     std::memcpy(fresh.tokens, seq.tokens.data() + seq.committed_pos - fresh.length, fresh.length * sizeof(uint32_t));
@@ -1897,12 +1914,13 @@ uint32_t sched_v7_prefix_cache_probe_blocks(
     for (uint32_t b = 0u; b < max_blocks; b++) {
         const uint32_t* blk_ptr = prompt_tokens + size_t(b) * SCHED_PAGE_TOKENS;
         const kimi::sched::PrefixNode* node = kimi::sched::find_exact_child(
-            eng->prefix_cache, cur_parent, blk_ptr, eng->cfg.model_precision_id);
+            eng->prefix_cache, cur_parent, blk_ptr, eng->cfg.model_precision_id, eng->acquire_images.get(), b);
         if (!node || node->kv_phys_page == SCHED_INVALID_SLOT) break;
 #if KIMI_REPL_HEAD_DEMOTE
         if (kimi::sched::noncanonical_long_head(eng, node->kv_phys_page, b, prompt_len)) break;
 #endif
-        if (node->kda_ckpt_slot != SCHED_INVALID_SLOT) {
+        if (node->kda_ckpt_slot != SCHED_INVALID_SLOT &&
+            kimi::prefix::valid_boundary(eng->acquire_images.get(), (b + 1u) * SCHED_PAGE_TOKENS)) {
             deepest_kda_blocks = b + 1u;
         }
         cur_parent = node->node_id;
@@ -1918,8 +1936,20 @@ uint32_t sched_v7_cold_prefix_overlap(SchedEngine* eng, const uint32_t* prompt, 
     for (auto& seq : eng->seqs) {
         const bool decoder = seq.state == SCHED_SEQ_DECODE;
         if ((seq.state != SCHED_SEQ_PREFILL && !(decoder && decoding)) || seq.no_prefix_publish) continue;
-        const uint32_t shared = kimi::sched::shared_boundary(prompt, count, seq.tokens.data(),
-                                                             seq.prompt_len, SCHED_PAGE_TOKENS);
+        uint32_t shared = kimi::sched::shared_boundary(prompt, count, seq.tokens.data(),
+                                                       seq.prompt_len, SCHED_PAGE_TOKENS);
+        if (seq.images || eng->acquire_images) {
+            for (uint32_t pos = 0; pos < shared; pos += SCHED_PAGE_TOKENS) {
+                const uint32_t end = pos + SCHED_PAGE_TOKENS;
+                if (!(kimi::prefix::ImageRange(seq.images.get(), pos, end) ==
+                      kimi::prefix::ImageRange(eng->acquire_images.get(), pos, end))) {
+                    shared = pos;
+                    break;
+                }
+            }
+            while (shared && !kimi::prefix::valid_boundary(eng->acquire_images.get(), shared))
+                shared -= SCHED_PAGE_TOKENS;
+        }
         if (!shared) continue;
         if (warm == UINT32_MAX) warm = sched_v7_prefix_cache_probe_blocks(eng, prompt, count) * SCHED_PAGE_TOKENS;
         if (warm > shared) continue;
@@ -2065,7 +2095,7 @@ SchedStatus sched_v7_prefix_cache_commit_restore(
     for (uint32_t b = 0u; b < start_block; b++) {
         const uint32_t* blk_tokens = prompt_tokens + size_t(b) * SCHED_PAGE_TOKENS;
         kimi::sched::PrefixNode* anc = kimi::sched::find_exact_child(
-            eng->prefix_cache, cur_parent, blk_tokens, eng->cfg.model_precision_id);
+            eng->prefix_cache, cur_parent, blk_tokens, eng->cfg.model_precision_id, eng->acquire_images.get(), b);
         if (!anc || anc->kv_phys_page == SCHED_INVALID_SLOT) {
             return SCHED_ERR_STATE;
         }
@@ -2079,7 +2109,7 @@ SchedStatus sched_v7_prefix_cache_commit_restore(
         const uint32_t* blk_tokens = prompt_tokens + size_t(b) * SCHED_PAGE_TOKENS;
 
         kimi::sched::PrefixNode* existing = kimi::sched::find_exact_child(
-            eng->prefix_cache, cur_parent, blk_tokens, eng->cfg.model_precision_id);
+            eng->prefix_cache, cur_parent, blk_tokens, eng->cfg.model_precision_id, eng->acquire_images.get(), b);
         if (existing) {
             // Existing L1 node already covers this KV block; return our reserved page cleanly.
             eng->kv_pool.release_immediate(page, false);
@@ -2100,8 +2130,11 @@ SchedStatus sched_v7_prefix_cache_commit_restore(
         }
 
         uint64_t hlo = 0ull, hhi = 0ull;
-        kimi::sched::prefix_hash_block(blk_tokens, &hlo, &hhi);
+        const uint32_t begin = b * SCHED_PAGE_TOKENS;
+        const kimi::prefix::ImageRange range(eng->acquire_images.get(), begin, begin + SCHED_PAGE_TOKENS);
+        kimi::sched::hash_page(blk_tokens, begin, range, &hlo, &hhi);
         auto node = std::make_unique<kimi::sched::PrefixNode>();
+        node->images = range.count ? eng->acquire_images : nullptr;
         node->node_id        = eng->prefix_cache.next_node_id++;
         node->parent_id      = cur_parent;
         node->key            = kimi::sched::PrefixBlockKey{cur_parent, hlo, hhi, eng->cfg.model_precision_id};
@@ -2156,3 +2189,7 @@ void sched_v7_prefix_cache_abort_restore(
 }
 
 }  // extern "C"
+
+void sched_v7_set_acquire_images(SchedEngine* eng, std::shared_ptr<const kimi::prefix::Images> images) {
+    eng->acquire_images = std::move(images);
+}

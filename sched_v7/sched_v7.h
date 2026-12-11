@@ -6,6 +6,10 @@
 // Zero-conflict standalone library: sched_v7/libkimi_sched_v7.a
 #pragma once
 
+#ifdef __cplusplus
+#include "../include/kimi_prefix_images.h"
+#include <memory>
+#endif
 #include "cold_prefix.h"
 #include "sched_policy_version.h"
 #include "sched_page.h"
@@ -925,4 +929,7 @@ SchedStatus sched_v7_launch_batched_all_mla_dsa_kv_write(
 
 #ifdef __cplusplus
 }
+// The engine serializes acquire. The scope covers admission, RAM and disk probes,
+// restore, and creation. Published nodes retain only the intersecting metadata.
+void sched_v7_set_acquire_images(SchedEngine* eng, std::shared_ptr<const kimi::prefix::Images> images);
 #endif

@@ -41,6 +41,9 @@
 #include "../nvme_cache_v8/kimi_nvme_cache.h"
 #ifdef KIMI_HAS_PREFILL_V7
 #include "kimi_prefill_v7_bridge.h"
+#if KIMI_VISION
+#include "vision_serving.h"
+#endif
 #endif
 
 #include <algorithm>
@@ -320,6 +323,7 @@ struct BatchStepGpuMeta {
 
 // Per-sequence serving metadata tracked alongside sched_v7
 struct BatchSeqMeta {
+    std::shared_ptr<const prefix::Images> cache_images;
     bool                  active = false;
     uint32_t              seq_id = SCHED_INVALID_SEQ;
     float                 temp = 0.0f;
@@ -1731,6 +1735,12 @@ struct KimiEngine {
 #endif
     kimi_prefill_v7::PrefillV7Config pf_v7_config() const;
     kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
+#if KIMI_VISION
+    kimi::vision::ServingTower vision;
+    kimi::vision::InjectDesc pending_vision_inject{};
+    void set_prefill_vision_inject(const kimi::vision::InjectDesc& desc) { pending_vision_inject = desc; }
+    void clear_prefill_vision_inject() { pending_vision_inject = kimi::vision::InjectDesc{}; }
+#endif
 #if KIMI_PACKED_PREFILL
     kimi_prefill_v7::PrefillV7Workspace packed_pf_ws;
     bool packed_prefill_enabled() const {

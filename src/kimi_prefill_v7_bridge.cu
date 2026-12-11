@@ -1025,7 +1025,11 @@ size_t superchunk_reservation(bool taps) {
     constexpr size_t mla_row = (4u * kimi_v7::MLA_V7_V_DIM + 2u * kimi_v7::MLA_V7_HEADS) * sizeof(float);
     const size_t host_maps = (large * 3u + COMM_V5_MAX_RANKS * SH_BULK_LP_STRIDE_CAP) * sizeof(uint32_t);
     return arena(large) - arena(small) + kimi_v7::MoeV7Scratch::super_bytes() + host_maps
-         + (large - small) * (mla_row + 3u * sizeof(uint32_t));
+         + (large - small) * (mla_row + 3u * sizeof(uint32_t)
+#if KIMI_VISION
+                              + sizeof(int32_t)
+#endif
+                              );
 }
 #endif
 
@@ -1124,7 +1128,11 @@ kimi_v7::PrefillWorkspaceGeometry plan_prefill_workspace(PrefillV7Config cfg) {
              + calc_dsa_tc_bytes(cfg.dsa_slab_m, cfg.max_kv_len, cfg.dsa_wave_pages)
              + ((want_s1_ov && req_sh_mla > 0u && req_sh_dsa > 0u)
                     ? (size_t(cfg.dsa_slab_m) * KIMI_IDX_KEEP * sizeof(float))
-                    : 0ull);
+                    : 0ull)
+#if KIMI_VISION
+               + size_t(PrefillV7Workspace::vision_rows_cap(cfg)) * sizeof(int32_t)
+#endif
+               ;
     };
 
     while (est_total_bytes() > budget_cap) {
@@ -1441,7 +1449,11 @@ bool PrefillV7Workspace::alloc_scratches(uint32_t mla_hgrp, size_t est_moe_sign_
         cudaEventCreateWithFlags(&ev_pp_c,    cudaEventDisableTiming) != cudaSuccess ||
         cudaMalloc(&d_sh_pf_sr,  size_t(capacity) * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_sh_pf_pg,  size_t(capacity) * sizeof(uint32_t)) != cudaSuccess ||
-        cudaMalloc(&d_sh_pf_off, size_t(capacity) * sizeof(uint32_t)) != cudaSuccess) {
+        cudaMalloc(&d_sh_pf_off, size_t(capacity) * sizeof(uint32_t)) != cudaSuccess
+#if KIMI_VISION
+        || cudaMalloc(&d_vision_dst_rows, size_t(capacity) * sizeof(int32_t)) != cudaSuccess
+#endif
+        ) {
         free();
         return false;
     }
@@ -1587,6 +1599,9 @@ void PrefillV7Workspace::free() {
     if (d_sh_pf_sr)    { cudaFree(d_sh_pf_sr);  d_sh_pf_sr  = nullptr; }
     if (d_sh_pf_pg)    { cudaFree(d_sh_pf_pg);  d_sh_pf_pg  = nullptr; }
     if (d_sh_pf_off)   { cudaFree(d_sh_pf_off); d_sh_pf_off = nullptr; }
+#if KIMI_VISION
+    if (d_vision_dst_rows) { cudaFree(d_vision_dst_rows); d_vision_dst_rows = nullptr; }
+#endif
     if (sh_tmp_mla)          { cudaFree(sh_tmp_mla);          sh_tmp_mla          = nullptr; }
     if (sh_tmp_dsa)          { cudaFree(sh_tmp_dsa);          sh_tmp_dsa          = nullptr; }
     if (d_sh_bulk_rank_lps)  { cudaFree(d_sh_bulk_rank_lps);  d_sh_bulk_rank_lps  = nullptr; }
@@ -1629,6 +1644,9 @@ size_t PrefillV7Workspace::total_bytes() const {
          + dsa_topk_scores_alt_bytes
          + su_sc.total_bytes
          + sh_tmp_bytes
+#if KIMI_VISION
+         + size_t(vision_rows_cap()) * sizeof(int32_t)
+#endif
          + calc_fb_head_scalar_bytes();
 }
 
@@ -1655,6 +1673,37 @@ static_assert(sizeof(kimi::RouterCand) == sizeof(CommV5RouterCand) &&
 // producer in the send window to make progress before they start polling.
 #ifndef KIMI_PREFILL_SIM_SENDS_READY
 #define KIMI_PREFILL_SIM_SENDS_READY(stream) ((void)0)
+#endif
+
+#if KIMI_VISION
+__global__ __launch_bounds__(256)
+void vision_overwrite_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src_embeds,
+    __nv_bfloat16* __restrict__ dst_bank0,
+    const int32_t* __restrict__ dst_bank_rows,
+    uint32_t count,
+    uint32_t cols)
+{
+    const uint32_t idx = blockIdx.x;
+    if (idx >= count) return;
+    const int32_t dst_row = dst_bank_rows[idx];
+    if (dst_row < 0) return;
+    const __nv_bfloat16* src = src_embeds + uint64_t(idx) * cols;
+    __nv_bfloat16*       dst = dst_bank0 + uint64_t(dst_row) * cols;
+    if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u &&
+        (cols & 7u) == 0u) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4*       d4 = reinterpret_cast<uint4*>(dst);
+        const uint32_t n4 = cols >> 3u;
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
 #endif
 
 struct PrefillCollectives {
@@ -1706,6 +1755,34 @@ struct PrefillCollectives {
         ga_live_mask = 0u;
         pf_slot_cur  = (sb + 1u) & PF_SLOT_MASK;
     }
+
+#if KIMI_VISION
+    // Broadcast [count, KIMI_HIDDEN] BF16 vision embeddings from rank 0 and overwrite owned rows in `bank0`
+    // according to `d_dst_bank_rows[0..count-1]` (skipping entries < 0). Runs in peer-slot-sized waves.
+    bool bcast_vision_inject_rows(const __nv_bfloat16* src_embeds_r0, __nv_bfloat16* bank0,
+                                  const int32_t* d_dst_bank_rows, uint32_t count, cudaStream_t cst) {
+        if (count == 0u) return true;
+        const uint32_t wave_cap = max_full_chunk_rows(KIMI_HIDDEN * 2u, count);
+        for (uint32_t off = 0u; off < count; off += wave_cap) {
+            const uint32_t n = std::min<uint32_t>(wave_cap, count - off);
+            uint32_t sl = 0u;
+            if (collect_clean_slots(ga_live_mask, 1u, &sl) < 1u) {
+                fire_pf_barrier(cst);
+                (void)collect_clean_slots(ga_live_mask, 1u, &sl);
+            }
+            const __nv_bfloat16* wave_src = (args.comm_mem->rank == 0u && src_embeds_r0 != nullptr)
+                ? (src_embeds_r0 + uint64_t(off) * KIMI_HIDDEN)
+                : nullptr;
+            kimi_comm_v5_prefill_bcast_bf16_rows_send(args.comm_mem, wave_src, n, KIMI_HIDDEN, 0u, sl, cst);
+            KIMI_PREFILL_SIM_SENDS_READY(cst);
+            kimi_comm_v5_prefill_bcast_bf16_rows_wait(args.comm_mem, bank0, d_dst_bank_rows + off,
+                                                      n, KIMI_HIDDEN, 0u, sl, cst);
+            ga_live_mask |= (1u << sl);
+            pf_slot_cur   = (sl + 1u) & PF_SLOT_MASK;
+        }
+        return true;
+    }
+#endif
 
     // Sliding-window pipelined prefill AllReduce (BF16), W_win <= PF_W_MAX guarantees >= 1 clean slot always
     void comm_pf_ar_bf16(const __nv_bfloat16* in_p, __nv_bfloat16* out_p,
@@ -3403,6 +3480,59 @@ struct PrefillChunk {
                 kimi::launch_embed_gather(args.embed_table, ws.bank[0], nullptr, ws.d_toks, M, st);
             }
         });
+#if KIMI_VISION
+        if (args.vision_inject.num_embeds > 0u) {
+            kimi::vision::ChunkInjectLayout vlay{};
+            vlay.pingpong_active = pingpong_active;
+            vlay.seq_sp          = seq_sp;
+            vlay.pp_M0           = pp_M0;
+            vlay.h0_r0           = h0_r0;
+            vlay.my_h0           = my_h0;
+            vlay.h1_r0           = h1_r0;
+            vlay.my_h1           = my_h1;
+            vlay.my_r0           = my_r0;
+            vlay.my_rows         = my_rows;
+            const bool is_src_rank = !rdma || (args.comm_mem && args.comm_mem->rank == 0u);
+            kimi::vision::ChunkInjectPlan local_plan{};
+            auto& vplan = args.vision_inject.scratch ? *args.vision_inject.scratch : local_plan;
+            if (!kimi::vision::plan_chunk_injection(h_tokens, M, start_pos, args.vision_inject,
+                                                    vlay, is_src_rank, vplan)) {
+                if (rdma && args.comm) kimi_comm_v5_inject_error(args.comm, COMM_V5_ERR_STOPPED);
+                drain_all();
+                return KIMI_FAST_ERR_INVALID_ARG;
+            }
+            if (vplan.chunk_count > 0u) {
+                if (!ws.d_vision_dst_rows || vplan.chunk_count > ws.vision_rows_cap()) {
+                    if (rdma && args.comm) kimi_comm_v5_inject_error(args.comm, COMM_V5_ERR_STOPPED);
+                    drain_all();
+                    return KIMI_FAST_ERR_INVALID_ARG;
+                }
+                if (cudaMemcpyAsync(ws.d_vision_dst_rows, vplan.dst_bank_rows.data(),
+                                    size_t(vplan.chunk_count) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                    cudaStreamSynchronize(st) != cudaSuccess) {
+                    (void)cudaStreamSynchronize(st);
+                    if (rdma && args.comm) kimi_comm_v5_inject_error(args.comm, COMM_V5_ERR_STOPPED);
+                    drain_all();
+                    return KIMI_FAST_ERR_CUDA;
+                }
+                const __nv_bfloat16* chunk_src_r0 = is_src_rank
+                    ? (static_cast<const __nv_bfloat16*>(args.vision_inject.d_embeds_r0) +
+                       uint64_t(vplan.first_embed_idx) * KIMI_HIDDEN)
+                    : nullptr;
+                tmr->record(prof ? prof->ms_embed : dummy_ms, [&]() {
+                    if (rdma) {
+                        (void)collectives.bcast_vision_inject_rows(
+                            chunk_src_r0, ws.bank[0], ws.d_vision_dst_rows, vplan.chunk_count, st);
+                    } else {
+                        vision_overwrite_rows_bf16_kernel<<<vplan.chunk_count, 256u, 0, st>>>(
+                            chunk_src_r0, ws.bank[0], ws.d_vision_dst_rows, vplan.chunk_count, KIMI_HIDDEN);
+                    }
+                });
+                if (cudaGetLastError() != cudaSuccess) return fail_cuda("vision_inject", 0u);
+            }
+        }
+#endif
         return KIMI_FAST_OK;
     }
 
@@ -7145,8 +7275,10 @@ KimiFastStatus exec_packed_prefill_pair_v7(const PackedPrefillMember& first, con
         if (rc != KIMI_FAST_OK) break;
         supported &= packed_attention_supported(*c);
         c->prepare_ffn_workspace();
+        if (c == &b) handoff_slots(a, b);
         rc = c->gather_embeddings();
     }
+    handoff_slots(b, a);
     // Page maps and embeddings are workspace-only. Check the original MLA
     // dispatch on every rank before writing either sequence or running RDMA.
     bool declined = false;

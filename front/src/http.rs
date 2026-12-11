@@ -1379,32 +1379,13 @@ async fn dispatch_inner(
             "text/plain; version=0.0.4; charset=utf-8",
             state.metrics.render_prometheus(),
         ),
-        (Method::GET, "/v1/models") => json_resp(
-            StatusCode::OK,
-            json!({
-                "object": "list",
-                "data": [{
-                    "id": state.model_id,
-                    "object": "model",
-                    "created": state.created,
-                    "owned_by": "kimi-fast",
-                    "max_model_len": state.max_model_len,
-                }]
-            }),
-        ),
+        (Method::GET, "/v1/models") => json_resp(StatusCode::OK, json!({
+            "object": "list", "data": [model_description(&state)]
+        })),
         (Method::GET, p) if p.starts_with("/v1/models/") => {
             let id = &p["/v1/models/".len()..];
             if state.serves_model(id) {
-                json_resp(
-                    StatusCode::OK,
-                    json!({
-                        "id": state.model_id,
-                        "object": "model",
-                        "created": state.created,
-                        "owned_by": "kimi-fast",
-                        "max_model_len": state.max_model_len,
-                    }),
-                )
+                json_resp(StatusCode::OK, model_description(&state))
             } else {
                 err_resp(StatusCode::NOT_FOUND, format!("model not found: {id}"))
             }
@@ -1596,6 +1577,21 @@ async fn run_health_probe(
     .map_err(|e| format!("probe worker failed: {e}"))?
 }
 
+fn model_description(state: &AppState) -> Value {
+    #[allow(unused_mut)]
+    let mut model = json!({
+        "id": state.model_id, "object": "model", "created": state.created,
+        "owned_by": "kimi-fast", "max_model_len": state.max_model_len,
+    });
+    #[cfg(feature = "KIMI_VISION")]
+    if let Some(on) = state.engine.vision {
+        model["vision"] = json!(on);
+        model["vision_preferred_rank"] = json!(state.engine.vision_preferred_rank);
+        model["vision_tower_rank"] = json!(state.engine.vision_tower_rank);
+    }
+    model
+}
+
 async fn handle_chat(
     body: &[u8],
     state: Arc<AppState>,
@@ -1606,6 +1602,8 @@ async fn handle_chat(
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
+    #[cfg(feature = "KIMI_VISION")]
+    let mut req = req;
     let req_id = state.next_id("chatcmpl");
     let log = ReqLog::new(&req_id, started);
     let stops = match validate_common(
@@ -1649,6 +1647,14 @@ async fn handle_chat(
         .or(req.chat_template_kwargs.reasoning_effort.as_deref())
         .or(req.chat_template_kwargs.thinking_effort.as_deref());
     let render_started = Instant::now();
+    #[cfg(feature = "KIMI_VISION")]
+    let images = if state.engine.vision == Some(true) && crate::vision::has_images(&req.messages) {
+        match crate::vision::prepare_request(std::mem::take(&mut req.messages)).await {
+            Ok(Ok((messages, images))) => { req.messages = messages; images }
+            Ok(Err(e)) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
+            Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        }
+    } else { Vec::new() };
     let (rendered, prompt_ids) = match state.tokenizer.chat_prompt(
         &req.messages,
         RenderOptions {
@@ -1665,6 +1671,10 @@ async fn handle_chat(
             return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e));
         }
     };
+    #[cfg(feature = "KIMI_VISION")]
+    if !images.is_empty() && !crate::vision::matches_prompt(&images, &prompt_ids) {
+        return rejected(&log, err_resp(StatusCode::BAD_REQUEST, "tokenized media spans differ from the image patch grids"));
+    }
     let prompt_len = prompt_ids.len();
     // The new turn starts at a message tag, where tokenization splits anyway, so its token
     // count is the tail of the prompt's. A first turn has no earlier answer to compare with.
@@ -1712,6 +1722,8 @@ async fn handle_chat(
                     created,
                     model_name,
                     prompt_ids,
+                    #[cfg(feature = "KIMI_VISION")]
+                    images,
                     rendered.starts_thinking,
                     max_tokens,
                     stops,
@@ -1742,6 +1754,8 @@ async fn handle_chat(
                         created,
                         model_name,
                         prompt_ids,
+                        #[cfg(feature = "KIMI_VISION")]
+                        images,
                         rendered.starts_thinking,
                         max_tokens,
                         stops,
@@ -1774,6 +1788,8 @@ async fn handle_chat(
         Ok(run_chat_sync_batched(
             &state,
             prompt_ids,
+            #[cfg(feature = "KIMI_VISION")]
+            images,
             rendered.starts_thinking,
             max_tokens,
             &stops,
@@ -1794,6 +1810,8 @@ async fn handle_chat(
             run_chat_sync(
                 &st,
                 &prompt_ids,
+                #[cfg(feature = "KIMI_VISION")]
+                images,
                 rendered.starts_thinking,
                 max_tokens,
                 &stops,
@@ -1990,14 +2008,14 @@ struct ChatOutputPipeline<'a> {
 impl<'a> ChatOutputPipeline<'a> {
     fn new(
         tok: &'a KimiTokenizer,
-        starts_thinking: bool,
+        parser: ResponseParser,
         stops: Vec<String>,
         collect_lps: bool,
     ) -> Self {
         Self {
             tok,
             decoder: StreamDecoder::new(tok, true),
-            parser: ResponseParser::new(starts_thinking),
+            parser,
             stop_filter: StopFilter::new(stops),
             events: Vec::new(),
             legacy_events: Vec::new(),
@@ -2299,6 +2317,8 @@ fn run_chat_stream(
     created: u64,
     model_name: String,
     prompt_ids: Vec<u32>,
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: Vec<String>,
@@ -2323,17 +2343,24 @@ fn run_chat_stream(
         return;
     }
 
-    let mut pipeline =
-        ChatOutputPipeline::new(&state.tokenizer, starts_thinking, stops, top_logprobs.is_some());
+    let mut pipeline = ChatOutputPipeline::new(
+        &state.tokenizer,
+        ResponseParser::new(starts_thinking),
+        stops,
+        top_logprobs.is_some(),
+    );
     let mut tool_calls = StreamToolCalls::default();
     let mut generated_local = 0usize;
     let mut sse_aborted = false;
 
-    let result = state.engine.generate_steps_with_logprobs(
+    let result = state.engine.generate_chat(
         &prompt_ids,
+        #[cfg(feature = "KIMI_VISION")]
+        images,
         max_tokens,
         state.tokenizer.stop_ids(),
         top_logprobs,
+        None,
         || tx.is_closed(),
         |d, a| state.metrics.record_spec_step(d, a),
         |step_tokens, step_lps| {
@@ -2442,6 +2469,8 @@ async fn run_chat_stream_batched(
     created: u64,
     model_name: String,
     prompt_ids: Vec<u32>,
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: Vec<String>,
@@ -2470,7 +2499,7 @@ async fn run_chat_stream_batched(
 
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelGuard::new(cancel.clone(), state.clone());
-    let mut rx = match state.engine.submit_batch(
+    let mut rx = match state.engine.submit_chat(
         BatchGenParams {
             prompt: prompt_ids,
             max_tokens,
@@ -2481,6 +2510,8 @@ async fn run_chat_stream_batched(
             top_logprobs,
         },
         cancel.clone(),
+        #[cfg(feature = "KIMI_VISION")]
+        images,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -2493,8 +2524,12 @@ async fn run_chat_stream_batched(
         }
     };
 
-    let mut pipeline =
-        ChatOutputPipeline::new(&state.tokenizer, starts_thinking, stops, top_logprobs.is_some());
+    let mut pipeline = ChatOutputPipeline::new(
+        &state.tokenizer,
+        ResponseParser::new(starts_thinking),
+        stops,
+        top_logprobs.is_some(),
+    );
     let mut tool_calls = StreamToolCalls::default();
     let mut cached_tokens = 0usize;
     let mut final_res: Result<(usize, bool, SpecStats), String> = Err(
@@ -2647,6 +2682,8 @@ async fn run_chat_stream_batched(
 async fn run_chat_sync_batched(
     state: &AppState,
     prompt_ids: Vec<u32>,
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: &[String],
@@ -2658,7 +2695,7 @@ async fn run_chat_sync_batched(
     log: &ReqLog,
 ) -> Result<ChatResult, String> {
     state.metrics.record_prompt_tokens(prompt_ids.len() as u64);
-    let mut rx = state.engine.submit_batch(
+    let mut rx = state.engine.submit_chat(
         BatchGenParams {
             prompt: prompt_ids,
             max_tokens,
@@ -2669,6 +2706,8 @@ async fn run_chat_sync_batched(
             top_logprobs,
         },
         cancel.clone(),
+        #[cfg(feature = "KIMI_VISION")]
+        images,
     )?;
 
     collect_batch_chat_events(
@@ -2699,7 +2738,7 @@ async fn collect_batch_chat_events(
 ) -> Result<ChatResult, String> {
     let mut pipeline = ChatOutputPipeline::new(
         tokenizer,
-        starts_thinking,
+        ResponseParser::buffered(starts_thinking, stops),
         stops.to_vec(),
         collect_logprobs,
     );
@@ -2796,6 +2835,8 @@ async fn collect_batch_chat_events(
 fn run_chat_sync(
     state: &AppState,
     prompt_ids: &[u32],
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: &[String],
@@ -2807,7 +2848,7 @@ fn run_chat_sync(
     log.single_stream_admitted();
     let mut pipeline = ChatOutputPipeline::new(
         &state.tokenizer,
-        starts_thinking,
+        ResponseParser::buffered(starts_thinking, stops),
         stops.to_vec(),
         top_logprobs.is_some(),
     );
@@ -2820,8 +2861,10 @@ fn run_chat_sync(
 
     let is_forced = forced_tokens.is_some();
     state.metrics.record_prompt_tokens(prompt_ids.len() as u64);
-    let (_engine_gen, hit_stop, stats) = state.engine.generate_steps_with_logprobs_forced(
+    let (_engine_gen, hit_stop, stats) = state.engine.generate_chat(
         prompt_ids,
+        #[cfg(feature = "KIMI_VISION")]
+        images,
         max_tokens,
         state.tokenizer.stop_ids(),
         top_logprobs,
@@ -3536,7 +3579,7 @@ mod tests {
         let tok = KimiTokenizer::from_bytes(&serde_json::to_vec(&bl_json).unwrap()).unwrap();
         // Sequence: reasoning ("plan") -> markup -> visible ("caf", C3, A9) -> held stop prefix ("ST", "OP") -> never emitted.
         let toks = [10u32, 1, 11, 2, 0, 12, 2, 13, 14, 15, 18, 19, 13];
-        let mut pipe = ChatOutputPipeline::new(&tok, true, vec!["STOP".into()], true);
+        let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(true), vec!["STOP".into()], true);
         let mut evs = Vec::new();
         for (i, &t) in toks.iter().enumerate() {
             let lp = TokenLogprob {
@@ -3610,10 +3653,25 @@ mod tests {
     }
 
     #[test]
+    fn disabled_thinking_emits_an_sse_content_delta_on_the_first_plain_token() {
+        let tok = pipeline_tokenizer();
+        for collect_lps in [false, true] {
+            let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(false), vec![], collect_lps);
+            let mut events = Vec::new();
+            assert!(pipe.push_token(10, Some(&logprob_for(0, 10)), &mut events));
+            assert_eq!(events.len(), 1);
+            let chunk = tracked_event_to_sse_chunk(
+                events.pop().unwrap(), "id", 0, "kimi", &mut StreamToolCalls::default(),
+            ).unwrap();
+            assert_eq!(chunk["choices"][0]["delta"], json!({ "content": "plan" }));
+        }
+    }
+
+    #[test]
     fn held_stop_prefix_does_not_join_content_across_a_tool_call_or_reasoning() {
         let tok = pipeline_tokenizer();
         for lps in [false, true] {
-            let mut pipe = ChatOutputPipeline::new(&tok, true, vec!["STOP".into()], lps);
+            let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(true), vec!["STOP".into()], lps);
             let mut evs = Vec::new();
             for (i, &t) in CONTENT_TOOL_CONTENT.iter().enumerate() {
                 assert!(pipe.push_token(t, Some(&logprob_for(i, t)), &mut evs), "lps={lps}");
@@ -3651,7 +3709,7 @@ mod tests {
 
         // The same holds across a reasoning span, and a stop inside one channel still matches.
         let toks = [13u32, 18, 0, 11, 2, 10, 1, 11, 2, 0, 12, 2, 19, 13];
-        let mut pipe = ChatOutputPipeline::new(&tok, false, vec!["STOP".into()], false);
+        let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(false), vec!["STOP".into()], false);
         let mut evs = Vec::new();
         for &t in &toks {
             pipe.push_token(t, None, &mut evs);
@@ -3661,7 +3719,7 @@ mod tests {
             (String::new(), String::new(), ToolCallAccumulator::default(), None);
         absorb_tracked_events(&mut evs, &mut r, &mut c, &mut calls, &mut none);
         assert_eq!((r.as_str(), c.as_str(), pipe.stop_matched()), ("plan", "cafSTOPcaf", false));
-        let mut pipe = ChatOutputPipeline::new(&tok, false, vec!["STOP".into()], false);
+        let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(false), vec!["STOP".into()], false);
         let mut evs = Vec::new();
         for &t in &[13u32, 18, 19, 13] {
             if !pipe.push_token(t, None, &mut evs) {
@@ -3677,7 +3735,7 @@ mod tests {
         let reasoning_tokens = 5000usize;
         let mut toks: Vec<u32> = vec![10; reasoning_tokens];
         toks.extend_from_slice(&CONTENT_TOOL_CONTENT[1..]);
-        let mut pipe = ChatOutputPipeline::new(&tok, true, Vec::new(), true);
+        let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(true), Vec::new(), true);
         let mut evs = Vec::new();
         let mut max_pending = 0usize;
         for (i, &t) in toks.iter().enumerate() {
