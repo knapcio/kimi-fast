@@ -6588,8 +6588,9 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
     return rc;
 }
 
+extern "C++" {
 // A refused reservation may yield to another candidate only after every rank has had a chance to fence.
-extern "C++" template<class Step>
+template<class Step>
 static int32_t run_reservation(kimi::KimiEngine* eng, Step attempt) {
     auto step = [&] { return agree_recoverable_status(eng, attempt()); };
 #if KIMI_PARTIAL_TIP_CACHE
@@ -6605,6 +6606,7 @@ static int32_t run_reservation(kimi::KimiEngine* eng, Step attempt) {
     return step();
 #endif
 }
+}  // extern "C++"
 
 // One concurrent prefill slice. The candidate the rule chooses (sched_v7/prefill_pick.h) runs; when its reservation is
 // refused before any forward (KIMI_BATCH_ERR_ADMISSION, agreed on every rank, nothing changed), the next candidate by
