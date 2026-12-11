@@ -472,9 +472,9 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 
 **In short:** the switches in the table below (except `KIMI_IRLS_FIRST_REFIT`, a value) are listed in
 `KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) and default to `1` in their own headers, so a plain `make` builds the
-measured `v1.5.2` configuration. Turn one off with `-D<NAME>=0`, or all of them with
+measured `v1.6.0` configuration. Turn one off with `-D<NAME>=0`, or all of them with
 `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` (the `v1.5.0` configuration, for A/B runs). The last five rows are new
-in `v1.5.2`. The Makefile describes every switch; where each one is agreed between the ranks is in
+in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every switch; where each one is agreed between the ranks is in
 [v151-switches.md](v151-switches.md).
 
 | Switch | Default (`1`) | Same bytes as `0` | Agreed by |
@@ -491,7 +491,6 @@ in `v1.5.2`. The Makefile describes every switch; where each one is agreed betwe
 | `KIMI_C1_RESIDUAL_FUSED` | one-stream sharded pass fuses the attention and dense-FFN residual adds into the all-reduce epilogues (`src/c1_residual_fusion.h`) | yes | — |
 | `KIMI_C1_SHORT_UNFUSED` | short one-stream FP32 steps (up to `12` rows, `2,048` tokens) fold the top-16 experts before the all-reduce (`include/kimi_kernels.cuh`) | yes | — |
 | `KIMI_DSPARK_SHORTLIST_MERGE` | the drafter merges the ranks' sorted shortlists after the all-gather (`include/kimi_dspark_shortlist.h`) | yes | — |
-| `KIMI_PREFILL_DSA_THRESH` | sharded prefill switches to two-stage DSA above 8,192 tokens and enables shard or slab pruning above 32,768 keys | yes | `switch_flags` bit `27` (geometry agreement bit `28`), threshold record |
 | `KIMI_DSA_GLOBAL_THRESHOLD` | sharded DSA prefill selects in two stages with a certified seed floor (`prefill_v7/dsa_threshold.h`) | yes | readiness vote |
 | `KIMI_LONGCTX_CTRL_SLIM` | one-stream sharded DSA sends scores and slots; the KV gather uses at most two rounds and one tail launch (`src/longctx_ctrl.h`) | yes | readiness vote |
 | `KIMI_MLA_LOCAL_MIRROR` | each rank keeps a local copy of the committed MLA rows of one sequence of `2,304` to `16,384` tokens, so the one-stream pass needs no gather; `432 MiB` per rank (`src/mla_local_mirror.h`) | yes | `switch_flags` bit `1`; bounds in `mla_mirror_window` |
@@ -506,16 +505,21 @@ in `v1.5.2`. The Makefile describes every switch; where each one is agreed betwe
 | `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS` | the replicated-router prefill gather keeps only each rank's own candidate rows (`comm_v5/router_rows.h`) | yes | `switch_flags` bit `9` |
 | `KIMI_PREFILL_KDA_L2` | KDA prefill in `192`-row WY slabs that fit in L2, aligned to the `64`-token chunks (`prefill_v7/kda_wy_v7.cuh`) | yes | — |
 | `KIMI_STATIC_ROW_FUSE` | fused decode kernels: the three MLA input norms in one kernel, the AttnRes buffer cleared inside the AttnRes norm kernel (chains `2` and `3`, `include/kimi_kernels.cuh`) | yes | — |
+| `KIMI_REPL_HEAD_DEMOTE` | cached replicated head pages of long sequences are demoted when they finish; admission charges strict head owners | cache placement and admission only, no NVMe bit | decision-policy bit `26` |
+| `KIMI_PARTIAL_TIP_CACHE` | up to four released partial pages and their KDA state are kept, so a prefix hit can end inside a page | no: other cached prefix state | decision-policy bit `27`, `switch_flags` bit `12` (NVMe key) |
+| `KIMI_COALESCE_COLD_PREFIX` | requests that share an uncached prefix capture shared KDA boundaries and retry when the producer's prefill completes | scheduling only, no NVMe bit | decision-policy bit `28` |
+| `KIMI_PREFILL_DSA_THRESH` | sharded prefill switches to two-stage DSA above `8,192` tokens and enables shard or slab pruning above `32,768` keys; exact selector `8,192` / `32,768` / `32,768` (`prefill_v7/dsa_dispatch.h`) | yes | `switch_flags` bits `27` / `28`, threshold record |
+| `KIMI_TURBO_DECODE_DYNK`, `KIMI_TURBO_EDV_SPECIAL_GUARD` | `--turbo` only: C=1 draft rows on layers `9..84` keep the experts that hold `75 %` of their post-EDV gate mass (`include/kimi_decode_dynk.h`); rows at and after control tokens stay exact (`src/edv_special.h`) | default mode unchanged | `switch_flags` bit `16`, effective bits `17..26` (NVMe key with `--turbo`), control-token bitmap |
 
 `-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` extends the mirror to `32,768` tokens for another `432 MiB` per rank (at
 `32K` context it cut the step by `3.4 ms`). Both bounds of the window are part of the startup agreement, and the
 ranks vote on the memory plan before they allocate the scheduler.
 
 Chain `1` of the fused decode kernels (`KIMI_STATIC_ROW_FUSE_FB`) stays at `0`: it is slower on steps of `8` or more
-rows. `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX` also default to `0`: a code
-review found eviction and admission defects under KV memory pressure in the first two, and a stall in the third
-([running.md](running.md#release-build-settings)). `kimi-serve` accepts a prefix hit that ends inside a page, which
-only `KIMI_PARTIAL_TIP_CACHE` produces, and resumes prefill at that token
+rows. `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX` defaulted to `0` in `v1.5.2`
+([running.md](running.md#release-build-settings)) and default to `1` since the `v1.6.0` prefix-cache fixes.
+`kimi-serve` accepts a prefix hit that ends inside a page, which only `KIMI_PARTIAL_TIP_CACHE` produces, and resumes
+prefill at that token
 ([decision policy](v151-switches.md#decision-policy-sched_v7sched_policy_versionh)).
 
 With `--turbo` the estimator keeps the long-prompt prior and the regular refit interval: with the lossy expert filter
@@ -556,7 +560,7 @@ order, or a decision every rank must take identically is in it as a named field 
   read their entries. With `--turbo` the effective bits of the tensor-core and FP16 kernels give other keys.
 - A build with the short-prompt prior sends its prior values in a `40`-byte `KIMISP01` record right after the digest,
   compared the same way.
-- Every bit added in `v1.5.1` and `v1.5.2`, its switch and whether it enters the NVMe fingerprint:
+- Every bit added in `v1.5.1`, `v1.5.2` and `v1.6.0`, its switch and whether it enters the NVMe fingerprint:
   [v151-switches.md](v151-switches.md).
 - Bits added in `v1.5.0`: `spec_dyn_m` bit `26` (per-sequence estimator), `27` (acquire protocol), `28` (graph-cache
   policy), `29` (`C=1` drafting resumes after a shared step), `30` (boot batch-arena vote), `31` (committed-only SAM
@@ -586,7 +590,8 @@ when the stored KV and KDA formats are unchanged:
 | `9` | The same as `8` with the wide-copy gate off (`KIMI_WIDE_COPY_GATE=0`) |
 | `10 / 11` | Restore preparation is agreed before a sharded KV gather. Disk restores pin their RAM ancestors. |
 | `12 / 13` | Refused subsets yield to runnable peers. Partial plans can fence and retry before launch. Admission credits reclaimable replicas across the requested head pages. |
-| `14 / 15` | Decode reserves KV before launch. Restore votes cover copy completion. Admission credits matching replica leaves until publication. |
+| `14 / 15` | Decode reserves KV before launch. Restore votes cover copy completion. Admission credits matching replica leaves until publication. `v1.6.0` with the serving switches off; `16 / 17` with `--kv-admission-cap` (ordered allocation quote) |
+| `114 / 115` | `v1.6.0` default: the same with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` on (their bits `26..28` added); `116 / 117` with `--kv-admission-cap` |
 
 ### When ranks disagree
 
@@ -816,7 +821,8 @@ Measured on the same process before and after the pool ran out: `63.5 → 59.2 t
 - **Counters.** Rank 0 logs `replicated head pages: cache evictions=N sharded head pages=M long-prompt head pages=K`
   whenever a counter changes. `sharded head pages` counts head pages that had to be sharded for lack of replicated
   pages, including pages restored from the NVMe cache.
-- Scheduler decision-policy base `12` (`13` with the wide-copy gate off). `sched_v7/test_repl_head_sched_host.cpp`
+- Scheduler decision-policy revision `14` (`15` with the wide-copy gate off), `114` / `115` with any of the serving
+  switches on (the default). `sched_v7/test_repl_head_sched_host.cpp`
   runs the scheduler in metadata-only mode on the host: short requests, eviction order against a reference scan, and
   rank-identical results after a mixed load.
 

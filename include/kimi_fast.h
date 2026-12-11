@@ -7,9 +7,10 @@
 #define KIMI_SHORT_SUFFIX_DECODE_PASS 0
 #endif
 
-// In turbo EDV and decode dynamic K, pin every expert for a control token and its direct children.
+// In turbo EDV and decode dynamic K, pin every expert for a control token and its direct children (default 1 since
+// v1.6.0; acts only with --turbo).
 #ifndef KIMI_TURBO_EDV_SPECIAL_GUARD
-#define KIMI_TURBO_EDV_SPECIAL_GUARD 0
+#define KIMI_TURBO_EDV_SPECIAL_GUARD 1
 #endif
 #if KIMI_TURBO_EDV_SPECIAL_GUARD != 0 && KIMI_TURBO_EDV_SPECIAL_GUARD != 1
 #error "KIMI_TURBO_EDV_SPECIAL_GUARD must be 0 or 1"

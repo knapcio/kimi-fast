@@ -4,13 +4,14 @@
 #include <cstdint>
 #include <type_traits>
 
-// Lossy C=1 tree-verify draft routing on layers 9..84, enabled only under --turbo.
+// Lossy C=1 tree-verify draft routing on layers 9..84, enabled only under --turbo (default 1 since v1.6.0).
 #ifndef KIMI_TURBO_DECODE_DYNK
-#define KIMI_TURBO_DECODE_DYNK 0
+#define KIMI_TURBO_DECODE_DYNK 1
 #endif
-// Minimum fraction of each draft row's post-EDV gate mass, before renormalization.
+// Minimum fraction of each draft row's post-EDV gate mass, before renormalization (75 since v1.6.0: turbo quick
+// 46.35 tok/s vs 44.29 with dynamic K off, quality set 30/30).
 #ifndef KIMI_TURBO_DECODE_DYNK_PCT
-#define KIMI_TURBO_DECODE_DYNK_PCT 85
+#define KIMI_TURBO_DECODE_DYNK_PCT 75
 #endif
 // Collect cumulative device counters and synchronize for rank 0 release/shutdown reports.
 #ifndef KIMI_TURBO_DECODE_DYNK_STATS

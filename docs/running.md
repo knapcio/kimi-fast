@@ -292,17 +292,17 @@ done
 
 ### Release build settings
 
-- A plain `make` builds the configuration the `v1.5.2` numbers were measured with. Nothing has to be passed to `make`.
+- A plain `make` builds the `v1.6.0` default configuration. Nothing has to be passed to `make`.
 - Every switch in `KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) can be turned off with `-D<NAME>=0`, for example
   `make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0` for the `v1.5.1` wide verify kernels.
   `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all of them off for A/B runs
   ([internals.md](internals.md#default-build-switches)).
 - All 6 ranks must use the same build.
 
-Three serving switches stay opt-in build flags (default `0`). A code review found the defects below; fixes are
-planned for `v1.6.0`.
+Since `v1.6.0` the three serving switches default to `1`. In `v1.5.2` they were opt-in because of the review
+findings below, which the `v1.6.0` prefix-cache fixes address.
 
-| Switch | What it does | Review finding |
+| Switch | What it does | `v1.5.2` review finding |
 |---|---|---|
 | `KIMI_REPL_HEAD_DEMOTE` | Demotes the cached replicated head pages of long sequences when they finish | Eviction and admission defects under KV memory pressure |
 | `KIMI_PARTIAL_TIP_CACHE` | Also caches the last, partly filled KV page and its KDA state, so a prefix hit can end inside a page | Eviction and admission defects under KV memory pressure |

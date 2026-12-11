@@ -165,8 +165,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_CMS_WIDE=0     (--turbo BF16-wire routed c_ms: one call of up to 100 rows on the
 #        FP32 routed c_ms grid instead of 16-row calls on min(rows, 4) CTAs; same output bits; default 1;
 #        comm_v5/kimi_comm_v5.h; StartupDigest config_flags bit 5)
-#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_SPECIAL_GUARD=1  (--turbo EDV and decode dynamic K pin the full top-16 for
-#        special-token rows and their direct children. Default 0. Effective switch_flags bit 26 and the tokenizer
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_SPECIAL_GUARD=0  (--turbo EDV and decode dynamic K pin the full top-16 for
+#        special-token rows and their direct children. Default 1. Effective switch_flags bit 26 and the tokenizer
 #        ID bitmap enter startup agreement. The NVMe key includes bit 26 and the sorted ID-list hash. Rust front auto-detects
 #        the guarded init ABI. GPU test: build/test_v8_batch --edv-special-guard)
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=0    (--turbo Foveated-EDV in batched steps: every drafted stream's rows
@@ -197,14 +197,15 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        and NVMe share only blocks before that tail; default 0 = not compiled; StartupDigest config_flags bit 15 (with
 #        --turbo), use_prefill_v7 bit 3 of the NVMe fingerprint copy; include/kimi_prefill_dynk.h,
 #        test_prefill_v7 test 16)
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DSA_THRESH=0 (disable tuned prefill DSA dispatch; default on; test_prefill_v7 26).
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DSA_THRESH=0 (disable tuned prefill DSA dispatch; default 1; test_prefill_v7 26;
+#        StartupDigest switch_flags bit 27 and a threshold record, geometry agreement bit 28).
 #        KIMI_PREFILL_DSA_TWO_STAGE_MIN_TOKENS=8192, KIMI_PREFILL_DSA_PRUNE_MIN_KEYS=32768 and
 #        KIMI_PREFILL_DSA_SLAB_PRUNE_MIN=32768 are strict cutoffs (off: 16384/8192/8192). The local cutoff
 #        uses the smallest live shard. The stage cutoff applies to eligible full-prefix sharded passes.
 #        Add -DKIMI_PREFILL_DSA_THRESH_CHECK=1 to compare committed KV, ordered keys, and attention output against the original selector.
-#   make 'EXTRA_CXXFLAGS=-DKIMI_TURBO_DECODE_DYNK=1 -DKIMI_TURBO_DECODE_DYNK_PCT=85' (default off, --turbo only)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_DECODE_DYNK=0 (default 1, acts only with --turbo; -DKIMI_TURBO_DECODE_DYNK_PCT=<n>)
 #        C=1 tree-verify draft rows on layers 9..84 reuse experts across rows after EDV. Minimum retained mass is
-#        an integer percent (default 85, sweep 75 / 80 / 85). Row 0 stays exact. Startup switch_flags bit 16 marks
+#        an integer percent (default 75; sweep 75 / 80 / 85). Row 0 stays exact. Startup switch_flags bit 16 marks
 #        compilation. Under --turbo the NVMe key includes policy 3 in bits 17..18 and the threshold in bits 19..25.
 #        Add -DKIMI_TURBO_DECODE_DYNK_STATS=1 for cumulative kept-pick and union reports at release/shutdown (default 0).
 #   make EXTRA_CXXFLAGS=-DKIMI_DSA_GLOBAL_THRESHOLD=0 (two-stage sharded DSA prefill: certified seed floor and compact

@@ -1,9 +1,11 @@
 # kimi_switches.mk — switch helpers shared by ../Makefile and prefill_v7/Makefile.
 #
 # KIMI_DEFAULT_ON_SWITCHES: build switches whose header default is 1 (the configuration measured for v1.5.1, then the
-# v1.5.2 additions from KIMI_L2_PF_WIDE on; KIMI_MLA_MIRROR_FIRST_TOKENS is a value, 2304 since v1.5.2). Each
-# stays overridable with -D<NAME>=0; the defaults themselves live in the switch's own header (docs/internals.md,
-# "Default build switches"). The --turbo switches among them act only with --turbo.
+# v1.5.2 additions from KIMI_L2_PF_WIDE on, then the v1.6.0 additions from KIMI_REPL_HEAD_DEMOTE on;
+# KIMI_MLA_MIRROR_FIRST_TOKENS is a value, 2304 since v1.5.2, and KIMI_TURBO_DECODE_DYNK_PCT one, 75 since v1.6.0).
+# Each stays overridable with -D<NAME>=0; the defaults themselves live in the switch's own header (docs/internals.md,
+# "Default build switches"; docs/v151-switches.md for the startup agreement). The --turbo switches among them
+# (KIMI_TURBO_*) act only with --turbo.
 KIMI_DEFAULT_ON_SWITCHES := \
 	KIMI_MLA_SMEM_PITCH17 KIMI_MLA_KEY_TILES KIMI_DSA_KEY_REGS KIMI_DSA_SCORE_TREE KIMI_UNION_BITMAP \
 	KIMI_KDA_LINEAR_FAST KIMI_DSPARK_KV_ONE_CALL KIMI_DSPARK_GQA_TILED KIMI_DSPARK_EPILOGUE_FUSED \
@@ -14,7 +16,8 @@ KIMI_DEFAULT_ON_SWITCHES := \
 	KIMI_TURBO_KDA_FP16 \
 	KIMI_L2_PF_WIDE KIMI_WIDE_DECODE_FAST KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS KIMI_PREFILL_KDA_L2 \
 	KIMI_STATIC_ROW_FUSE \
-	KIMI_REPL_HEAD_DEMOTE KIMI_PARTIAL_TIP_CACHE KIMI_COALESCE_COLD_PREFIX KIMI_PREFILL_DSA_THRESH
+	KIMI_REPL_HEAD_DEMOTE KIMI_PARTIAL_TIP_CACHE KIMI_COALESCE_COLD_PREFIX KIMI_PREFILL_DSA_THRESH \
+	KIMI_TURBO_DECODE_DYNK KIMI_TURBO_EDV_SPECIAL_GUARD
 
 # Every default-on switch off, with the v1.5.0 estimator (no short-prompt prior, first refit after 100 steps): the
 # v1.5.0 configuration of these switches, for A/B builds. make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'

@@ -1,8 +1,10 @@
-# v1.5.1 / v1.5.2 switches: startup agreement and decision policy
+# Build switches (v1.5.1 to v1.6.0): startup agreement and decision policy
 
-This file lists how the six ranks agree on the build switches of the `v1.5.1` and `v1.5.2` packages: which field or
-bit of the startup agreement carries each one, and whether it changes the NVMe prefix-cache key. Bits are never
-reused between releases. The Makefile describes what each switch does;
+This file lists how the six ranks agree on the build switches of the `v1.5.1`, `v1.5.2` and `v1.6.0` packages: which
+field or bit of the startup agreement carries each one, and whether it changes the NVMe prefix-cache key. It is the
+one table of StartupDigest `switch_flags` bits and the one table of decision-policy bits and versions: a branch takes
+its bits here when it is merged, and bits are never reused between releases. The file keeps its `v151` name because
+other documents link to it. The Makefile describes what each switch does;
 [internals.md](internals.md#default-build-switches) explains the default ones.
 
 **Default on.** `KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk` lists the switches whose header default is `1`. A
@@ -19,11 +21,14 @@ configuration, for A/B runs).
 - New in `v1.5.2`: `KIMI_L2_PF_WIDE`, `KIMI_WIDE_DECODE_FAST`, `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`,
   `KIMI_PREFILL_KDA_L2` and `KIMI_STATIC_ROW_FUSE` (fused-kernel chains `2` and `3`).
 - New in `v1.6.0`: the serving switches `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and
-  `KIMI_COALESCE_COLD_PREFIX` (prefix-cache fixes, decision-policy bits 26..28 below).
-- New in `v1.6.0`: `KIMI_PREFILL_DSA_THRESH`. The 8,192 / 32,768 / 32,768 cutoffs improved measured cold prefill
-  by 2.2–4.3% on 14K–58K prompts with identical outputs.
-- Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`) and the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304`
-  to `KIMI_MLA_MIRROR_CAPACITY_TOKENS=16384` (`v1.5.1`: `8192` to `16384`).
+  `KIMI_COALESCE_COLD_PREFIX` (prefix-cache fixes, decision-policy bits 26..28 below); `KIMI_PREFILL_DSA_THRESH`
+  (exact DSA selector cutoffs 8,192 / 32,768 / 32,768: cold prefill +2.2–4.3% on 14K–58K prompts with identical
+  outputs); and for `--turbo` only `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (turbo quick
+  46.35 tok/s against 44.29 with them off, RealMark 979.6 against 972.9, quality set 30/30). Without `--turbo` the
+  two turbo switches leave the decode path and outputs unchanged.
+- Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304`
+  to `KIMI_MLA_MIRROR_CAPACITY_TOKENS=16384` (`v1.5.1`: `8192` to `16384`) and `KIMI_TURBO_DECODE_DYNK_PCT=75`
+  (`v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
 
 **Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`). The run-time options
 `--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
@@ -32,12 +37,14 @@ configuration, for A/B runs).
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0x40dde4bb` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0xe5a8e5e0` and NVMe fingerprint crc
 `0x80295202` (`v1.5.2`: `0x5f09149c` / `0x44986f72`; `v1.5.1` default build: wire crc `0xac174627`). The fingerprint
 differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by
 `KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so the default
-build uses a different NVMe key from `v1.5.0`, `v1.5.1` and `v1.5.2`. `--turbo`
-keys entries of its own as before. Columns: **compiled** bits are set
+build uses a different NVMe key from `v1.5.0`, `v1.5.1` and `v1.5.2`. `--turbo` keys entries of its own as before; in
+`v1.6.0` they also carry `KIMI_PARTIAL_TIP_CACHE`, the decode dynamic K policy and threshold and the control-token
+guard (bits 17..26 below, and the hash of the tokenizer's control-token IDs), so they differ from `v1.5.2`'s
+(model in the test: `0x27b96c10` to `0x8a0558f1`). Columns: **compiled** bits are set
 whenever the switch is built in; **effective** bits only when it acts (for example with `--turbo`); **NVMe** says
 whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 
@@ -82,6 +89,16 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 31 | reserved: `KIMI_PREFILL_COMM_OPT` (`neon/prefill-comm-2`, not merged) | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
+`switch_flags` bits 16..31 in `v1.6.0`: `work/a151-n11-prefill-dsa-thresh` and `work/a151-n14-dynk-lean` both took
+bit 16 on their branches. `n14` keeps its bits 16..26, because its `--turbo` NVMe fingerprint fields were measured
+with them; `n11`'s wire-only bits move from 16 to 27 (dispatch record) and from 17 to 28 (workspace geometry). Bits
+29..31 are reserved for branches not merged yet; a static assertion in `src/startup_digest.h` keeps every assigned
+switch and field off them. On their branches `neon/mirror-compact` uses bit 18 (17 for its first protocol),
+`work/a151-n15-vision-wiring` bit 19 (18 for its injection-only protocol) and `neon/prefill-comm-2` bit 16: each moves
+to its reserved bit when it merges. `neon/coll-direct-chain` (`KIMI_COLL_DIRECT_STAGE`, `KIMI_COLL_ATTNRES_CHAIN`)
+claims no digest bit; it needs either proof that mixed builds share the wire format or a bit before it merges.
+With the reservations `switch_flags` is full: the next switch needs a new word, so a new layout magic.
+
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` window of `8,192` to
 `16,384` tokens.
 For any other window, bits 0..17 hold the first length in tokens and bits 18..31 hold capacity in 256-token pages.
@@ -110,9 +127,24 @@ thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DE
 
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
-`SCHED_V7_DECISION_POLICY_VERSION` uses base 14 with the wide-copy gate on and 15 with it off, plus one bit per switch
-and 100 when any of bits 26..28 are set. The default build has `0x1c000072`. The host test checks that every single switch and every
-pair of switches gives a distinct version.
+`SCHED_V7_DECISION_POLICY_VERSION` = low byte (the revision) + one bit per switch (bits 8..31). The `v1.6.0`
+revision is 14 with the wide-copy gate on and 15 with it off; it adds 100 when any of the serving switches (bits
+26..28) is on and 2 with the run-time KV admission cap (bit 29). The low byte stays below 256, so no revision
+carries into a switch bit. The `v1.6.0` default build has `0x1c000072` (114 + bits 26..28). The host test checks
+that every single switch and every pair of switches gives a distinct version, and the revision arithmetic.
+
+| Revision (low byte) | Meaning |
+|---|---|
+| 8 / 9 | `v1.5.0` .. `v1.5.2` (wide-copy gate on / off) |
+| 10 / 11, 12 / 13 | intermediate `work/a151-n10-tip-cache-fixes` rounds, never released |
+| 14 / 15 | `v1.6.0` with the serving switches off |
+| 16 / 17 | `v1.6.0`, serving switches off, `--kv-admission-cap` |
+| 114 / 115 | `v1.6.0` with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` (default) |
+| 116 / 117 | the same with `--kv-admission-cap` |
+
+Of the `v1.6.0` merges only `work/a151-n10-tip-cache-fixes` changes scheduler decisions (the revision above);
+`KIMI_PREFILL_DSA_THRESH`, `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` are kernel-side and agreed
+through `switch_flags`. No branch held back from `v1.6.0` claims a policy bit.
 
 | Bit | Switch |
 |---|---|
@@ -142,17 +174,20 @@ Batch error codes: -10 admission, -11 not found, -12 state, -13 host OOM, -14 pr
 Refused combinations (compile error): `KIMI_TURBO_PREFILL_FP8` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`,
 `KIMI_PREFILL_TILE_REUSE` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`, `KIMI_C1_SHORT_UNFUSED_CHECK` + `KIMI_MOE_DOWN_PIPELINED`.
 
-Build with `-DKIMI_TURBO_DECODE_DYNK=1` and run with `--turbo` to enable policy 3 for C=1 tree verification
-on layers 9..84. Row 0 stays exact. Draft rows reuse experts after EDV and retain at least
-`KIMI_TURBO_DECODE_DYNK_PCT` percent of each row's surviving gate mass before renormalization. The threshold
-defaults to 85. Use `-DKIMI_TURBO_DECODE_DYNK_PCT=75`, `=80`, or `=85` for the threshold sweep.
-Add `-DKIMI_TURBO_EDV_SPECIAL_GUARD=1` to keep full top-16 IDs and gates for rows consuming a tokenizer
+`KIMI_TURBO_DECODE_DYNK` (default 1) acts with `--turbo`: policy 3 for C=1 tree verification on layers 9..84.
+Row 0 stays exact. Draft rows reuse experts after EDV and retain at least `KIMI_TURBO_DECODE_DYNK_PCT` percent of
+each row's surviving gate mass before renormalization. The threshold defaults to 75 (85 on the branch); use
+`-DKIMI_TURBO_DECODE_DYNK_PCT=80` or `=85` for the other measured points.
+`KIMI_TURBO_EDV_SPECIAL_GUARD` (default 1) keeps full top-16 IDs and gates for rows consuming a tokenizer
 control token and their direct children, including with EDV disabled. Each rank agrees on the tokenizer ID bitmap.
+With either switch, `--turbo` needs the tokenizer's control-token IDs at init (`kimi_fast_init_edv_special`, which
+`kimi-serve` finds by symbol).
 Only builds with `-DKIMI_TURBO_DECODE_DYNK_STATS=1` collect and report the mean kept picks per eligible draft row
 and mean union per filtered launch on rank 0 at release and shutdown.
 Host checks are `build/host/test_decode_dynk` and `build/test_startup_digest_host`. On one GPU,
-`build/test_decode_dynk` checks the MoE outputs and `build/test_v8_batch --dynk-special-guard`
-compares the guarded child’s logits byte-for-byte against full routing with EDV disarmed.
+`build/test_decode_dynk` checks the MoE outputs, `build/test_v8_batch --dynk-special-guard`
+compares the guarded child’s logits byte-for-byte against full routing with EDV disarmed, and
+`build/test_v8_batch --edv-special-guard` does the same for EDV.
 
 KDA WY prefill (`prefill_v7/kda_wy_v7.cu`): `KIMI_PREFILL_KDA_L2` and `KIMI_PREFILL_KDA_SMEM_OPT` both apply;
 `KIMI_PREFILL_KDA_L2` and `KIMI_TURBO_KDA_FP16` both apply (the FP16 kernels run per L2 slab); with `--turbo` the FP16
@@ -160,7 +195,8 @@ path replaces the exact intra-chunk kernel that `KIMI_PREFILL_KDA_SMEM_OPT` opti
 
 Test numbers: `test_prefill_v7` 1..9 suite, 10 one-pass checkpoints, 11 group parallel, 12..14 tile reuse / Down
 transposed, 15 turbo FP8 FC1, 16 dynamic K, 17 owner Down, 18 (18-all) two-pass Down, 19 superchunk, 20 persistent
-DSA bounds, 21 KDA L2, 22 packed prefill, 23 alpha on weights, 24 DSA global threshold, 25 Down local aggregation.
+DSA bounds, 21 KDA L2, 22 packed prefill, 23 alpha on weights, 24 DSA global threshold, 25 Down local aggregation,
+26 prefill DSA dispatch thresholds.
 `test_v8_batch` modes: `--wide`, `--batch-trim`, `--conf-floor`, `--conf-floor-tp6`, `--lone-decoder`, `--d2-sibling`,
 `--deep-chain`, `--deep-chain-serving`, `--cold-prefix`, `--partial-tip`, `--kv-admission`, `--short-suffix-mesh`,
 `--longctx-ctrl`, `--mla-mirror`, `--rank-partial-lse`, `--profile`, `--tip-window`. `test_sched_v7`: `--head-demote`,
