@@ -897,6 +897,8 @@ void kimi_mxfp8_gemv_bf16_in_k128_kernel(
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
 
+    // Wait for upstream producer (kda_in_segs writing fa_out) before reading x_bf16!
+    pdl_wait();
     // Prologue: quantize L2-hot x_bf16[0..M-1, 0..127] into SMEM (0-ULP identical to kimi_act_quant_kernel)
     const uint32_t total_blks = M * KB;
     for (uint32_t blk_id = warp; blk_id < total_blks; blk_id += 8u) {
@@ -992,6 +994,7 @@ void kimi_mxfp8_gemv_bf16_in_k128_kernel(
         sm_red[wi_k][g + 8u][col_base + 1u] = c[3];
     }
     __syncthreads();
+    pdl_launch_dependents();
 
     const uint32_t total_out = M * ROWS_CTA;
     for (uint32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
@@ -1005,7 +1008,7 @@ void kimi_mxfp8_gemv_bf16_in_k128_kernel(
     }
 }
 
-void launch_mxfp8_gemv_bf16_in_k128(
+bool launch_mxfp8_gemv_bf16_in_k128(
     const __nv_bfloat16* x_bf16,
     const uint8_t* w_tiled,
     const uint8_t* ws,
@@ -1016,6 +1019,10 @@ void launch_mxfp8_gemv_bf16_in_k128(
     cudaStream_t stream,
     bool is_v7)
 {
+    auto fail = [](cudaError_t err) {
+        if (auto fn = turbo_hooks().latch_error.load(std::memory_order_acquire)) fn(err);
+        return false;
+    };
     if (!x_bf16 || !w_tiled || !ws || !out ||
         N == 0u || (N & 7u) != 0u ||
         (!d_state && (explicit_m == 0u || explicit_m > KIMI_MAX_DECODE_M)) ||
@@ -1025,17 +1032,21 @@ void launch_mxfp8_gemv_bf16_in_k128(
         std::fprintf(stderr,
                      "[kimi_dense_fp8] launch_mxfp8_gemv_bf16_in_k128 invalid args (N=%u M=%u is_v7=%d)\n",
                      N, explicit_m, int(is_v7));
-        return;
+        return fail(cudaErrorInvalidValue);
     }
     constexpr uint32_t ROWS_CTA = 32u;
     uint32_t grid = (N + ROWS_CTA - 1u) / ROWS_CTA;
-    if (is_v7) {
-        kimi_mxfp8_gemv_bf16_in_k128_kernel<true><<<grid, 256, 0, stream>>>(
-            x_bf16, w_tiled, ws, out, N, d_state, explicit_m);
-    } else {
-        kimi_mxfp8_gemv_bf16_in_k128_kernel<false><<<grid, 256, 0, stream>>>(
-            x_bf16, w_tiled, ws, out, N, d_state, explicit_m);
+    cudaError_t err = is_v7
+        ? launch_pdl(dim3(grid), dim3(256u), 0u, stream, kimi_mxfp8_gemv_bf16_in_k128_kernel<true>,
+                     x_bf16, w_tiled, ws, out, N, d_state, explicit_m)
+        : launch_pdl(dim3(grid), dim3(256u), 0u, stream, kimi_mxfp8_gemv_bf16_in_k128_kernel<false>,
+                     x_bf16, w_tiled, ws, out, N, d_state, explicit_m);
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "[kimi_dense_fp8] launch_mxfp8_gemv_bf16_in_k128 launch failed: %s\n",
+                     cudaGetErrorString(err));
+        return fail(err);
     }
+    return true;
 }
 
 // ============================================================================

@@ -1,8 +1,8 @@
 # RealMark (`v1.4.0`)
 
-**These cards are the `v1.4.0` measurement. The full RealMark suite was not re-run for `v1.5.0` or `v1.5.1`.** The
-`v1.5.1` release pass and its development runs of single RealMark lanes are in [benchmarks.md](benchmarks.md) and the
-[changelog](../CHANGELOG.md).
+**These cards are the `v1.4.0` measurement. The full RealMark suite was not re-run for `v1.5.0`, `v1.5.1` or
+`v1.5.2`.** The single-lane RealMark runs of the later releases (`v1.5.2`: `948.2` points default, `972.9` with
+`--turbo`) are in [benchmarks.md](benchmarks.md#v152-results) and the [changelog](../CHANGELOG.md).
 
 Long-context agentic quality and multi-lane throughput measured with
 [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`) on the unified

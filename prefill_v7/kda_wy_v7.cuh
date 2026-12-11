@@ -22,9 +22,9 @@
 #if KIMI_TURBO_KDA_FP16 != 0 && KIMI_TURBO_KDA_FP16 != 1
 #error "KIMI_TURBO_KDA_FP16 must be 0 or 1"
 #endif
-// Smaller slabs preserve the FP32 inter48 carry at whole WY chunk boundaries.
+// Smaller slabs preserve the FP32 inter48 carry at whole WY chunk boundaries (default 1 since v1.5.2).
 #ifndef KIMI_PREFILL_KDA_L2
-#define KIMI_PREFILL_KDA_L2 0
+#define KIMI_PREFILL_KDA_L2 1
 #endif
 // Debug replay compares both schedules on the same initial state.
 #ifndef KIMI_PREFILL_KDA_L2_CHECK

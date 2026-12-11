@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.5.2](#v152-2026-12-11) | 2026-12-11 | — (not re-measured) | **`35.14` / `35.82`** *(opt-in `--turbo`: **`43.58` / `44.29`**)* | Intermediate release: wide verify steps on the decode kernels by default, local MLA mirror from `2,304` tokens, L2 prefetch while collectives wait, leaner prefill and fused decode norms; one-stream step `2.2–3.9 ms` shorter at `2.3K–6.5K` context, `speedbench load` `C=2..16` `+4.9%` to `+11.3%` tok/s with `26–66%` shorter median TTFT (`C=16`: `11.1 → 3.77 s`), cold `32K` prefill `917.2 tok/s` (`+1%`), RealMark lane 1 `940.8 → 948.2` (`--turbo` `972.9`); `quick` `-0.2%` (`27/30` outputs identical to `v1.5.1`); `30/30` guard in both modes; new default NVMe prefix-cache key |
 | [v1.5.1](#v151-2026-12-10) | 2026-12-10 | `21–25 s` cluster to healthy (`about 23 s` `--turbo`) | **`35.21` / `35.63`** *(opt-in `--turbo`: **`44.03` / `44.43`**)* | First announced release after `v1.4.0` (includes `v1.5.0`). Faster lossless kernels as the default build (MLA key tiles and padded pitch, DSA key registers and score tree, union bitmap, KDA linear chain, exact decode / prefill KDA kernels, fused residual epilogues, drafter K/V in one call, tiled drafter attention, fused epilogues), local MLA mirror and slimmer collectives on the long-context path, short-prompt estimator prior up to `16,384` tokens, recommended k1p5-tuned public drafter, `--turbo` tensor-core MLA / DSA and FP16 prefill KDA; `quick` `+7.0%` over `v1.4.0` (`--turbo` `+7.3%`), steady `C=1..16` `40.9 / 55.6 / 68.8 / 89.1 / 97.2 tok/s`, RealMark lane 1 score `940.8` at `33.9 tok/s`; `30/30` guard in both modes; default-mode outputs identical to `v1.5.0` with the same drafter; startup agreement `KIMIV819` |
 | [v1.5.0](#v150-2026-12-10) | 2026-12-10 | `18–19 s` cluster to healthy (`15 s` `--turbo`) | **`33.25` / `33.50`** *(opt-in `--turbo`: **`41.06` / `40.83`**)* | Per-sequence drafter state (same-boot `T=0` A/A `30/30`), prefill that yields between chunks with shortest-remaining-first slices, one prefill pass per follow-up turn (first token after a cache hit `2.10 → 1.30 s` at `78K` cached + `522` fresh), remote-KV row cache (`5.9–7.6%` shorter long-context steps), wide-copy gate, replicated head pages kept for short requests, agreed recoverable failures, exact startup agreement (`KIMIV818`); steady `C=1..16` `36.7 / 53.5 / 67.2 / 87.3 / 95.3 tok/s`, load `C=16` `65.88 tok/s`, long-context decode `24.0 / 24.5 / 23.7 tok/s` at `32K / 64K / 128K`; `--turbo` `41.06 tok/s` `quick`, load `C=16` `71.43 tok/s`; `30/30` guard in both modes, `0/6` rank errors |
 | [v1.4.0](#v140-2026-12-09) | 2026-12-09 | `18–19 s` cluster to healthy (`16 s` `--turbo`) | **`32.90` / `32.85`** *(opt-in `--turbo`: **`41.02` / `40.11`**)* | Lossless `sm_121a` PDL on `M <= 16` graphed decode, HBM `comm_v5` control/credits + wider decode collectives (`c_ms` `16` CTAs / `50` rows, `c_attn` `12` CTAs, `c_aux` `25` rows), GB10 display carve-out arenas (`~11.2 GiB` cluster RAM reclaimed, `7.80–8.28 GiB`/node free), per-node priority captured graphs, DSpark Top-2 margin damped Newton-IRLS acceptance estimator, optional `CompactExpertScales` packs (`-1.63 GiB`/rank); `80.89 ms`/step (`-8.61 ms`, `+11.6%` lossless `quick`, faster than `v1.2.0 --turbo`), steady `C=1..16` `37.0 / 52.0 / 63.9 / 88.1 / 96.0 tok/s`, load `C=16` `67.48 tok/s` (`+8.9%`); `--turbo` wide W4A8/W6A8 verify + BF16-wire `c_ms` + EDV-aware horizon + `cudaMalloc` arenas (`41.02 tok/s` `quick`, `67.13 ms`/step, `97.7 tok/s` steady `C=16`, `72.30 tok/s` load `C=16`, `+27.2%`); `30/30` guard in both modes, `0/6` rank errors, `0` RoCE retrans |
@@ -38,6 +39,119 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | **`kimi-fast` `v1.5.0 --turbo`** *(opt-in, lossy)* | **`15 s`** | **`41.06` / `40.83`** | `38.13` | **`42.45`** | `45.11` | **`47.62`** | `480.0 ms` / **`624.3 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v150_turbo_quick.json`](results/kimi_fast_v150_turbo_quick.json) |
 | **`kimi-fast` `v1.5.1`** | **`21–25 s`** | **`35.21` / `35.63`** | `33.53` | **`36.08`** | `39.90` | **`43.83`** | `479.5 ms` / `632.7 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v151_quick.json`](results/kimi_fast_v151_quick.json) |
 | **`kimi-fast` `v1.5.1 --turbo`** *(opt-in, lossy)* | **`about 23 s`** | **`44.03` / `44.43`** | **`41.21`** | **`47.51`** | **`49.12`** | **`48.09`** | `487.7 ms` / `634.6 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v151_turbo_quick.json`](results/kimi_fast_v151_turbo_quick.json) |
+| **`kimi-fast` `v1.5.2`** ¹ | — | **`35.01` / `35.76`** | `33.27` | **`36.36`** | `38.00` | **`44.17`** | `483.2 ms` / **`629.4 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v152_quick.json`](results/kimi_fast_v152_quick.json) |
+| **`kimi-fast` `v1.5.2 --turbo`** *(opt-in, lossy)* | — | **`43.58` / `44.29`** | `40.45` | `47.00` | `48.51` | `47.58` | `501.6 ms` / `637.1 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v152_turbo_quick.json`](results/kimi_fast_v152_turbo_quick.json) |
+
+¹ The archived `v1.5.2` default-mode file is a second boot of the same binaries. Its outputs equal those of the release
+boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that run's JSON was not kept.
+
+---
+
+## v1.5.2 (2026-12-11)
+
+`v1.5.2` is an intermediate release on top of `v1.5.1`: it turns on five more compile-time switches by default, starts
+the local MLA mirror at shorter contexts and changes no model weights or pack files. One-stream decode steps are
+`2.2–3.9 ms` shorter between `2K` and `8K` tokens of context, `speedbench load` gives `5–11%` more throughput and a
+`26–66%` shorter time to first token at `2` to `16` concurrent streams, cold prefill is `1%` faster, and the RealMark
+lane 1 score rises from `940.8` to `948.2`.
+
+All `v1.5.2` numbers were measured on `2026-12-11` on the same 6× DGX Spark cluster, with `Kimi-K3.1-Pro`
+`exlr8-k1p5`, the k1p5-tuned drafter and one `libkimi_fast.so` built with a plain `make` from the final release code.
+Raw JSON: `results/kimi_fast_v152_*.json`; full tables and method:
+[docs/benchmarks.md](docs/benchmarks.md#v152-results).
+
+### Changes
+
+- **Wide verify steps on the decode kernels (`KIMI_WIDE_DECODE_FAST`, by Neon, now on by default).** A verify step
+  checks the drafter's guesses with the full model. A wide step checks `17` to `64` rows at once: a long verbatim copy
+  at one stream, or `9` to `16` streams together. These steps now run the decode kernels and give every row the same
+  arithmetic as a step of up to `16` rows; mixed steps no longer fall back to the prefill kernels
+  ([docs/internals.md](docs/internals.md#how-a-wide-step-works)). `v1.5.1` left the switch off because the
+  steady-state probe showed a drop at two streams. That drop came from a single prompt of the probe's old two-prompt
+  set (see the probe change below).
+- **Local MLA mirror from `2,304` tokens.** MLA (multi-head latent attention) keeps one compressed key/value row per
+  token, split across the six ranks. With the mirror, each rank also keeps a local copy of one sequence's committed
+  rows, so the one-stream pass reads them without a network gather. `v1.5.1` mirrored contexts of `8,192` to `16,384`
+  tokens; `v1.5.2` mirrors `2,304` to `16,384` tokens with the same `432 MiB` per rank. The ranks now agree on the
+  memory plan before they allocate it.
+- **L2 prefetch while collectives wait (`KIMI_L2_PF_WIDE`).** During a decode step, the GPU threads that wait for the
+  other ranks load the next attention weights into the L2 cache (up to `8 MiB` ahead). Same output bytes.
+- **Leaner prefill.** In the router all-gather each rank keeps only the candidate rows it owns and drops the
+  placeholders (`KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`). The KDA layers (the model's linear-attention layers) process
+  the prompt in `192`-row slabs that fit in L2 and line up with their `64`-token chunks (`KIMI_PREFILL_KDA_L2`).
+  Same output bytes.
+- **Fused decode kernels (`KIMI_STATIC_ROW_FUSE`, by Neon).** The three norm kernels in front of each MLA layer run as
+  one kernel (`48` fewer launches per step), and the attention-residual buffer is cleared inside the kernel that uses
+  it (`12` fewer memsets per step). Same output bytes.
+- **Prefix hits inside a page (`kimi-serve`).** The server accepts a prefix-cache hit that ends inside a `256`-token
+  page and resumes prefill at that token. Before, such a hit failed the request with `invalid prefix_hit_tokens`. Only
+  the opt-in `KIMI_PARTIAL_TIP_CACHE` produces such hits.
+- **Steady-state probe (`scripts/probe_steady_state.py`).** Each concurrency level now runs several waves from a pool
+  of `32` prompts and reports the median over waves; every level covers at least `8` different prompts. The old sets
+  were small (two prompts at two streams), so one prompt could decide a level. `--legacy-prompts` runs the old
+  protocol. Numbers from the two protocols are not comparable.
+
+### Measured
+
+The `v1.5.1` column comes from the `v1.5.1` release runs of `2026-12-10` for `speedbench quick`, RealMark and the copy
+task, and from two boots of the `v1.5.1` build in the `v1.5.2` release pass for the step times, `speedbench load` and
+the same-boot repeat. The cold prefill runs come from both.
+
+| | `v1.5.1` | **`v1.5.2`** | Diff |
+|---|---:|---:|---:|
+| `speedbench quick` median / geomean, default | `35.21` / `35.63 tok/s` | **`35.14` / `35.82 tok/s`** | `-0.2%` / `+0.5%` |
+| `speedbench quick` first token, median, default | `479.5 ms` | **`490.4 ms`** | `+2.3%` |
+| `speedbench quick` median / geomean, `--turbo` | `44.03` / `44.43 tok/s` | **`43.58` / `44.29 tok/s`** | `-1.0%` / `-0.3%` |
+| One-stream step at `2.3K` context | `80.4 ms` | **`78.2 ms`** | `-2.2 ms` |
+| One-stream step at `6.5K` context | `84.0 ms` | **`80.1 ms`** | `-3.9 ms` |
+| One-stream step at `16K` / `32K` / `64K` context | `83.9` / `85.3` / `86.6 ms` | **`83.7` / `85.2` / `86.3 ms`** | within `0.3 ms` |
+| `speedbench load`, total tok/s at `1 / 2 / 4 / 8 / 16` streams | `32.2 / 36.4 / 48.0 / 65.2 / 67.7` | **`32.7 / 38.7 / 53.4 / 68.4 / 72.6`** | `+1.6 / +6.3 / +11.3 / +4.9 / +7.2%` |
+| `speedbench load`, median first token at `1 / 2 / 4 / 8 / 16` streams | `0.47 / 1.62 / 1.79 / 3.46 / 11.1 s` | **`0.48 / 1.18 / 1.32 / 2.34 / 3.77 s`** | `+2 / -27 / -26 / -32 / -66%` |
+| Cold prefill at `32K` (`36,022` prompt tokens) | `907.0 / 907.5 / 908.1 tok/s` | **`917.2 tok/s`** | `+1.0%` |
+| RealMark lane 1 (`16` agentic tasks, about `105K` context): score | `940.8` | **`948.2`** | `+0.8%` |
+| RealMark lane 1: decode / wall time / tasks done | `33.9 tok/s` / `492.1 s` / `16/16` | **`34.3 tok/s` / `487.3 s` / `16/16`** | `+1.2%` / `-1.0%` |
+| RealMark lane 1, `--turbo`: score / decode / wall time | `970.9` / `41.1 tok/s` / `473.4 s` | **`972.9` / `41.1 tok/s` / `472.2 s`** | `+0.2%` / `0%` / `-0.2%` |
+| Copy task (verbatim copy, one stream) | `95.1–100.8 tok/s` | **`105.2` / `105.8 tok/s`** | `+4%` to `+11%` |
+| Quality guard (`30` questions), default / `--turbo` | `30/30` / `30/30` | **`30/30` / `30/30`** | |
+| Same-boot repeat of `speedbench quick` (`T=0`), identical outputs | `30/30` | **`30/30`** | |
+| Long stream with bursts of short requests | | **PASS** | |
+
+- Step times are the mean of three `256`-token completions at `T=0` after a prompt of that length (two at `128K`,
+  where `v1.5.2` measured `86.8 ms`; `v1.5.1` was not run there in this pass).
+- `speedbench load` keeps `C` streams busy for `60 s`; there was one run per build. Its total tok/s moves between runs
+  of the same build (`66.2–69.7 tok/s` over four runs at `16` streams in `v1.5.1` development, see
+  [docs/benchmarks.md](docs/benchmarks.md#method-notes-v151)), so read single-digit differences with care.
+- `--turbo` RealMark matched `100%` of the tasks, as in `v1.5.1`.
+- **Why the default `quick` median is `0.2%` lower.** `27` of `30` outputs are identical to `v1.5.1`. The other three
+  (`agentic-02`, `code-05`, `structured-08`) changed because their one-stream wide verify steps now use the new
+  arithmetic, which can round nearly tied logits the other way. On `agentic-02` the new text took a continuation that
+  the drafter predicts less well, and the prompt went from `39.95` to `32.99 tok/s`. In same-night runs of both
+  builds the `quick` median was `0.3–0.5 tok/s` lower, and this one prompt accounts for all of it. The step time per
+  category is unchanged: prose `-0.19%`, code `-0.06%`, structured `+0.07%`.
+- Follow-up workload (`28` multi-turn requests on cached prefixes): `27/28` answers identical to `v1.5.1`.
+
+### Not in this release
+
+- `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX` stay opt-in build switches
+  (default `0`). A code review found eviction and admission defects under KV memory pressure in the first two, and a
+  stall in the third: a request that shares a cold prefix can wait for the whole decode of the request that fills it.
+  Fixes are planned for `v1.6.0`.
+- Chain `1` of the fused decode kernels (`KIMI_STATIC_ROW_FUSE_FB`) stays off: it is slower on steps of `8` or more
+  rows.
+- A `32,768`-token MLA mirror is a build option (`-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768`), not the default. At
+  `32K` context it cut the step by `3.4 ms` and used another `432 MiB` per rank.
+- Cold boot time, free memory after boot and needle retrieval are not reported for this release.
+
+### Compatibility
+
+- **NVMe prompt cache.** The default NVMe prefix-cache fingerprint now includes the wide decode switch
+  (`use_prefill_v7` bit `4`). A default `v1.5.2` build therefore uses a new cache key: it starts with a cold disk
+  cache and does not read entries written by default `v1.5.0` or `v1.5.1` builds. Old entries stay on disk until
+  retention removes them or you delete them ([docs/running.md](docs/running.md#7-optional-nvme-prompt-cache)).
+- **Startup agreement.** The wire magic stays `KIMIV819`, but the digest of a default `v1.5.2` build differs from that
+  of `v1.5.1`, so the two refuse to start together. Upgrade all 6 ranks and `kimi-serve` together
+  ([docs/v151-switches.md](docs/v151-switches.md#startupdigest-srcstartup_digesth)).
+- **Unchanged:** `pack_v6` files, the drafter, the API and the `432 MiB` per rank of the MLA mirror.
 
 ---
 

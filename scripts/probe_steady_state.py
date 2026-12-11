@@ -24,11 +24,24 @@ Every stream must end with `data: [DONE]` after a frame with a `finish_reason`, 
 an `error` object. A failed or truncated stream stops the run: the failure is printed, the JSON is
 written with `"ok": false`, and the exit status is 1.
 
-Standard library only. This is the probe behind the `probe_steady_state` tables in docs/benchmarks.md;
-the measurement logic is unchanged from the `v1.3.0` reference runs. Added afterwards: the command
-line, the stream checks, and the window flags (the archived `v1.3.0` JSON files predate the flags).
+Prompt sets. By default (since v1.5.2) every level runs several waves of C streams from a rotating pool of
+32 prompts (16 prose, 16 code): a seeded order per level, a different prompt on every stream of a wave, the next C
+prompts of that order in the next wave, and at least --min-prompts (8) distinct prompts per level, so one prompt's
+text cannot decide a level. A level runs max(--waves, ceil(--min-prompts / C)) waves; its record keeps the per-wave
+record's keys, each number being the median over its waves (`steady_state.window_valid` only if every wave's window
+is valid), with every wave under `waves` and every stream's speed per prompt under `per_prompt`. --legacy-prompts
+restores the original sets (the first C prompts, PROMPTS[:C], one wave per level): use it to reproduce numbers
+measured before v1.5.2, whose sets were nested and tiny (two prompts at C=2).
 
-Example (the `v1.3.0` reference protocol):
+Standard library only. This is the probe behind the `probe_steady_state` tables in docs/benchmarks.md;
+the window and step analysis is unchanged from the `v1.3.0` reference runs. Added afterwards: the command
+line, the stream checks, the window flags (the archived `v1.3.0` JSON files predate the flags) and the rotating
+prompt sets.
+
+Example (the `v1.3.0` reference protocol, prompt sets as then):
+  python3 scripts/probe_steady_state.py --url http://127.0.0.1:8199 \
+      --conc 1,2,4,8,16 --max-tokens 256 --legacy-prompts --out steady_state.json
+Example (rotating sets, default):
   python3 scripts/probe_steady_state.py --url http://127.0.0.1:8199 \
       --conc 1,2,4,8,16 --max-tokens 256 --out steady_state.json
 """
@@ -36,6 +49,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import random
 import statistics
 import sys
 import threading
@@ -169,6 +183,107 @@ PROMPTS = [
         "extensive unit tests using only the standard library.",
     ),
 ]
+
+# Rotating-mode pool (PROMPTS stays the legacy list, unchanged, so --legacy-prompts reproduces old numbers).
+EXTRA_PROMPTS = [
+    (
+        "prose_8",
+        "Write a detailed technical essay (at least 600 words) explaining how lithium-ion battery cells age, "
+        "covering solid-electrolyte interphase growth, lithium plating, cathode cracking, calendar versus cycle "
+        "aging, and how battery management systems estimate state of health.",
+    ),
+    (
+        "code_8",
+        "Write a complete Go implementation of a concurrent web crawler with a bounded worker pool, per-domain "
+        "politeness delays, robots.txt handling, URL normalization, cycle detection, and table-driven unit tests.",
+    ),
+    (
+        "prose_9",
+        "Write a thorough historical analysis (at least 600 words) of how the printing press changed "
+        "sixteenth-century European science, religion, literacy, and political pamphleteering, including the "
+        "economics of early print shops and the spread of standardized vernacular languages.",
+    ),
+    (
+        "code_9",
+        "Write a complete TypeScript implementation of a reactive state store with typed selectors, memoized "
+        "derived values, middleware, time-travel undo and redo, and a comprehensive test suite using only the "
+        "standard library.",
+    ),
+    (
+        "prose_10",
+        "Write a comprehensive scientific explanation (at least 600 words) of how coral reefs build calcium "
+        "carbonate skeletons, how symbiotic zooxanthellae supply energy, why marine heatwaves trigger bleaching, "
+        "and what recovery after bleaching depends on.",
+    ),
+    (
+        "code_10",
+        "Write a complete C implementation of a slab memory allocator with size classes, per-thread caches, "
+        "free-list coalescing statistics, debug poisoning of freed blocks, and a stress test harness.",
+    ),
+    (
+        "prose_11",
+        "Write a detailed engineering essay (at least 600 words) on how high-speed rail lines are designed, "
+        "covering track geometry, cant and curve radius, slab versus ballasted track, pantograph-catenary "
+        "dynamics, signalling systems, and tunnel pressure waves.",
+    ),
+    (
+        "code_11",
+        "Write a complete Python implementation of a SQL query tokenizer, recursive-descent parser, and "
+        "abstract syntax tree for SELECT statements with joins, WHERE clauses, GROUP BY, ORDER BY, and clear "
+        "error messages, plus unit tests.",
+    ),
+    (
+        "prose_12",
+        "Write a thorough technical analysis (at least 600 words) of how modern weather prediction models "
+        "assimilate satellite and radiosonde observations, discretize the atmosphere, parameterize convection, "
+        "and use ensembles to quantify forecast uncertainty.",
+    ),
+    (
+        "code_12",
+        "Write a complete Java implementation of a thread-safe consistent hashing ring with virtual nodes, "
+        "weighted members, key migration reports on membership changes, and JUnit-style tests written without "
+        "external libraries.",
+    ),
+    (
+        "prose_13",
+        "Write a detailed essay (at least 600 words) explaining how the human immune system develops memory "
+        "after vaccination, covering antigen presentation, germinal centers, affinity maturation, memory B and "
+        "T cells, and why some vaccines need booster doses.",
+    ),
+    (
+        "code_13",
+        "Write a complete Rust implementation of a JSON parser and pretty printer supporting full string "
+        "escapes, unicode surrogate pairs, number edge cases, precise error positions, and extensive unit tests "
+        "using only the standard library.",
+    ),
+    (
+        "prose_14",
+        "Write a comprehensive technical essay (at least 600 words) on how large container ports operate, "
+        "covering berth scheduling, ship-to-shore cranes, yard stacking strategies, automated guided vehicles, "
+        "customs flows, and the causes of congestion.",
+    ),
+    (
+        "code_14",
+        "Write a complete C++17 implementation of an interval tree supporting insertion, deletion, overlap "
+        "queries, stabbing queries, and invariant checks, with balancing via a red-black scheme and a "
+        "randomized test harness.",
+    ),
+    (
+        "prose_15",
+        "Write a detailed scientific analysis (at least 600 words) of how volcanoes are monitored and eruptions "
+        "forecast, covering seismic swarms, ground deformation from InSAR and GPS, gas emission ratios, and the "
+        "limits of probabilistic eruption forecasts.",
+    ),
+    (
+        "code_15",
+        "Write a complete Python implementation of a discrete-event simulation engine with a priority event "
+        "queue, processes as generators, shared resources with queues, statistics collection, and an example "
+        "bank-teller simulation with tests.",
+    ),
+]
+ROTATING_PROMPTS = PROMPTS + EXTRA_PROMPTS
+DEFAULT_WAVES = 4
+DEFAULT_MIN_PROMPTS = 8
 
 
 def wait_healthy(timeout_s=180):
@@ -418,8 +533,9 @@ def analyze_steady_window(streams, metrics_samples, conc, min_steps=MIN_WINDOW_S
     }
 
 
-def run_level(conc, max_tokens=256, tag=None, min_steps=MIN_WINDOW_STEPS):
-    selected = PROMPTS[:conc]
+def run_level(conc, max_tokens=256, tag=None, min_steps=MIN_WINDOW_STEPS, selected=None):
+    """One wave: `conc` streams started together, stream i on prompt selected[i] (default PROMPTS[:conc])."""
+    selected = PROMPTS[:conc] if selected is None else selected
     barrier = threading.Barrier(conc)
     metrics_samples = []
     stop_poll = threading.Event()
@@ -534,6 +650,86 @@ def run_level(conc, max_tokens=256, tag=None, min_steps=MIN_WINDOW_STEPS):
     return res
 
 
+def level_prompts(conc, waves, seed, pool=ROTATING_PROMPTS):
+    """Prompt list of each wave of a level: a seeded order of the pool per (seed, conc), wave w taking the next
+    `conc` prompts of it (cyclic), so the prompts of a wave are distinct and the level covers min(len(pool),
+    waves * conc) distinct prompts."""
+    order = list(pool)
+    random.Random(f"probe_steady_state:{seed}:{conc}").shuffle(order)
+    return [[order[(w * conc + i) % len(order)] for i in range(conc)] for w in range(waves)]
+
+
+def level_waves(conc, waves, min_prompts):
+    """Waves a level runs: at least `waves`, and enough for `min_prompts` distinct prompts."""
+    return max(waves, -(-min_prompts // conc))
+
+
+def _median_of(values):
+    nums = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if not nums:
+        return None
+    m = statistics.median(nums)
+    return round(m, 4) if isinstance(m, float) else m
+
+
+def median_record(records):
+    """One record with the keys of the records (in first-seen order): numbers are medians over the records (None
+    entries skipped), nested dicts are merged the same way, other values are taken from the first record."""
+    keys = list(dict.fromkeys(k for r in records for k in r))
+    out = {}
+    for k in keys:
+        vals = [r.get(k) for r in records]
+        first = next((v for v in vals if v is not None), None)
+        if isinstance(first, dict):
+            out[k] = median_record([v if isinstance(v, dict) else {} for v in vals])
+        elif isinstance(first, bool) or not (isinstance(first, (int, float)) or first is None):
+            out[k] = first
+        else:
+            out[k] = _median_of(vals)
+    return out
+
+
+def run_rotating_level(conc, max_tokens, tag, min_steps, waves, min_prompts, seed):
+    """Several waves of `conc` streams on rotating prompts; the level record is the median over its waves."""
+    n_waves = level_waves(conc, waves, min_prompts)
+    wave_runs = []
+    for w, selected in enumerate(level_prompts(conc, n_waves, seed)):
+        wave_runs.append(run_level(conc, max_tokens=max_tokens, tag=f"{tag}_w{w}", min_steps=min_steps,
+                                   selected=selected))
+    res = median_record([{k: v for k, v in r.items() if k not in ("streams", "label")} for r in wave_runs])
+    res = {"label": tag, **res}
+    ss = res["steady_state"]
+    ss["window_valid"] = all(r["steady_state"]["window_valid"] for r in wave_runs)
+    ss["window_warnings"] = [f"{r['label']}: {w}" for r in wave_runs for w in r["steady_state"]["window_warnings"]]
+    ss["ss_source"] = SS_SOURCE + "; median over %d waves" % n_waves
+    streams, per_prompt = [], {}
+    for w, r in enumerate(wave_runs):
+        for st in r["streams"]:
+            streams.append({**st, "wave": w})
+            per_prompt.setdefault(st["prompt_id"], []).append(
+                {"wave": w, "stream_idx": st["stream_idx"], "dec_tok_s": st["dec_tok_s"], "ctok": st["ctok"],
+                 "ttft_s": st["ttft_s"]})
+    res["streams"] = streams
+    res["prompt_mode"] = "rotating"
+    res["n_waves"] = n_waves
+    res["distinct_prompts"] = len(per_prompt)
+    res["per_prompt"] = {
+        pid: {"median_dec_tok_s": _median_of([x["dec_tok_s"] for x in runs]), "runs": runs}
+        for pid, runs in sorted(per_prompt.items())
+    }
+    res["waves"] = [{k: v for k, v in r.items() if k != "streams"} for r in wave_runs]
+    mss = ss.get("metrics_ss") or {}
+    warn = "" if ss["window_valid"] else f" {WARN_MARK} " + "; ".join(ss["window_warnings"])
+    print(
+        f"[{tag:6s}] MEDIAN of {n_waves} waves ({len(per_prompt)} prompts): steps={ss['ss_batch_steps']} "
+        f"med={ss['ss_step_ms_median']}ms | rows/st={mss.get('rows_per_batch_step')} "
+        f"tok/st={ss['ss_tok_per_batch_step']} agg={ss['ss_agg_tok_s']} tok/s | "
+        f"full_agg={res['agg_tok_s']} med_ttft={res['med_ttft_s']}s{warn}",
+        flush=True,
+    )
+    return res
+
+
 def detect_model_id(base_url, fallback):
     """Return the first id served at /v1/models (kimi-serve serves exactly one)."""
     try:
@@ -572,6 +768,16 @@ def parse_args(argv=None):
                     help="seconds to wait for /health before giving up (default: %(default)s)")
     ap.add_argument("--min-window-steps", type=int, default=MIN_WINDOW_STEPS,
                     help="flag steady-state windows with fewer inferred steps (default: %(default)s)")
+    ap.add_argument("--legacy-prompts", action="store_true",
+                    help="original prompt sets: the first C prompts, one wave per level (reproduces numbers "
+                         "measured before v1.5.2)")
+    ap.add_argument("--waves", type=int, default=DEFAULT_WAVES,
+                    help="rotating mode: minimum waves per level (default: %(default)s)")
+    ap.add_argument("--min-prompts", type=int, default=DEFAULT_MIN_PROMPTS,
+                    help="rotating mode: minimum distinct prompts per level; levels with few streams run more "
+                         "waves (default: %(default)s)")
+    ap.add_argument("--prompt-seed", type=int, default=0,
+                    help="rotating mode: seed of the per-level prompt order (default: %(default)s)")
     args = ap.parse_args(argv)
     try:
         args.concs = [int(x.strip()) for x in args.conc.split(",") if x.strip()]
@@ -581,6 +787,10 @@ def parse_args(argv=None):
         ap.error("--conc levels must be between 1 and %d" % len(PROMPTS))
     if args.max_tokens < 1 or args.reps < 1 or args.min_window_steps < 1:
         ap.error("--max-tokens, --reps and --min-window-steps must be >= 1")
+    if args.waves < 1 or args.min_prompts < 1:
+        ap.error("--waves and --min-prompts must be >= 1")
+    if args.min_prompts > len(ROTATING_PROMPTS):
+        ap.error("--min-prompts must be at most %d" % len(ROTATING_PROMPTS))
     return args
 
 
@@ -604,11 +814,15 @@ def main(argv=None):
         "concs": args.concs,
         "max_tokens": args.max_tokens,
         "min_window_steps": args.min_window_steps,
+        "prompt_mode": "legacy" if args.legacy_prompts else "rotating",
         "warmup": None,
         "runs": [],
     }
     if args.reps > 1:
         payload["reps"] = args.reps
+    if not args.legacy_prompts:
+        payload.update({"min_waves": args.waves, "min_prompts": args.min_prompts, "prompt_seed": args.prompt_seed,
+                        "prompt_pool": [pid for pid, _ in ROTATING_PROMPTS]})
     failure = None
     try:
         if not args.no_warmup:
@@ -622,8 +836,12 @@ def main(argv=None):
         idx = 0
         for _ in range(args.reps):
             for c in args.concs:
-                payload["runs"].append(run_level(c, max_tokens=args.max_tokens, tag=f"C{c}_{idx}",
-                                                 min_steps=args.min_window_steps))
+                if args.legacy_prompts:
+                    run = run_level(c, max_tokens=args.max_tokens, tag=f"C{c}_{idx}", min_steps=args.min_window_steps)
+                else:
+                    run = run_rotating_level(c, args.max_tokens, f"C{c}_{idx}", args.min_window_steps, args.waves,
+                                             args.min_prompts, args.prompt_seed)
+                payload["runs"].append(run)
                 idx += 1
     except LevelError as e:
         failure = e

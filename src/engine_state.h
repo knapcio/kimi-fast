@@ -5,6 +5,7 @@
 #include "kimi_kernels.cuh"
 #include "moe_fc1_btab.cuh"
 #include "decode_pipeline.h"
+#include "decode_l2_prefetch.h"
 #include "kimi_moe_decode_wht.h"
 #include "kimi_loader.h"
 #include "kimi_comm_v5_ext.h"
@@ -58,7 +59,11 @@
 
 namespace kimi {
 
+#if KIMI_L2_PF_WIDE
+static constexpr uint32_t DECODE_L2_PREFETCH_BYTES = KIMI_L2_PF_BYTES;
+#else
 static constexpr uint32_t DECODE_L2_PREFETCH_BYTES = 4u * 1024u * 1024u;
+#endif
 static constexpr uint32_t PF_CHUNK_MAX = 1024u;
 
 static inline bool engine_env_flag(const char* name, bool def_val) {
@@ -1145,10 +1150,13 @@ struct KimiEngine {
         }
         return false;
     }
+    bool sharded_mla_input(uint32_t rows) const {
+        return tp6_sharded_moe_dense && !turbo && comm_mem.prefill_peer_bytes >= rows * MlaInputShard::max_packet_cols * 2u;
+    }
     bool mla_input(const uint8_t* x, const uint8_t* xs, const Fp8Seg* segs, uint32_t n,
                    const KimiStepState* state, uint32_t rows, cudaStream_t st, bool in_graph) {
         bool ok;
-        if (tp6_sharded_moe_dense && !turbo && comm_mem.prefill_peer_bytes >= rows * MlaInputShard::max_packet_cols * 2u)
+        if (sharded_mla_input(rows))
             ok = pipeline.mla(comm_mem, x, xs, segs, n, state, rows, st, weights_v7_repacked);
         else
             ok = launch_mxfp8_gemv_multi(x, xs, segs, n, KIMI_HIDDEN, state, rows, nullptr, st, weights_v7_repacked);
@@ -1733,6 +1741,41 @@ struct KimiEngine {
     // Decode L2 weight prefetch targets: the next layer's attention input weights (lm_head after the last
     // layer), and the dense FFN / MoE down_proj weights after o_proj. --turbo retargets converted tensors to
     // their W4 / W6 tiles (turbo_l2_prefetch_target); bytes == 0 means no prefetch.
+#if KIMI_L2_PF_WIDE
+#if KIMI_L2_PF_WIDE_CHECK
+    static constexpr size_t l2_ref_bytes = sizeof(__nv_bfloat16) * KIMI_MAX_VERIFY_ROWS * decode_l2::max_projection_cols;
+    static constexpr size_t l2_check_bytes = decode_l2::cold_bytes + l2_ref_bytes + 256u;
+    uint32_t* l2_cold = nullptr;
+    __nv_bfloat16* l2_ref = nullptr;
+    unsigned long long* l2_counts = nullptr;  // compared bytes and mismatching bytes
+    unsigned long long l2_steps = 0;
+    unsigned long long l2_last_bytes = 0;
+    bool l2_check_report(bool release, bool launched = true);
+    void check_attn_projection(const uint8_t* x, const uint8_t* scales, const Fp8Seg* segs,
+                               uint32_t n, const KimiStepState* state, uint32_t rows, cudaStream_t st);
+#endif
+    static constexpr unsigned l2_layouts = 1u + (KIMI_MOE_DOWN_PIPELINED != 0);
+    decode_l2::Windows attn_windows[l2_layouts][KIMI_NUM_LAYERS]{};
+    bool init_attn_windows(decode_l2::Plan* device);
+    const decode_l2::Windows* moe_lookahead(uint32_t l, uint32_t rows) const {
+        if (!rdma_enabled || !tp6_sharded_moe_dense || l + 1u >= num_layers) return nullptr;
+#if KIMI_MOE_DOWN_PIPELINED
+        return &attn_windows[sharded_mla_input(rows)][l + 1u];
+#else
+        (void)rows;
+        return &attn_windows[0][l + 1u];
+#endif
+    }
+    void next_decode_window(uint32_t l, bool with_head, uint32_t rows, const void*& p, uint32_t& bytes) const {
+        if (!layers[l].is_dense_ffn) {
+            if (const auto* windows = moe_lookahead(l, rows)) {
+                windows->up.assign(p, bytes);
+                return;
+            }
+        }
+        next_attn_prefetch(l, with_head, DECODE_L2_PREFETCH_BYTES, p, bytes);
+    }
+#endif
     void next_attn_prefetch(uint32_t l, bool with_head, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
     void post_attn_prefetch(const LoadedLayer& L, uint32_t pf_cap, const void*& p, uint32_t& bytes) const;
 #if KIMI_MOE_DOWN_PIPELINED
@@ -1841,15 +1884,27 @@ struct KimiEngine {
     cudaError_t check_mirror_append(const uint32_t* pages, uint32_t start, uint32_t count, cudaStream_t st);
     void check_mirror_selection(uint32_t layer, uint32_t first, uint32_t rows, cudaStream_t st);
 #endif
+    uint64_t mirror_reservation_bytes() const {
+        if (!sharded_kv || !rdma_enabled || comm_mem.loopback_mode != 0u || cfg.world_size <= 1u ||
+            max_context_tokens <= mla_mirror::first_length) return 0u;
+#if KIMI_MLA_RANK_PARTIAL_LSE
+        if (cfg.world_size == KIMI_TP_RANKS) return 0u;
+#endif
+        return mla_mirror::bytes(uint32_t(ctx_pools.size()));
+    }
     void reserve_mirror_host_state();
-    uint32_t plan_mirror_fill(const uint32_t* pages, uint32_t rows, cudaStream_t st);
+    uint32_t plan_mirror_fill(uint32_t first, uint32_t rows, cudaStream_t st);
     void fill_mirror_layer(const __nv_bfloat16* base, uint64_t stride, uint32_t max_pages,
                            uint32_t layer, uint32_t peak, cudaStream_t st);
 #endif
     KimiFastStatus attend_wide_gathered_mla(const __nv_bfloat16* pages, uint64_t stride,
         uint32_t local_pages, CtxV6BatchGatheredSeqDesc* descs, uint32_t seq, uint32_t seqs,
         uint32_t first_row, uint32_t rows, uint32_t committed, uint32_t peak_tokens, bool dsa, cudaStream_t st,
-        CtxV6MlaScratch* scratch);
+        CtxV6MlaScratch* scratch
+#if KIMI_MLA_LOCAL_MIRROR
+        , uint32_t copy_sid = SCHED_INVALID_SEQ, uint32_t layer = 0u, uint32_t mirror_bound = 0u
+#endif
+        );
     KimiFastStatus attend_c1_selected_mla(const __nv_bfloat16* pages, uint64_t stride, uint32_t layer,
                                          uint32_t rows, cudaStream_t st);
     void build_c1_sharded_descs(const uint32_t* ancestor_mask, uint32_t layers, cudaStream_t st

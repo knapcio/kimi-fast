@@ -28,7 +28,10 @@ Chunked prefill (`prefill_v7/`) and single-step decode use the same precision co
 Within the engine's precision contract above, the following optimizations preserve the engine's own target distribution and state:
 
 1. **Speculative Verification (Lossless Target-Equivalent Decode):**
-   - **Greedy (`T = 0`):** exact argmax verification along the accepted draft tree path (token-identical to no-draft decode). Verify steps of more than `16` rows (wide copies at `C=1`, `C=9..16` batches) run the routed MoE on other kernels than steps of up to `16` rows (`src/engine_batch.cu`), so a token decided in such a step can differ from no-draft decode where its top two logits are nearly tied. The opt-in build switch `-DKIMI_WIDE_DECODE_FAST=1` (off by default) gives the rows of `17..64`-row steps the per-row arithmetic of steps of up to `16` rows.
+   - **Greedy (`T = 0`):** exact argmax verification along the accepted draft tree path. Verify steps of `17` to `64`
+     rows (long copies at `C=1`, batches of `9` to `16` streams) run on the wide decode kernels, which since `v1.5.2`
+     give each row the same arithmetic as a step of up to `16` rows (`KIMI_WIDE_DECODE_FAST`, default on). Section 4
+     lists when outputs can still differ between runs.
    - **Stochastic (`T > 0`, `top_p`):** exact sharded FP64 `Philox4x32` Gumbel-Max coupled sampling (inlined in `src/kernels_extra_dspark.cu`, token-identical to sequential target decode). `dspark_tree/test_dspark_tree` checks the host tree verifier `500/500` bit-exact against one-node runs of the same verifier, and compares it with an independently written sequential sampler (temperature, `top_k`, `top_p`, Philox checked against the Random123 known-answer vectors). `bench/test_gumbel_golden` checks the GPU sampler against a CPU FP64 golden reference. The other stochastic verifier is SpecInfer residual rejection sampling (distribution-equivalent to target decode; verified `KL = 0.000002`, `TVD = 0.00067` over `200,000` trials).
    - Both `DSpark` Markov `SpecTree` candidates and `spec_boost_v7` Suffix-Automaton (SAM) drafts affect only which candidate tokens are proposed, never the target distribution of emitted tokens.
    - Verified on live 6× Spark: `DRAFT=1` (`B=6, W=4, COMMIT_OVERLAP=1`) matches `DRAFT=0` identically (see Section 3 for exact verified prompt and token counts).
@@ -95,8 +98,7 @@ whether a copy is verified as one wide step depends only on those tokens
 **Not guaranteed.**
 
 - **Concurrency.** When other requests share a step, the step runs batched kernels whose rounding can depend on the
-  number of rows and on the other sequences in it; for example, steps of more than `16` rows run the routed MoE on
-  other kernels than steps of up to `16` rows. A request's output can change with the traffic running beside it.
+  number of rows and on the other sequences in it. A request's output can change with the traffic running beside it.
 - **The prefix cache.** A hit restores KV pages and a KDA checkpoint that earlier requests computed in their own
   prefill chunks (a prompt prefilled alone and one prefilled beside others are split at different points), and one
   hit can combine pages from one request with a checkpoint from another. Chunked prefill is not bit-identical across
@@ -104,14 +106,12 @@ whether a copy is verified as one wide step depends only on those tokens
   request published. The drafter also keeps no context for a cached prefix, so its trees and step shapes differ from
   a cold run. Running a follow-up turn's fresh tokens as one pass adds no difference: its published states and outputs
   are the chunk plan's ([internals.md](internals.md#one-pass-per-follow-up-turn)).
-- **Another build or drafting policy.** Drafting only proposes rows, but a row verified in a wide step (`17..64`
-  rows, used for long copies) runs the routed MoE on other kernels than the same row in a narrow step, and near-ties
-  can resolve differently. Two builds that differed only in when a copy is verified wide gave different `T = 0`
-  output on `11` of `30` `speedbench quick` prompts, while each build repeated its own output on `30/30`. A build with
-  the opt-in `-DKIMI_WIDE_DECODE_FAST=1` verifies wide rows with the narrow path's arithmetic, which differs from that
-  of the default build. So outputs are reproducible
-  for a build, not across builds whose drafting or kernels differ. The `v1.5.1` default kernels compute the same bytes
-  as those of `v1.5.0`: with the same drafter, `T = 0` outputs were identical on `30/30` prompts of the quick set.
+- **Another build or drafting policy.** A change in the verify kernels, or in which steps use them, can round nearly
+  tied logits the other way. Two builds that differed only in when a copy was verified wide gave different `T = 0`
+  output on `11` of `30` `speedbench quick` prompts, while each build repeated its own output on `30/30`. So outputs
+  are reproducible for a build, not across builds whose drafting or kernels differ. With the same drafter, `v1.5.1`
+  matched `v1.5.0` on `30/30` quick prompts. `v1.5.2` changed the wide verify kernels and matched `v1.5.1` on `27/30`
+  ([release results](benchmarks.md#v152-results)).
 - **Pool pressure.** When the KV pool cannot reserve a full step, the `C=1` verify cap is lowered for that step.
 - **Sampling.** With `temperature > 0`, a request without `seed` draws a fresh seed, so repeated requests sample
   differently by design.

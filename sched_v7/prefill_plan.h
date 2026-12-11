@@ -66,6 +66,10 @@ inline uint32_t sched_v7_selected_wave_bound(uint32_t active, uint32_t world, ui
 #if KIMI_PREFILL_NEAR_TAIL_CKPT != 0 && KIMI_PREFILL_NEAR_TAIL_CKPT != 1
 #error "KIMI_PREFILL_NEAR_TAIL_CKPT must be 0 or 1"
 #endif
+// Concurrent slices stop at the next page boundary (default also in sched_v7/sched_policy_version.h).
+#ifndef KIMI_PARTIAL_TIP_CACHE
+#define KIMI_PARTIAL_TIP_CACHE 0
+#endif
 
 template <bool near_tail = KIMI_PREFILL_NEAR_TAIL_CKPT>
 static inline uint32_t sched_v7_cap_near_tail(uint32_t pos, uint32_t n_prompt, uint32_t chunk) {

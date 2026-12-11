@@ -2,9 +2,9 @@
 #pragma once
 #include "kimi_comm_v5.h"
 
-// Discard non-owner candidate rows in the replicated-router bulk gather.
+// Discard non-owner candidate rows in the replicated-router bulk gather (default 1 since v1.5.2).
 #ifndef KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS
-#define KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS 0
+#define KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS 1
 #endif
 // Replay the dense gather and compare its down columns, gates and IDs.
 #ifndef KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK

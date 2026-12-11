@@ -1,16 +1,124 @@
 # Benchmarks
 
-Everything here was measured end to end on the same cluster, with the same weights and the same tool.
+The release runs use the same cluster and target weights. The drafter and the steady-state protocol are noted with each
+release.
 
 | | |
 |---|---|
 | **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
-| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
+| **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.5.2` and `v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
 | **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`), [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), and [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`; see [realmark.md](realmark.md)) |
-| **Version** | **`kimi-fast v1.5.1`**, measured on commit **`9527655`** (one `libkimi_fast.so` built with a plain `make` and one `kimi-serve` staged to all 6 nodes, sha256 verified) |
+| **Versions** | **`kimi-fast v1.5.2`**, measured on the final release code (one `libkimi_fast.so` built with a plain `make` and one `kimi-serve` on all 6 nodes, sha256 checked before every boot). **`v1.5.1`** was measured on commit **`9527655`** (same procedure) |
 | **`v1.5.0` columns** | In the `v1.5.1` tables: the previous build (`v1.5.0`), measured on `2026-12-10` in the `v1.5.1` release pass. In sections 1 to 4: the archived `results/kimi_fast_v150_*.json` (commit `33ae757`) |
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, the reference environment of [running.md, sections 12 to 14](running.md#12-reference-environment), zero `KIMI_*` overrides |
 | **`v1.4.0` columns** | From the archived `results/kimi_fast_v140_*.json` (commit `362bee1`) |
+
+## At a glance (`v1.5.2`)
+
+| | Default | `--turbo` *(lossy)* |
+|---|---:|---:|
+| One stream, `speedbench quick` median / geomean | **35.14 / 35.82 tok/s** (`v1.5.1`: `35.21 / 35.63`) | **43.58 / 44.29 tok/s** (`v1.5.1`: `44.03 / 44.43`) |
+| First token, median | **490.4 ms** | **501.6 ms** |
+| `speedbench load` total `C=1 / C=16` | **32.7 / 72.6 tok/s** (`v1.5.1`: `32.2 / 67.7`) | not run |
+| `speedbench load` first token `C=16`, median | **3.77 s** (`v1.5.1`: `11.1 s`) | not run |
+| One-stream step at `2.3K` / `6.5K` / `128K` context | **78.2 / 80.1 / 86.8 ms** | not run |
+| Cold prefill at `32K` | **917.2 tok/s** | not run |
+| RealMark lane 1 (`16` agentic tasks) | **`948.2`, `34.3 tok/s`, `487.3 s`, `16/16`** | **`972.9`, `41.1 tok/s`, `472.2 s`, `16/16`, `100%` match** |
+| Copy task, one stream | **105.2 / 105.8 tok/s** | not run |
+| Quality guard | **30/30** | **30/30** |
+
+## Method notes (`v1.5.2`)
+
+- **Runs.** One default-mode boot ran the release suite: two `speedbench quick` runs for the same-boot repeat, a third
+  with the quality guard, the follow-up workload, the steady-state probe, the step sweep, cold prefill at `32K`,
+  RealMark lane 1, `speedbench load`, the copy task and the burst test. Separate boots ran `--turbo` (`quick` with
+  the guard, then RealMark) and a second default-mode `quick` with the guard. Two boots of the `v1.5.1` build in the
+  same pass, with the same harness and the same GPU clock cap, gave the `v1.5.1` step times, load figures and
+  same-boot repeat.
+- **Archived `quick` file.** The JSON of the release boot's `quick` run with the guard (`35.14 / 35.82 tok/s`) was
+  not kept. [`kimi_fast_v152_quick.json`](../results/kimi_fast_v152_quick.json) is the second default-mode boot of the
+  same binaries: `35.01 / 35.76 tok/s`, guard `30/30`, outputs identical to the release boot. The per-category table
+  below uses it.
+- **Load metric.** The concurrency comparison of this release uses `speedbench load`, because the steady-state probe
+  changed (next item). Each level keeps `C` requests of `256` tokens running for `60 s`; there was one run per build.
+  As the [`v1.5.1` method notes](#method-notes-v151) explain, the tail of the window moves the total between runs of
+  the same build by a few percent; the time to first token is reported next to it.
+- **Steady-state probe.** Starting with `v1.5.2`, the [steady-state probe](../scripts/probe_steady_state.py) runs
+  several waves per concurrency level from a pool of `32` prompts and reports the median over waves. The old fixed
+  sets were small (two prompts at two streams), so one prompt could decide a level. Numbers from the two protocols
+  are not comparable; `--legacy-prompts` runs the old protocol. The first run with the new protocol is archived
+  without a comparison: [`kimi_fast_v152_steady_state.json`](../results/kimi_fast_v152_steady_state.json).
+- **Step sweep.** The one-stream step at a given context is the mean of three `256`-token completions at `T=0` after
+  a prompt of that length (two at `128K`); see the [`v1.5.1` method notes](#method-notes-v151).
+- **Copy task.** One stream repeats a passage verbatim. The `v1.5.1` figures are from its release runs.
+- **Burst test.** One long `1,200`-token stream runs while bursts of short requests and health checks arrive. It
+  passes when every request succeeds and the long stream never waits more than `1 s` for a token.
+
+## `v1.5.2` results
+
+### Against `v1.5.1`
+
+| | `v1.5.1` | **`v1.5.2`** | Diff |
+|---|---:|---:|---:|
+| `speedbench quick` median / geomean, default | 35.21 / 35.63 | **35.14 / 35.82** | `-0.2%` / `+0.5%` |
+| `speedbench quick` first token, median | 479.5 ms | **490.4 ms** | `+2.3%` |
+| `speedbench quick` median / geomean, `--turbo` | 44.03 / 44.43 | **43.58 / 44.29** | `-1.0%` / `-0.3%` |
+| One-stream step at `2.3K` context | 80.4 ms | **78.2 ms** | `-2.2 ms` |
+| One-stream step at `6.5K` context | 84.0 ms | **80.1 ms** | `-3.9 ms` |
+| One-stream step at `16K` context | 83.9 ms | **83.7 ms** | `-0.2 ms` |
+| One-stream step at `32K` context | 85.3 ms | **85.2 ms** | `-0.1 ms` |
+| One-stream step at `64K` context | 86.6 ms | **86.3 ms** | `-0.2 ms` |
+| Cold prefill at `32K` (`36,022` prompt tokens) | 907.0 / 907.5 / 908.1 tok/s | **917.2 tok/s** | `+1.0%` |
+| RealMark lane 1 score | 940.8 | **948.2** | `+0.8%` |
+| RealMark lane 1 decode | 33.9 tok/s | **34.3 tok/s** | `+1.2%` |
+| RealMark lane 1 wall time | 492.1 s | **487.3 s** | `-1.0%` |
+| RealMark lane 1 tasks done | 16/16 | **16/16** | |
+| RealMark lane 1, `--turbo`: score / decode / wall time | 970.9 / 41.1 tok/s / 473.4 s | **972.9 / 41.1 tok/s / 472.2 s** | `+0.2%` / `0%` / `-0.2%` |
+| Copy task, one stream | 95.1–100.8 tok/s | **105.2 / 105.8 tok/s** | `+4%` to `+11%` |
+| Same-boot repeat of `quick` (`T=0`), identical outputs | 30/30 | **30/30** | |
+| Long stream with bursts of short requests | | **PASS** | |
+
+`speedbench load`, default mode, `60 s` per level:
+
+| Streams | `v1.5.1` total | **`v1.5.2` total** | Diff | `v1.5.1` first token | **`v1.5.2` first token** | Diff |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 32.2 tok/s | **32.7 tok/s** | `+1.6%` | 0.47 s | **0.48 s** | `+2%` |
+| 2 | 36.4 tok/s | **38.7 tok/s** | `+6.3%` | 1.62 s | **1.18 s** | `-27%` |
+| 4 | 48.0 tok/s | **53.4 tok/s** | `+11.3%` | 1.79 s | **1.32 s** | `-26%` |
+| 8 | 65.2 tok/s | **68.4 tok/s** | `+4.9%` | 3.46 s | **2.34 s** | `-32%` |
+| 16 | 67.7 tok/s | **72.6 tok/s** | `+7.2%` | 11.1 s | **3.77 s** | `-66%` |
+
+`speedbench quick` per category (median tok/s; `30` prompts + `2` sentinels, `160` tok, thinking on, `T=0`). The
+`v1.5.2` default column is the archived second boot (`35.01` overall); the release boot gave `35.14`.
+
+| Category | Prompts | `v1.5.1` | **`v1.5.2`** | Diff | `v1.5.1 --turbo` | **`v1.5.2 --turbo`** | Diff |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Prose | 8 | 33.53 | **33.27** | `-0.8%` | 41.21 | **40.45** | `-1.8%` |
+| Code | 6 | 36.08 | **36.36** | `+0.8%` | 47.51 | **47.00** | `-1.1%` |
+| Structured | 4 | 43.83 | **44.17** | `+0.8%` | 48.09 | **47.58** | `-1.1%` |
+| Agentic | 4 | 39.90 | **38.00** | `-4.8%` | 49.12 | **48.51** | `-1.2%` |
+| Multilingual | 4 | 34.59 | **34.48** | `-0.3%` | 39.14 | **39.24** | `+0.3%` |
+| Long context | 4 | 31.45 | **32.04** | `+1.9%` | 39.87 | **40.46** | `+1.5%` |
+| **Overall** | **30** | **35.21** | **35.01** | **`-0.6%`** | **44.03** | **43.58** | **`-1.0%`** |
+
+- First token, median (all / long context): default `483.2 / 629.4 ms` in the archived file, `--turbo`
+  `501.6 / 637.1 ms`. Quality guard `30/30` and `2/2` identical-text sentinels in both modes.
+- **Why the default median is lower.** `27` of `30` outputs are identical to `v1.5.1`. The other three (`agentic-02`,
+  `code-05`, `structured-08`) changed because their one-stream wide verify steps (`17–64` rows) now use the new
+  decode arithmetic, which can round nearly tied logits the other way. On `agentic-02` the new text took a
+  continuation that the drafter predicts less well (`39.95 → 32.99 tok/s`); this is the agentic drop above. In
+  same-night runs of both builds the `quick` median was `0.3–0.5 tok/s` lower, and this one prompt accounts for all of
+  it. The step time per category is unchanged: prose `-0.19%`, code `-0.06%`, structured `+0.07%`.
+- **Follow-up workload.** `28` multi-turn requests on cached prefixes: `27/28` answers identical to `v1.5.1`.
+- **RealMark lane 1.** `16` multi-turn tool-call tasks with contexts of about `105K` tokens; `100%` match in both modes.
+- **Development measurements.** Before the release pass, the same cold prefill path ran at
+  `915.4 / 915.9 / 918.9 tok/s`. The opt-in `32,768`-token MLA mirror cut the step at `32K` by `3.4 ms` and used
+  another `432 MiB` per rank.
+- Raw JSON: [`kimi_fast_v152_quick.json`](../results/kimi_fast_v152_quick.json),
+  [`kimi_fast_v152_turbo_quick.json`](../results/kimi_fast_v152_turbo_quick.json),
+  [`kimi_fast_v152_load.json`](../results/kimi_fast_v152_load.json),
+  [`kimi_fast_v152_longctx.json`](../results/kimi_fast_v152_longctx.json) (cold and cached `32K`),
+  [`kimi_fast_v152_steady_state.json`](../results/kimi_fast_v152_steady_state.json).
 
 ## At a glance (`v1.5.1`)
 
@@ -255,7 +363,7 @@ Two modes are measured:
   `5 ms × i` before sending its request, so requests arrive staggered: the last one is sent `~75 ms` after the first
   at `C=16`, which shapes admission and the ramp of the full-run aggregate.
 - The steady-state window excludes ramp-up and tail.
-- Command: `python3 scripts/probe_steady_state.py --url http://127.0.0.1:8199 --conc 1,2,4,8,16 --max-tokens 256 --out steady_state.json` (one 16-token warm-up request, one rep per level).
+- Command: `python3 scripts/probe_steady_state.py --url http://127.0.0.1:8199 --conc 1,2,4,8,16 --max-tokens 256 --legacy-prompts --out steady_state.json` (one 16-token warm-up request, one rep per level).
 - Steps and per-step times are estimates from SSE token arrival times (tokens grouped into batch steps by a `15 ms` gap), not engine timings. Windows with fewer than `10` steps or no full-`C` step are flagged (`window_valid: false`, marked † below).
 - Raw JSON: [`kimi_fast_v150_steady_state.json`](../results/kimi_fast_v150_steady_state.json), [`kimi_fast_v150_turbo_steady_state.json`](../results/kimi_fast_v150_turbo_steady_state.json), [`kimi_fast_v140_steady_state.json`](../results/kimi_fast_v140_steady_state.json), [`kimi_fast_v140_turbo_steady_state.json`](../results/kimi_fast_v140_turbo_steady_state.json).
 
@@ -702,9 +810,11 @@ cd ~/speedbench
 LABEL=kimi_fast_v151          # kimi_fast_v151_turbo for the --turbo boot
 URL=http://127.0.0.1:8199
 
-# 1. Steady-state concurrent decode, C=1..16. Exit status 1 means a stream failed: rerun on a fresh boot.
+# 1. Steady-state concurrent decode, C=1..16, using the current script with --legacy-prompts.
+# Omit --legacy-prompts if running the script from the v1.5.1 tag.
+# Exit status 1 means a stream failed. Rerun on a fresh boot.
 python3 ~/kimi-fast/scripts/probe_steady_state.py --url "$URL" \
-  --conc 1,2,4,8,16 --max-tokens 256 --out /tmp/${LABEL}_steady_state.json
+  --conc 1,2,4,8,16 --max-tokens 256 --legacy-prompts --out /tmp/${LABEL}_steady_state.json
 
 # 2. Quick single-stream screen + 30-item quality guard
 python3 -m speedbench run --url "$URL" --mode quick --label "$LABEL" \

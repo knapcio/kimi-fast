@@ -38,6 +38,25 @@ struct AttnResPtrs {
 // Both produce bit-identical outputs.
 enum class AttnResImpl : uint32_t { Auto = 0u, Legacy = 1u };
 
+// Exact (0-ULP) static barrier-free row-wise kernel fusions for decode. KIMI_STATIC_ROW_FUSE (default 1 since v1.5.2)
+// turns on chains 2 and 3; chain 1 also needs KIMI_STATIC_ROW_FUSE_FB (default 0: slower from 8 rows up, +40 % at 16):
+//   Chain #1 (69x/step): act_quant(128) + fb_gemv(2048x128) -> launch_mxfp8_gemv_bf16_in_k128 (with PDL)
+//   Chain #2 (24x/step): rms_norm_quant(1536) + mla_kv_norm_append(576) + dsa_k_norm_append(128) -> 1 kernel (-48 launches)
+//   Chain #3 (12x/step): cudaMemsetAsync(attn_bank) + launch_attn_res_norm -> fused zero_bank_dst (-12 memsets)
+// Same output bits and collectives either way, so no StartupDigest bit.
+#ifndef KIMI_STATIC_ROW_FUSE
+#define KIMI_STATIC_ROW_FUSE 1
+#endif
+#ifndef KIMI_STATIC_ROW_FUSE_FB
+#define KIMI_STATIC_ROW_FUSE_FB 0
+#endif
+#if KIMI_STATIC_ROW_FUSE != 0 && KIMI_STATIC_ROW_FUSE != 1
+#error "KIMI_STATIC_ROW_FUSE must be 0 or 1"
+#endif
+#if KIMI_STATIC_ROW_FUSE_FB != 0 && !(KIMI_STATIC_ROW_FUSE_FB == 1 && KIMI_STATIC_ROW_FUSE == 1)
+#error "KIMI_STATIC_ROW_FUSE_FB must be 0, or 1 with KIMI_STATIC_ROW_FUSE=1"
+#endif
+
 cudaError_t launch_attn_res_norm(
     const AttnResPtrs& ptrs,
     const __nv_bfloat16* res_norm,   // [7168]
@@ -49,7 +68,9 @@ cudaError_t launch_attn_res_norm(
     const KimiStepState* d_state,    // nullptr for explicit M (prefill)
     uint32_t explicit_m,
     cudaStream_t stream,
-    AttnResImpl impl = AttnResImpl::Auto);
+    AttnResImpl impl = AttnResImpl::Auto,
+    __nv_bfloat16* zero_bank_dst = nullptr,  // optional [zero_rows, 7168] bank to zero in parallel
+    uint32_t zero_rows = 0u);
 
 // True when this device accepts the 7-CTA cluster launch used by AttnResImpl::Auto
 // (selected only when the launched row count is <= 6: one 42-CTA wave on 48 SMs).
@@ -147,7 +168,8 @@ void launch_mxfp8_gemv_direct_stage(
 
 // Fused BF16->MXFP8 prologue + K=128 MXFP8 GEMV (for KDA w_fb [N=2048, K=128], M=1..16).
 // 0-ULP bit-exact with launch_act_quant_bf16_to_mxfp8 + launch_mxfp8_gemv_multi!
-void launch_mxfp8_gemv_bf16_in_k128(
+// Returns false on invalid args or launch failure (latches error for decode recorders).
+bool launch_mxfp8_gemv_bf16_in_k128(
     const __nv_bfloat16* x_bf16,     // [M, 128] BF16
     const uint8_t* w_tiled,          // L1 tiled [N/8][2][8][64] or v7 repacked E4M3
     const uint8_t* ws,               // [N][4] or v7 repacked UE8M0
@@ -499,6 +521,25 @@ void launch_dsa_k_norm_append(
     const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
     __nv_bfloat16* stage_dsa = nullptr);
 
+// Barrier-free static fusion of the 3 row-wise post-mla_in norms (0-ULP bit-identical):
+//   q_norm_quant (1536) + mla_kv_norm_append (576) + optional dsa_k_norm_append (128) in 1 grid.
+cudaError_t launch_mla_post_in_norms_fused(
+    const __nv_bfloat16* qa_in,       // [M, 1536]
+    const __nv_bfloat16* q_norm_w,    // [1536]
+    uint8_t* qr_fp8,                  // [M, 1536]
+    uint8_t* qr_sc,                   // [M, 48]
+    const __nv_bfloat16* kva_in,      // [M, 576]
+    const __nv_bfloat16* kv_norm_w,   // [512]
+    __nv_bfloat16* kv_cache,          // [kv_cap, 576] (used when tree_kv == nullptr)
+    __nv_bfloat16* tree_kv,           // optional [M, 576]
+    const __nv_bfloat16* dsa_k_in,    // optional [M, 128] (nullptr skips DSA branch)
+    const __nv_bfloat16* dsa_knorm_w, // [128]
+    const __nv_bfloat16* dsa_knorm_b, // [128]
+    __nv_bfloat16* dsa_cache,         // [kv_cap, 128] (used when stage_dsa == nullptr)
+    __nv_bfloat16* stage_dsa,         // optional [M, 128]
+    uint32_t start_pos, uint32_t kv_cap,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
+
 // Fused v5 coalesced W_uv unabsorb * sigmoid(g) + optional MXFP8 act_quant (supports d_state inside CUDA Graph!)
 void launch_mla_unabsorb_v_coalesced_state(
     const __nv_bfloat16* out_latent,      // [M, 16, 512]
@@ -633,7 +674,7 @@ void launch_moe_group_dispatch(
 void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream,
                                     MoeLayout layout = MoeLayout::Full);
 
-// Lossless wide-decode acceleration (compile time, opt-in, default 0; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=1).
+// Lossless wide-decode acceleration (compile time, default 1 since v1.5.2; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0).
 // For 17..64-row decode/verify steps:
 //   1. Fused single-launch wide dispatch + Pre-WHT (CTA 0 dispatches groups while CTAs 1..N run moe_dec_prewht_warp
 //      in parallel) + factored Pre-WHT FC1 / Post-WHT Down / Post-WHT routed c_ms (matches narrow <= 16-row bits).
@@ -642,7 +683,7 @@ void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cuda
 // Changes wide-step MoE arithmetic to match narrow factored MoE, so it sets StartupDigest use_prefill_v7 bit 4,
 // which the NVMe fingerprint keeps.
 #ifndef KIMI_WIDE_DECODE_FAST
-#define KIMI_WIDE_DECODE_FAST 0
+#define KIMI_WIDE_DECODE_FAST 1
 #endif
 #if !(KIMI_WIDE_DECODE_FAST == 0 || KIMI_WIDE_DECODE_FAST == 1)
 #error "KIMI_WIDE_DECODE_FAST must be 0 or 1"

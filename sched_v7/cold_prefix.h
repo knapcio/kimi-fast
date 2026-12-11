@@ -2,7 +2,7 @@
 #pragma once
 
 #ifndef KIMI_COALESCE_COLD_PREFIX
-#define KIMI_COALESCE_COLD_PREFIX 0
+#define KIMI_COALESCE_COLD_PREFIX 0  // opt-in (docs/v151-switches.md, bit 28)
 #endif
 
 #if KIMI_COALESCE_COLD_PREFIX && defined(__cplusplus)

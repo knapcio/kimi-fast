@@ -18,8 +18,8 @@ walk through that. Everything after is reference.
 13. [Network fabric](#13-network-fabric)
 14. [System settings](#14-system-settings)
 
-For what the modes do under the hood, see [internals.md](internals.md). To repeat our numbers, also match
-sections 12 to 14 and follow [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
+For what the modes do under the hood, see [internals.md](internals.md). To run the benchmarks, match the reference
+environment in sections 12 to 14 and use the commands in [section 5](#5-check-and-benchmark).
 
 ---
 
@@ -264,7 +264,7 @@ Build on one ARM64 DGX Spark. Set `CUDA_HOME=/path/to/cuda` if your CUDA Toolkit
 ```bash
 git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-src
 cd ~/kimi-fast-src
-git checkout v1.5.1
+git checkout v1.5.2
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 
 # Core CUDA/C++ engine (build/libkimi_fast.so); a plain make builds the measured configuration
@@ -290,14 +290,25 @@ for h in node-0 node-1 node-2 node-3 node-4 node-5; do
 done
 ```
 
-### Which commit was measured
+### Release build settings
 
-- The `v1.5.1` numbers were measured on commit `9527655`. Build the `v1.5.1` tag with a plain `make`.
-- The commits between `9527655` and the tag change documentation and the archived results only.
-- The build switches of the release configuration are on by default in their own headers; nothing has to be passed
-  to `make`. The opt-in `KIMI_WIDE_DECODE_FAST` is off by default and was off in the release measurement.
-  `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds the `v1.5.0` configuration of the same switches for A/B
-  runs ([internals.md](internals.md#default-build-switches)). All 6 ranks must use the same build.
+- A plain `make` builds the configuration the `v1.5.2` numbers were measured with. Nothing has to be passed to `make`.
+- Every switch in `KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) can be turned off with `-D<NAME>=0`, for example
+  `make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0` for the `v1.5.1` wide verify kernels.
+  `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all of them off for A/B runs
+  ([internals.md](internals.md#default-build-switches)).
+- All 6 ranks must use the same build.
+
+Three serving switches stay opt-in build flags (default `0`). A code review found the defects below; fixes are
+planned for `v1.6.0`.
+
+| Switch | What it does | Review finding |
+|---|---|---|
+| `KIMI_REPL_HEAD_DEMOTE` | Demotes the cached replicated head pages of long sequences when they finish | Eviction and admission defects under KV memory pressure |
+| `KIMI_PARTIAL_TIP_CACHE` | Also caches the last, partly filled KV page and its KDA state, so a prefix hit can end inside a page | Eviction and admission defects under KV memory pressure |
+| `KIMI_COALESCE_COLD_PREFIX` | Makes requests that share an uncached prefix wait for the first one to fill the cache | A waiting request can be held for the first request's whole decode |
+
+Their decision-policy bits: [v151-switches.md](v151-switches.md#decision-policy-sched_v7sched_policy_versionh).
 
 ### Helper scripts
 
@@ -306,8 +317,8 @@ build. The commands in this guide run them from a checkout at `~/kimi-fast-tools
 `cluster_6x.sh` from and on rank 0's node:
 
 ```bash
-git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.5.1                    # next to the build checkout
-git clone --branch v1.5.1 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
+git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.5.2                    # next to the build checkout
+git clone --branch v1.5.2 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
 ```
 
 ---
@@ -370,7 +381,6 @@ scripts/cluster_6x.sh --config ~/kimi-cluster.conf start --turbo     # opt-in lo
 ```
 
 The API stays on rank 0's loopback. From another machine, use `ssh -L 8199:127.0.0.1:8199 node-0`.
-Our packed `v1.5.1` runs were healthy about `21–25 s` (default) and `about 23 s` (`--turbo`) after `start`.
 
 **Before it starts anything**, `start` checks all 6 nodes. Nothing starts if a check fails:
 
@@ -411,7 +421,7 @@ Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.5.1 launch profile
+# Recommended v1.5.2 launch profile
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -437,29 +447,35 @@ RANK=0
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
 
-### Upgrading from `v1.4.0` or `v1.5.0` to `v1.5.1`
+### Upgrading to `v1.5.2`
 
-Upgrade all 6 ranks together. `v1.5.1` changes the startup agreement: the `StartupDigest` wire magic is `KIMIV819`
-(`v1.4.0`: `KIMIV817`, `v1.5.0`: `KIMIV818`) and the digest is `240` bytes, so a cluster that mixes `v1.5.1` with an
-older release fails closed at the startup handshake. Two `v1.5.1` builds made with different decision-changing build
-flags fail the same way, and the rejecting rank logs `Startup config digest MISMATCH vs rank 0, differing fields:`
-followed by one line per field.
+Upgrade all 6 ranks together. At startup every rank compares its startup digest (the build and launch settings
+that all ranks must share) with rank 0's and refuses to serve on any difference. Default `v1.5.1` and `v1.5.2` builds
+differ, so a mixed cluster does not start. The rejecting rank logs
+`Startup config digest MISMATCH vs rank 0, differing fields:` followed by one line per field.
 
 1. Stop all 6 ranks.
-2. Put the same `v1.5.1` `libkimi_fast.so` and `kimi-serve` on every node.
+2. Put the same `v1.5.2` `libkimi_fast.so` and `kimi-serve` on every node.
 3. Optional, recommended: download the k1p5-tuned drafter and re-pack with it
    ([section 2](#choose-the-drafter)). Existing `pack_v6` files keep working without repacking.
 4. Start them together.
 
 These changes can affect an existing setup:
 
-- **NVMe prompt cache:** in default mode the cache key is the same as in `v1.4.0` and `v1.5.0`, so an existing
-  `--nvme-cache-dir` stays valid. With `--turbo` the key includes the new tensor-core and FP16 kernels, so `--turbo`
-  entries written by an older release are not read; delete them to free the space.
-- **Memory:** the default build reserves `432 MiB` per rank for the local MLA mirror of `8K–16K` contexts
-  ([section 8](#8-memory-rules-on-gb10)). Rank 0 had `5,846 MiB` available after boot in our runs, close to the
-  engine's memory floor.
-- **Outputs:** default mode stays lossless. With the same drafter, `T=0` outputs are identical to `v1.5.0`.
+- **NVMe prompt cache:** the default build has a new cache key, because the wide verify kernels are now part of it.
+  After an upgrade from a default `v1.5.0` or `v1.5.1` build the disk cache starts cold; the old entries are not read
+  ([section 7](#7-optional-nvme-prompt-cache)).
+- **Memory:** no new reservations. The local MLA mirror now covers contexts from `2,304` tokens and still reserves
+  `432 MiB` per rank ([section 8](#8-memory-rules-on-gb10)).
+- **Outputs:** default mode stays lossless, but `T=0` outputs can differ from `v1.5.1` where a one-stream verify step
+  has more than `16` rows: `27` of `30` `speedbench quick` outputs were identical.
+
+From `v1.5.0` or `v1.4.0` (these came with `v1.5.1`):
+
+- The `StartupDigest` wire magic is `KIMIV819` (`v1.4.0`: `KIMIV817`, `v1.5.0`: `KIMIV818`) and the digest is `240`
+  bytes, so a cluster that mixes them with `v1.5.1` or later fails at the startup handshake.
+- With `--turbo` the NVMe cache key includes the tensor-core and FP16 kernels, so `--turbo` entries written by an
+  older release are not read; delete them to free the space.
 
 From `v1.4.0` only (these came with `v1.5.0`):
 
@@ -558,15 +574,16 @@ python3 -m speedbench longctx --url http://127.0.0.1:8199 --contexts 4k,8k,16k,3
 ```
 
 The steady-state concurrency probe is [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), also
-standard library only:
+standard library only. It rotates prompts across waves by default. Pass `--legacy-prompts` to reproduce runs that
+used the older fixed sets.
 
 ```bash
 python3 ~/kimi-fast-tools/scripts/probe_steady_state.py --url http://127.0.0.1:8199 \
   --conc 1,2,4,8,16 --max-tokens 256 --out steady_state.json
 ```
 
-Our own results and the method are in [benchmarks.md](benchmarks.md). The exact order and commands we ran on each
-boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
+The release results and method are in [benchmarks.md](benchmarks.md). The archived `v1.5.1` run order is in
+[benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
 
 ---
 
@@ -580,15 +597,9 @@ boot are in [benchmarks.md, section 7](benchmarks.md#7-reproduce-the-v151-runs).
 | DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + per-sequence Top-2 margin IRLS | same + EDV-aware verify horizon |
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
 | Attention in prefill and decode | exact kernels | MLA on BF16 tensor cores; DSA scoring on tensor cores up to `65,536` local keys per rank |
-| `speedbench quick` (6× Spark, `v1.5.1`) | `35.21` tok/s, TTFT `479.5 ms` | `44.03` tok/s, TTFT `487.7 ms` |
-| Free RAM per node after boot | `5,846–7,177 MiB` (rank 0 lowest) | `5,683-6,863 MiB per rank` |
+| `speedbench quick` (6× Spark, `v1.5.2`) | `35.14` tok/s, TTFT `490.4 ms` | `43.58` tok/s, TTFT `501.6 ms` |
 
-Where these numbers come from:
-
-- `speedbench quick`: `results/kimi_fast_v151_quick.json` and `results/kimi_fast_v151_turbo_quick.json`.
-- Free RAM after boot (`MemAvailable`), cluster time-to-healthy and the rank error counts: the live 6-node boot and
-  run logs of the `v1.5.1` (`9527655`) benchmark runs. They are not stored in the `speedbench` JSON files.
-- Every protocol is described in [benchmarks.md](benchmarks.md).
+The `speedbench quick` figures come from the `v1.5.2` release runs ([benchmarks.md](benchmarks.md#v152-results)).
 
 ### Default mode
 
@@ -655,6 +666,9 @@ The per-node L2 NVMe prefix cache keeps 256-token prefix blocks on disk across r
 (`rm -rf /var/cache/kimi-nvme/*`)** when you replace checkpoint weights in place at the same path, or when you want
 to wipe retained prompt history.
 
+A default `v1.5.2` build has a different fingerprint from default `v1.5.0` and `v1.5.1` builds, so it does not
+read their entries. The old entries stay on disk until retention removes them or you purge the directory.
+
 ---
 
 ## 8. Memory rules on GB10
@@ -664,24 +678,18 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 - **Never** launch the cluster while a large checkpoint download, `rsync` or `tar` is running.
 - Keep a per-node `MemAvailable` watchdog floor (`>= 1.5–3.5 GiB`) so no Spark hits the kernel OOM killer.
 
-**What to expect after boot** with the recommended `v1.5.1` profile
-(`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`, 6× Spark, `9527655`):
+**Local MLA mirror.** The MLA attention cache is split across the six ranks. For one sequence at a time, the default
+build also keeps a full local copy of its committed MLA rows on every rank, so a single stream reads them without a
+network gather. It covers contexts of `2,304` to `16,384` tokens and reserves `432 MiB` per rank.
 
-| Mode | Free unified RAM per node |
-|---|---|
-| Default | **`5,846–7,177 MiB`** (rank 0: `5,846`; ranks 1 to 5: `6,901–7,177`) |
-| `--turbo` | **`5,683-6,863 MiB per rank`** |
-
-These figures include the prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring
-(`15.39 MiB`/rank).
-
-**Local MLA mirror.** The default build reserves `432 MiB` per rank for a local copy of the committed MLA rows of a
-single sequence whose context is `8,192` to `16,384` tokens ([internals.md](internals.md#default-build-switches)).
-`make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0` builds without it; all 6 ranks must use the same setting.
+- `make EXTRA_CXXFLAGS=-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` extends it to `32,768` tokens. At `32K` context that
+  build cut the step by `3.4 ms` and used another `432 MiB` per rank.
+- `make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0` builds without it.
+- All 6 ranks must use the same setting ([internals.md](internals.md#default-build-switches)).
 
 **Remote-KV row cache.** The default build reserves about `174 MB` per rank at boot for the cache of gathered remote
-KV rows on the long-context single-sequence path ([internals.md](internals.md#remote-kv-row-cache)). The free-RAM
-figures above include it. `make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0` builds without it; all
+KV rows on the long-context single-sequence path ([internals.md](internals.md#remote-kv-row-cache)).
+`make EXTRA_CXXFLAGS=-DKIMI_REMOTE_KV_CACHE=0` builds without it; all
 6 ranks must use the same setting.
 
 **Prefill replicas.** To speed up prompt reading, each rank keeps a copy of its peers' `shared_k2` and router shards

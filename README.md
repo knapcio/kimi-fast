@@ -1,6 +1,6 @@
 # kimi-fast ⚡
 
-**Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks at 35.2 tokens per second (44.0 tok/s with `--turbo`).**
+**Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks at 35.1 tokens per second (43.6 tok/s with `--turbo`).**
 
 `kimi-fast` is an inference engine written from scratch for one model on one setup:
 [Kimi-K3.1-Pro (`exlr8-k1p5`)](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) with a public DSpark
@@ -11,23 +11,21 @@ firecrab-io; the original drafter works too.
 There is no framework underneath: a C++/CUDA engine, raw RDMA networking and a small Rust server that speaks the
 OpenAI API.
 
-**Current version: v1.5.1** ·
+**Current version: v1.5.2** ·
 [Changelog](CHANGELOG.md) · [Benchmarks](docs/benchmarks.md) · [RealMark](docs/realmark.md) · [Running it](docs/running.md) ·
 [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Credits](CREDITS.md)
 
 ## ✨ What you get
 
-- **35.2 tok/s** lossless on a single stream with thinking on (**44.0 tok/s** with `--turbo`), first token in
-  **0.48 s**
-- **97.2 tok/s** steady-state decode in total when 16 requests run at once
-- Prompts are read at about **907.0 tok/s** (32K tokens), and a follow-up turn on a cached 128K prompt
-  starts in about **1 s**
-- **1M tokens** of context per request (`2M` shared BF16 KV pool) with **5.7–7.0 GiB** free RAM per Spark
+- **35.1 tok/s** lossless on a single stream with thinking on (**43.6 tok/s** with `--turbo`), first token in
+  **0.49 s**
+- **72.6 tok/s** in total when 16 requests run at once, with the first token in **3.8 s** (median)
+- Prompts are read at about **917 tok/s** (32K tokens)
+- **1M tokens** of context per request (`2M` shared BF16 KV pool)
 - OpenAI-compatible API with streaming, reasoning and tool calls
 - A long prompt is read in chunks, so short requests, cancellations and health checks are served while it runs
 - Reproducible greedy output for a request that runs alone, under the conditions in
   [docs/quality.md](docs/quality.md#4-reproducibility)
-- The whole cluster boots in about **21–25 s** (**about 23 s** with `--turbo`)
 
 ## 🎛️ Two modes
 
@@ -35,24 +33,20 @@ OpenAI API.
 |---|---|---|
 | **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens, uses BF16 wire for MoE all-reduce, runs attention on tensor cores and the prompt's KDA layers in FP16 |
 | **Output** | Unchanged | Can differ from the default mode |
-| **Speed, one stream** | 35.2 tok/s | 44.0 tok/s |
-| **Speed, 16 streams (steady state)** | 97.2 tok/s | 108.6 tok/s |
+| **Speed, one stream** | 35.1 tok/s | 43.6 tok/s |
 
-**Default** never changes what the model would say. Draft tokens are always checked by the full model, and the
-compressed weights decode to exactly the same bytes. The precision the engine runs at is written down in the
-[precision contract](docs/quality.md).
+**Default** is lossless. The full model checks every draft token, and the compressed weights decode to exactly the
+same bytes. The precision the engine runs at is written down in the [precision contract](docs/quality.md).
 
-**`--turbo`** is opt-in and lossy. It passes the 30-question `speedbench` guard, finds the needle in `5/5`
-retrieval tests at 32K and 127K tokens, and matched `100%` (at `41.1 tok/s`) of a long-context agentic
-[RealMark](docs/realmark.md) lane. That is
-not a full benchmark suite, so try it on your own tasks before you rely on it.
+**`--turbo`** is opt-in and lossy. On `v1.5.2` it passed the 30-question `speedbench` quality guard (`30/30`) and
+matched `100%` of a long-context agentic [RealMark](docs/realmark.md) lane at `41.1 tok/s`. That is not a full
+benchmark suite, so try it on your own tasks before you rely on it.
 
 ## 📊 Numbers
 
 Measured on 6× DGX Spark with [`knapcio/speedbench`](https://github.com/knapcio/speedbench) and
-[`scripts/probe_steady_state.py`](scripts/probe_steady_state.py). Raw results are in [`results/`](results/), full
-tables and method are in [docs/benchmarks.md](docs/benchmarks.md), and long-context agentic RealMark runs are in
-[docs/realmark.md](docs/realmark.md).
+[RealMark](docs/realmark.md). Raw results are in [`results/`](results/), and the full tables and method are in
+[docs/benchmarks.md](docs/benchmarks.md).
 
 ### One stream
 
@@ -60,28 +54,29 @@ Median tok/s over 30 prompts, thinking on, 160 tokens each.
 
 | | **all** | first token |
 |---|---:|---:|
-| **Default** | **35.21** | 0.48 s |
-| **`--turbo`** *(lossy)* | **44.03** | 0.49 s |
+| **Default** | **35.14** | 0.49 s |
+| **`--turbo`** *(lossy)* | **43.58** | 0.50 s |
 
 ### Many streams
 
-All streams decode at once, 256 tokens each, no thinking. Total tok/s across all streams in the steady part of the
-run.
+`speedbench load`, default mode: each level keeps that many requests running for 60 s, 256 tokens each. Total tok/s
+across all streams, and the median time to the first token.
 
 | streams | 1 | 2 | 4 | 8 | 16 |
 |---|---:|---:|---:|---:|---:|
-| **Default** | 40.9 | 55.6 | 68.8 | 89.1 | 97.2 |
+| **Total tok/s** | 32.7 | 38.7 | 53.4 | 68.4 | 72.6 |
+| **First token** | 0.48 s | 1.18 s | 1.32 s | 2.34 s | 3.77 s |
 
 ### Long prompts
 
-Default mode, one stream. The step is one verify of the draft tree; it produces several tokens.
+Default mode, one stream. A step is one check of the draft tree by the full model; it produces several tokens.
 
-| context | 2.3K | 16K | 64K | 128K |
-|---|---:|---:|---:|---:|
-| **Step time** | 80.4 ms | 83.9 ms | 86.4 ms | 87.0 ms |
+| context | 2.3K | 6.5K | 16K | 64K | 128K |
+|---|---:|---:|---:|---:|---:|
+| **Step time** | 78.2 ms | 80.1 ms | 83.7 ms | 86.3 ms | 86.8 ms |
 
-A cold 32K-token prompt is read at 907.0 tok/s. A follow-up turn on a cached prompt starts in about
-1 s.
+A cold 32K-token prompt is read at 917.2 tok/s. On RealMark lane 1 (16 multi-turn tool-call tasks at about 105K
+tokens of context) the default mode scores 948.2 points and decodes at 34.3 tok/s.
 
 ## 🚀 Quick start
 

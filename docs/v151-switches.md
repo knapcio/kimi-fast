@@ -1,19 +1,41 @@
-# v1.5.1 switches: startup agreement and decision policy
+# v1.5.1 / v1.5.2 switches: startup agreement and decision policy
 
-Every build switch of the `v1.5.1` packages is in the tree. The ones in the release configuration default to 1
-(`KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk`, described in [internals.md](internals.md#default-build-switches));
-every other one defaults to 0, including the measured but opt-in `KIMI_WIDE_DECODE_FAST`. `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds with all of them off, which is the `v1.5.0` configuration.
-This file lists where each switch is agreed between the six ranks.
+This file lists how the six ranks agree on the build switches of the `v1.5.1` and `v1.5.2` packages: which field or
+bit of the startup agreement carries each one, and whether it changes the NVMe prefix-cache key. Bits are never
+reused between releases. The Makefile describes what each switch does;
+[internals.md](internals.md#default-build-switches) explains the default ones.
+
+**Default on.** `KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk` lists the switches whose header default is `1`. A
+plain `make` builds them; `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all of them off (the `v1.5.0`
+configuration, for A/B runs).
+
+- Since `v1.5.1`: `KIMI_MLA_SMEM_PITCH17`, `KIMI_MLA_KEY_TILES`, `KIMI_DSA_KEY_REGS`, `KIMI_DSA_SCORE_TREE`,
+  `KIMI_UNION_BITMAP`, `KIMI_KDA_LINEAR_FAST`, `KIMI_DSPARK_KV_ONE_CALL`, `KIMI_DSPARK_GQA_TILED`,
+  `KIMI_DSPARK_EPILOGUE_FUSED`, `KIMI_PREFILL_DOWN_TRANSPOSED`, `KIMI_KDA_DECODE_OPT`, `KIMI_PREFILL_KDA_SMEM_OPT`,
+  `KIMI_C1_RESIDUAL_FUSED`, `KIMI_C1_SHORT_UNFUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_DSA_GLOBAL_THRESHOLD`,
+  `KIMI_LONGCTX_CTRL_SLIM`, `KIMI_MLA_LOCAL_MIRROR`, `KIMI_IRLS_SHORT_PRIOR`, and for `--turbo` only
+  `KIMI_TURBO_CMS_WIDE`, `KIMI_TURBO_BATCH_EDV`, `KIMI_TURBO_PREFILL_FP8`, `KIMI_TURBO_MLA_TC`, `KIMI_TURBO_DSA_TC`,
+  `KIMI_TURBO_KDA_FP16`.
+- New in `v1.5.2`: `KIMI_L2_PF_WIDE`, `KIMI_WIDE_DECODE_FAST`, `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`,
+  `KIMI_PREFILL_KDA_L2` and `KIMI_STATIC_ROW_FUSE` (fused-kernel chains `2` and `3`).
+- Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`) and the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304`
+  to `KIMI_MLA_MIRROR_CAPACITY_TOKENS=16384` (`v1.5.1`: `8192` to `16384`).
+
+**Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`) and the serving switches
+`KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX`. The run-time options
+`--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
 
 ## StartupDigest (`src/startup_digest.h`)
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0xac174627`; its fingerprint is the `v1.5.0`
-one, `0x06a76a15`, the same as a build with every switch off (the opt-in `KIMI_WIDE_DECODE_FAST`, `use_prefill_v7`
-bit 4, and `--turbo` give other fingerprints). Columns: **compiled** bits are set whenever the switch is built in;
-**effective** bits only when it acts (for example with `--turbo`); **NVMe** says whether the bit changes the
-fingerprint (yes = stored KV / KDA state differs).
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0x5f09149c` and NVMe fingerprint crc
+`0x44986f72` (`v1.5.1` default build: wire crc `0xac174627`). The fingerprint differs from the all-off one
+(`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by exactly `KIMI_WIDE_DECODE_FAST`
+(`use_prefill_v7` bit 4), so a `v1.5.2` default build uses a different NVMe key from `v1.5.0` and `v1.5.1`. `--turbo`
+keys entries of its own as before. Columns: **compiled** bits are set
+whenever the switch is built in; **effective** bits only when it acts (for example with `--turbo`); **NVMe** says
+whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 
 | Word (offset) | Bits | Switch | Kind | NVMe |
 |---|---|---|---|---|
@@ -26,6 +48,7 @@ fingerprint (yes = stored KV / KDA state differs).
 | | 8..10 | `KIMI_TURBO_PREFILL_FP8` | compiled | no (effective: use_prefill_v7 22..23) |
 | | 11 / 12 / 13 / 14 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_KDA_FP16` / `_FC1_BTAB` | compiled | no (effective bits below) |
 | | 15 | `KIMI_TURBO_PREFILL_DYNK` | effective | yes (copy: use_prefill_v7 3) |
+| mla_mirror_window (48) | 0..17 / 18..31 | `KIMI_MLA_MIRROR_FIRST_TOKENS` / `KIMI_MLA_MIRROR_CAPACITY_TOKENS` | compiled | no |
 | use_prefill_v7 | 2 | `KIMI_PREFILL_ALPHA_ON_WEIGHTS` | effective | yes |
 | | 4 | `KIMI_WIDE_DECODE_FAST` | compiled | yes |
 | | 22..23 | `KIMI_TURBO_PREFILL_FP8` | effective | yes |
@@ -43,18 +66,32 @@ fingerprint (yes = stored KV / KDA state differs).
 | | 12 | `KIMI_PARTIAL_TIP_CACHE` | compiled | yes |
 | | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
-| | 15..31 | free | | |
+| | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
+| | 16..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
-Fingerprinted switch_flags bits enter the fingerprint copy in the same bit of `dspark_dinkelbach` (0 in every live
-digest). Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
+The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` window of `8,192` to
+`16,384` tokens.
+For any other window, bits 0..17 hold the first length in tokens and bits 18..31 hold capacity in 256-token pages.
+The default window of `2,304` to `16,384` tokens uses `0x01000900` and reserves `432 MiB` per rank.
+`-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` extends the mirror to `32,768` tokens for an additional `432 MiB` per rank.
+The NVMe fingerprint copy replaces this word with `switch_flags & kStartupSwitchFingerprintMask`.
+
+Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
 `KIMI_PREFILL_KDA_SMEM_OPT`, `KIMI_C1_RESIDUAL_FUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_PREFILL_GROUP_PARALLEL`,
 `KIMI_PREFILL_DOWN_LOCAL_AGG`, `KIMI_PREFILL_DOWN_OWNER_ROWS`, `KIMI_PREFILL_SUPERCHUNK`, `KIMI_PREFILL_KDA_L2`,
-`KIMI_W6A8_REG80`, `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
+`KIMI_W6A8_REG80`, `KIMI_L2_PF_WIDE` (default on since v1.5.2: decode collective wait warps prefetch the next
+attention weights, `KIMI_L2_PF_BYTES` window), `KIMI_STATIC_ROW_FUSE` and `KIMI_STATIC_ROW_FUSE_FB` (v1.5.2, fused
+decode row-wise kernels), `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
 
 Readiness vote (one byte, AND over ranks, `src/engine_api.cu`): bit 0 ready; 1 / 2 `KIMI_DSA_GLOBAL_THRESHOLD`
 (+ `_CHECK`); 3 / 4 `KIMI_LONGCTX_CTRL_SLIM` (+ `_CHECK`); 5 / 6 / 7 `KIMI_DSA_PERSIST_BOUNDS` pool (+ `_CHECK`,
 + `KIMI_DSA_ADAPTIVE_STAGE2`). A failed reservation clears the whole byte.
+
+A mirror window other than 8192–16384 (so also the default one) requests a RAM-plan vote through the second rail’s
+unused self-QP in the bootstrap hello. All ranks must support that vote and pass it before scheduler allocation and
+digest exchange. On these boots the final readiness vote includes a second byte for outstanding prefill workspace
+headroom. A shortfall on any rank clears both bytes.
 
 Startup records exchanged after the digest: `KIMISP01` short prior (`KIMI_IRLS_SHORT_PRIOR`), depth-2 sibling
 thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`).
@@ -62,7 +99,8 @@ thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DE
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
 `SCHED_V7_DECISION_POLICY_VERSION` = 8 with the wide-copy gate on, 9 with it off, plus one bit per switch. All off
-keeps 8 / 9; the host test checks every single switch and every pair of switches gives a distinct version.
+keeps 8 / 9. The `v1.5.2` default build has `0x00000008`. The host test checks that every single switch and every
+pair of switches gives a distinct version.
 
 | Bit | Switch |
 |---|---|
@@ -77,12 +115,17 @@ keeps 8 / 9; the host test checks every single switch and every pair of switches
 | 16..23 | `KIMI_WIDE_COPY_MIN_MATCH` when not 16 |
 | 24 | `KIMI_PREFILL_SUPERCHUNK` |
 | 25 | `KIMI_PACKED_PREFILL` |
-| 26 | `KIMI_REPL_HEAD_DEMOTE` |
-| 27 | `KIMI_PARTIAL_TIP_CACHE` |
-| 28 | `KIMI_COALESCE_COLD_PREFIX` |
+| 26 | `KIMI_REPL_HEAD_DEMOTE` (opt-in, default 0) |
+| 27 | `KIMI_PARTIAL_TIP_CACHE` (opt-in, default 0) |
+| 28 | `KIMI_COALESCE_COLD_PREFIX` (opt-in, default 0: the producer's `cold_boundary` is never cleared after its snapshot is published, so a follower sharing the prefix waits for the producer's whole decode) |
 | 29 | run-time KV admission cap (`--kv-admission-cap`) |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
 | 31 | free |
+
+`KIMI_REPL_HEAD_DEMOTE` and `KIMI_PARTIAL_TIP_CACHE` stay off in `v1.5.2`: a code review found eviction and admission
+defects under KV memory pressure (tip parent eviction, replicated-tip copy fault, fenced-tip admission block,
+copy-on-write admission). `KIMI_COALESCE_COLD_PREFIX` stays off because a follower can wait through the producer's
+whole decode (bit 28 above). Fixes are planned for `v1.6.0`.
 
 ## Other shared tables
 
@@ -104,3 +147,5 @@ DSA bounds, 21 KDA L2, 22 packed prefill, 23 alpha on weights, 24 DSA global thr
 `--longctx-ctrl`, `--mla-mirror`, `--rank-partial-lse`, `--profile`, `--tip-window`. `test_sched_v7`: `--head-demote`,
 `--partial-tip`, `--cold-prefix`, `--kv-admission`, `--near-tail-ckpt`. `test_dspark_tree`: `--batch-trim`,
 `--tip-window`. `test_wide_single_read`: `--c1-residual`, `--pipeline`, `--pipeline-eager`, `--unit`.
+`test_z2b_engine_wire --l2-prefetch` and `build/host/test_l2_prefetch` (`KIMI_L2_PF_WIDE`);
+`build/test_static_row_fusion_ab` (`KIMI_STATIC_ROW_FUSE` chains 1..3, any build).

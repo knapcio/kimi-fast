@@ -26,6 +26,13 @@
 #include "kimi_z2b_mxfp8_cuda.h"
 #include "dense_mxfp8_v7.cuh"
 #include "../src/z2b_boot.h"
+#include "../src/decode_l2_prefetch.h"  // KIMI_L2_PF_WIDE default
+#if KIMI_L2_PF_WIDE
+#include "../src/decode_l2_replay.cuh"
+#include "../src/decode_l2_weights.cuh"
+#include "../src/short_routed.cuh"
+#include "../src/c1_residual_fusion.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -1051,11 +1058,331 @@ uint32_t pick_layer(const std::vector<LoadedLayer>& Ls, bool mla, bool dense_ffn
     return 0u;
 }
 
+#if KIMI_L2_PF_WIDE
+using kimi::decode_l2::Range;
+using kimi::decode_l2::Windows;
+
+struct L2Arm {
+    const char* name;
+    Windows targets;
+    bool paired, legacy;
+    uint32_t budget;
+    bool compiled = false;
+};
+
+Range resolved(const void* ptr, uint32_t raw_bytes) {
+    kimi::turbo_l2_prefetch_target(ptr, raw_bytes);
+    return {ptr, raw_bytes};
+}
+
+float event_us(cudaEvent_t from, cudaEvent_t to) {
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, from, to));
+    return ms * 1000.f;
+}
+
+float median15(float (&samples)[15]) {
+    std::sort(samples, samples + 15);
+    return samples[7];
+}
+
+// Owner-fused c_up stages this rank's BF16 residual sum before waiting.
+// The other five owner packets stand in for RDMA receives (1216 BF16 row pitch).
+__global__ void stage_l2_owner(const __nv_bfloat16* up, const float* shared, const __nv_bfloat16* prefix,
+                               __nv_bfloat16* packet, uint32_t width, uint32_t offset) {
+    const uint32_t row = blockIdx.x;
+    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const uint32_t i = row * width + c;
+        packet[row * 1216u + c] = __float2bfloat16_rn(__bfloat162float(prefix[row * H + offset + c]) +
+                                                        __bfloat162float(up[i]) + shared[i]);
+    }
+}
+
+__global__ void gather_l2_owners(const uint4* wire, uint4* prefix, uint32_t rows) {
+    constexpr uint32_t pitch = 1216u / 8u;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * (H / 8u); i += blockDim.x * gridDim.x) {
+        const uint32_t row = i / (H / 8u), col = i % (H / 8u);
+        const uint32_t owner = col < 304u ? col / pitch : 2u + (col - 304u) / 148u;
+        const uint32_t local = col < 304u ? col % pitch : (col - 304u) % 148u;
+        prefix[i] = wire[(owner * rows + row) * pitch + local];
+    }
+}
+
+struct L2Traffic {
+    uint32_t rows, rank;
+    const LoadedLayer& layer;
+    kimi::AttnResPtrs banks{};
+    __nv_bfloat16 *storage, *prefix, *wire, *norm;
+    float* shared;
+    bool new_bank;
+
+    L2Traffic(uint32_t m, uint32_t r, uint32_t index, const LoadedLayer& l) : rows(m), rank(r), layer(l) {
+        banks.num_cands = 1u + (index + KIMI_ATTN_RES_BLOCK - 1u) / KIMI_ATTN_RES_BLOCK;
+        new_bank = index % KIMI_ATTN_RES_BLOCK == 0 && banks.num_cands <= KIMI_MAX_BANK;
+        storage = dalloc<__nv_bfloat16>(size_t(m) * H * (banks.num_cands + new_bank));
+        for (uint32_t i = 0; i < banks.num_cands; ++i) banks.cands[i] = storage + size_t(i) * m * H;
+        prefix = storage + size_t(banks.num_cands - 1u) * m * H;
+        wire = dalloc<__nv_bfloat16>(6u * m * 1216u);
+        norm = dalloc<__nv_bfloat16>(m * H);
+        shared = dalloc<float>(m * 1216u);
+        CK(cudaMemset(storage, 0x3e, size_t(m) * H * banks.num_cands * 2u));
+        CK(cudaMemset(wire, 0x3f, 6u * m * 1216u * 2u));
+        CK(cudaDeviceSynchronize());
+    }
+
+    void stage(const Fp8Seg& up, cudaStream_t st) const {
+        const uint32_t offset = rank < 2u ? rank * 1216u : 2432u + (rank - 2u) * 1184u;
+        stage_l2_owner<<<rows, 256, 0, st>>>(up.out, shared, prefix, wire + rank * rows * 1216u, up.N, offset);
+    }
+
+    void finish(uint32_t grid, const Acts& a, const KimiStepState* state, cudaStream_t st) const {
+        gather_l2_owners<<<grid, 256, 0, st>>>(reinterpret_cast<const uint4*>(wire), reinterpret_cast<uint4*>(prefix), rows);
+        if (new_bank) CK(cudaMemsetAsync(prefix + rows * H, 0, size_t(rows) * H * 2u, st));
+        CK(kimi::launch_attn_res_norm(banks, layer.attn_res_norm, layer.attn_res_proj, layer.input_ln,
+                                      norm, a.xq7, a.xs7, state, rows, st));
+    }
+
+    ~L2Traffic() {
+        CK(cudaFree(storage));
+        CK(cudaFree(wire));
+        CK(cudaFree(norm));
+        CK(cudaFree(shared));
+    }
+};
+
+struct L2Trial {
+    const Ctx& c;
+    cudaStream_t st;
+    uint32_t* cold;
+    uint32_t rows;
+    const KimiStepState* state;
+    Fp8Seg up;
+    L2Traffic& traffic;
+    std::vector<Fp8Seg> input;
+    cudaEvent_t begin, after_ms, after_up, proj, end;
+
+    void wait(Range target, uint32_t ctas, uint32_t ns, bool legacy) const {
+        if (legacy)
+            kimi::decode_l2::idle_window<4><<<ctas, 256, 0, st>>>(target, ns);
+        else
+            kimi::decode_l2::idle_window<1><<<ctas, 256, 0, st>>>(target, ns);
+    }
+
+    // Compact rows replay record_pass on a short-context sequence. Larger
+    // shapes replay the eager tree-log recorder. Both use the GB10 gpu_ctl cap.
+    uint32_t ms_grid(uint32_t m) const {
+        const auto routed = kimi::c1_routed_path(kimi::c1_fusion(false, false), false, rows, true);
+        const bool plain = rows <= KIMI_MAX_DECODE_M && (!kimi::c1_collective_folds(routed) ||
+                           (KIMI_C1_SHORT_UNFUSED && kimi::short_decode_shape(1, false, rows, 0)));
+        return plain ? std::min(4u, (m * R + 1023u) / 1024u) : std::min(16u, (m * 28u + 23u) / 24u);
+    }
+
+    void wait_ms(const L2Arm& arm) const {
+#if KIMI_MOE_DOWN_PIPELINED
+        const uint32_t cut = (rows + 1u) / 2u;
+        wait({}, rows == 1u ? 2u : ms_grid(cut), 55000u, arm.legacy);
+        wait(arm.targets.ms, rows == 1u ? 2u : ms_grid(rows - cut), 55000u, arm.legacy);
+#else
+        const uint32_t pieces = (rows + COMM_V5_MS_ROUTED_SLOT_ROWS - 1u) / COMM_V5_MS_ROUTED_SLOT_ROWS;
+        const uint32_t step = (rows + pieces - 1u) / pieces;
+        for (uint32_t off = 0; off < rows; off += step) {
+            const uint32_t m = std::min(step, rows - off);
+            wait(off + m == rows ? arm.targets.ms : Range{}, ms_grid(m), 55000u, arm.legacy);
+        }
+#endif
+    }
+
+    bool sample(const L2Arm& arm) const {
+        CK(cudaMemsetAsync(traffic.prefix, 0x3e, size_t(rows) * H * 2u, st));
+        kimi::decode_l2::flush_cache<<<128, 256, 0, st>>>(cold);
+        CK(cudaEventRecord(begin, st));
+        if (arm.paired) {
+            wait_ms(arm);
+            CK(cudaEventRecord(after_ms, st));
+            if (!kimi::launch_mxfp8_gemv_multi(c.a.xq35, c.a.xs35, &up, 1, R, state, rows, nullptr, st)) return false;
+            CK(cudaEventRecord(after_up, st));
+            traffic.stage(up, st);
+        }
+        const uint32_t cap = rows > 16u ? 16u : 4u;
+        wait(arm.targets.up, std::min(cap, rows), 30000u, arm.legacy);
+        if (arm.paired) traffic.finish(std::min(cap, rows), c.a, state, st);
+        CK(cudaEventRecord(proj, st));
+        if (!kimi::launch_mxfp8_gemv_multi(c.a.xq7, c.a.xs7, input.data(), uint32_t(input.size()), H,
+                                           state, rows, nullptr, st)) return false;
+        CK(cudaEventRecord(end, st));
+        CK(cudaEventSynchronize(end));
+        CK(cudaGetLastError());
+        return true;
+    }
+};
+
+bool l2_shape(const Ctx& c, uint32_t index, uint32_t rank, uint32_t rows,
+              uint32_t* cold, cudaStream_t st) {
+    const auto& layer = (*c.layers)[index];
+    const auto& prev = (*c.layers)[index - 1u];
+    L2Traffic traffic(rows, rank, index, layer);
+    const uint32_t cols = layer.is_mla ? kMlaInN : 8336u;
+    auto* out = dalloc<__nv_bfloat16>(size_t(rows) * (cols + prev.up_count));
+    auto segs = layer.is_mla ? mla_in_segs(layer, out, rows) : kda_segs(layer, out, rows);
+#if KIMI_MOE_DOWN_PIPELINED
+    if (layer.is_mla) {
+        const auto shard = kimi::MlaInputShard::for_rank(rank, false);
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t off = i ? shard.kv_begin : rank * shard.qa_cols;
+            segs[i].N = i ? shard.kv_cols : shard.qa_cols;
+            segs[i].w += off * H;
+            segs[i].s += off * (H / 32u);
+        }
+    }
+#endif
+    size_t input_bytes = 0;
+    for (auto& seg : segs) {
+        seg.out = out + input_bytes / sizeof(*out);
+        input_bytes += size_t(rows) * seg.N * sizeof(*out);
+    }
+    const size_t up_bytes = size_t(rows) * prev.up_count * sizeof(*out);
+    auto* up_out = out + size_t(rows) * cols;
+    auto plan = kimi::decode_l2::attention_plan(layer, rank, KIMI_MOE_DOWN_PIPELINED != 0, false, KIMI_L2_PF_BYTES);
+    auto* device_plan = dalloc<kimi::decode_l2::Plan>(1);
+    const bool decode_gemv = rows <= KIMI_MAX_DECODE_M;
+    const auto legacy_ms = decode_gemv ? resolved(prev.w_up_proj, std::min(4u << 20, prev.up_count * R)) : Range{};
+    const auto legacy_up = decode_gemv ? resolved(layer.is_mla ? layer.w_qa : layer.w_qkvg, 4u << 20) : Range{};
+    const KimiStepState* state = rows <= KIMI_MAX_DECODE_M ? c.d_state : nullptr;
+    CK(cudaMemcpy(&c.d_state->active_rows, &rows, sizeof(rows), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(nullptr));
+    L2Trial trial{c, st, cold, rows, state, up_seg(prev, up_out)[0], traffic, std::move(segs), {}, {}, {}, {}, {}};
+    for (auto* e : {&trial.begin, &trial.after_ms, &trial.after_up, &trial.proj, &trial.end}) CK(cudaEventCreate(e));
+
+    std::vector<L2Arm> arms{{"legacy", {legacy_ms, legacy_up}, true, true, 4u << 20}};
+    const char* names[] = {"off", "4MiB", "8MiB", "12MiB"};
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t bytes = i * (4u << 20);
+        arms.push_back({names[i], {}, false, false, bytes});
+        arms.push_back({names[i], {}, true, false, bytes});
+    }
+
+    arms.push_back({"compiled", {}, true, false, KIMI_L2_PF_BYTES, true});
+
+    std::vector<uint8_t> ref(input_bytes + up_bytes), got(ref.size());
+    bool ok = true;
+    const bool gate_shape = !layer.is_mla && rows == 6u;
+    bool speed_ok = !gate_shape;
+    for (auto& arm : arms) {
+        plan.configure(arm.budget);
+        if (!arm.legacy) {
+            if (!arm.paired) plan.early_lines = 0;
+            arm.targets = plan.windows(device_plan);
+            CK(cudaMemcpyAsync(device_plan, &plan, sizeof(plan), cudaMemcpyHostToDevice, st));
+        }
+        float projection[15]{}, interval[15]{}, up[15]{};
+        size_t bad = 0;
+        for (int rep = -3; rep < 15; ++rep) {
+            // Different initial bytes expose an unwritten output, even for the first parity comparison.
+            CK(cudaMemsetAsync(out, arm.legacy ? 0x55 : 0xaa, size_t(rows) * (cols + prev.up_count) * 2u, st));
+            if (!trial.sample(arm)) { std::fprintf(stderr, "projection launch failed\n"); std::exit(2); }
+            if (rep >= 0) {
+                projection[rep] = event_us(trial.proj, trial.end);
+                interval[rep] = event_us(trial.begin, trial.end);
+                if (arm.paired) up[rep] = event_us(trial.after_ms, trial.after_up);
+            }
+            CK(cudaMemcpy(got.data(), out, input_bytes, cudaMemcpyDeviceToHost));
+            if (arm.paired) CK(cudaMemcpy(got.data() + input_bytes, up_out, up_bytes, cudaMemcpyDeviceToHost));
+            if (arm.legacy && rep == -3) ref = got;
+            for (size_t j = 0; j < input_bytes + (arm.paired ? up_bytes : 0u); ++j) bad += ref[j] != got[j];
+        }
+        const float us = median15(projection);
+        const bool gate = gate_shape && arm.compiled;
+        if (gate) speed_ok = arm.budget && bad == 0 && us <= 200.f;
+        const uint32_t ms_limit = arm.legacy ? legacy_ms.bytes : plan.early_lines * 128u;
+        const uint32_t up_limit = arm.legacy ? legacy_up.bytes : std::min(plan.lines, plan.budget_lines) * 128u;
+        std::printf("L2 %s M=%u %s %s budget_B=%u cms_limit_B=%u cup_limit_B=%u projection_us=%.2f moe_up_us=%.2f "
+                    "interval_us=%.2f mismatch_bytes=%zu%s\n", layer.is_mla ? "MLA" : "KDA", rows,
+                    arm.paired ? "paired" : "single", arm.name, arm.budget, ms_limit, up_limit, us, median15(up),
+                    median15(interval), bad, gate ? (speed_ok ? " gate=PASS" : " gate=MISS") : "");
+        ok &= bad == 0u;
+    }
+    for (auto e : {trial.begin, trial.after_ms, trial.after_up, trial.proj, trial.end}) CK(cudaEventDestroy(e));
+    CK(cudaFree(out));
+    CK(cudaFree(device_plan));
+    return ok && speed_ok;
+}
+
+// Record the actual traversal with one increment per hinted cache line. Stop the
+// first wait after its first issued warp and resume on a different CTA grid.
+__global__ void trace_l2_window(kimi::decode_l2::Plan* plan, bool resume, uint32_t* hits) {
+    __shared__ uint32_t done;
+    if (threadIdx.x == 0) kimi_comm_v5::PollFlag(done).store(0u, cuda::std::memory_order_relaxed);
+    __syncthreads();
+    if (threadIdx.x < 32u) return;
+    const auto* base = static_cast<const uint8_t*>(plan->spans[0].ptr);
+    kimi_comm_v5::prefetch_plan(*plan, resume, &done, [&](const uint8_t* p) {
+        atomicAdd(hits + (p - base) / 128, 1u);
+        if (!resume && !(threadIdx.x & 31u))
+            kimi_comm_v5::PollFlag(done).store(1u, cuda::std::memory_order_relaxed);
+    });
+}
+
+bool l2_resume_test(uint32_t* arena, cudaStream_t st) {
+    constexpr unsigned budget = 1u << 20;
+    kimi::decode_l2::Plan plan{};
+    plan.append({arena, 2u * budget});
+    plan.configure(budget);
+    auto* device = dalloc<kimi::decode_l2::Plan>(1);
+    auto* hits = dalloc<uint32_t>(plan.lines);
+    CK(cudaStreamSynchronize(nullptr));
+    CK(cudaMemcpyAsync(device, &plan, sizeof(plan), cudaMemcpyHostToDevice, st));
+    trace_l2_window<<<1, 256, 0, st>>>(device, false, hits);
+    CK(cudaMemcpyAsync(&plan, device, sizeof(plan), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    std::vector<uint32_t> expected(plan.lines), got(plan.lines);
+    unsigned early = 0;
+    for (unsigned s = 0; s < kimi::decode_l2::slices; ++s) {
+        early += plan.issued[s];
+        const auto first = plan.traversal(s, false, 0);
+        if (plan.issued[s] > first.end) std::exit(2);
+        for (unsigned i = 0; i < plan.issued[s]; ++i) ++expected[first.line(i)];
+        const auto second = plan.traversal(s, true, plan.issued[s]);
+        for (unsigned i = second.cursor; i < second.end; ++i) ++expected[second.line(i)];
+    }
+    trace_l2_window<<<4, 256, 0, st>>>(device, true, hits);
+    CK(cudaMemcpyAsync(got.data(), hits, got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    CK(cudaFree(device));
+    CK(cudaFree(hits));
+    const bool ok = early && early < plan.early_lines && expected == got &&
+                    *std::max_element(got.begin(), got.end()) == 1u;
+    std::printf("L2 early completion first_lines=%u resume=%s\n", early, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool l2_ab(const Ctx& c, uint32_t rank, cudaStream_t st) {
+    auto* cold = dalloc<uint32_t>(kimi::decode_l2::cold_bytes / sizeof(uint32_t));
+    CK(cudaDeviceSynchronize());
+    const auto& layers = *c.layers;
+    bool ok = l2_resume_test(cold, st);
+    for (bool mla : {false, true}) {
+        uint32_t l = uint32_t(layers.size()) - 1u;
+        while (l && (layers[l].is_mla != mla || !layers[l - 1].w_up_proj)) --l;
+        if (!l) {
+            std::fprintf(stderr, "missing MoE/attention pair\n");
+            ok = false;
+            break;
+        }
+        for (uint32_t rows : {1u, 2u, 4u, 6u, 8u, 10u, 12u, 16u, 24u, 48u, 64u})
+            ok &= l2_shape(c, l, rank, rows, cold, st);
+    }
+    CK(cudaFree(cold));
+    return ok;
+}
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string dir;
     uint32_t rank = 0u;
+#if KIMI_L2_PF_WIDE
+    bool l2_only = false;
+#endif
     int iters = 5;
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--pack-dir") && i + 1 < argc) dir = argv[++i];
@@ -1064,6 +1391,9 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--verbose")) g_verbose = true;
         else if (!std::strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
         else if (!std::strcmp(argv[i], "--no-timing")) g_timing = false;
+#if KIMI_L2_PF_WIDE
+        else if (!std::strcmp(argv[i], "--l2-prefetch")) l2_only = true;
+#endif
         else if (!std::strcmp(argv[i], "--placement")) g_placement = true;
         else {
             std::fprintf(stderr, "usage: %s --pack-dir DIR --rank R [--iters N]\n", argv[0]);
@@ -1106,6 +1436,26 @@ int main(int argc, char** argv) {
     c.last = uint32_t(layers.size() - 1u);
     c.a = make_acts();
     c.d_state = dalloc<KimiStepState>(1);
+#if KIMI_L2_PF_WIDE
+    if (l2_only) {
+        cudaStream_t st;
+        int least, greatest;
+        CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        CK(cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, least));
+        kimi::Z2bBootState z;
+        const bool ready = kimi::z2b_compress_layers(layers, KIMI_NUM_LAYERS, pack, rank, z, st);
+        CK(cudaDeviceSynchronize());
+        const bool pass = ready && z.tensors && l2_ab(c, rank, st);
+        kimi::z2b_release(z);
+        CK(cudaStreamDestroy(st));
+        for (auto* ptr : {c.a.xq7, c.a.xs7, c.a.xq2, c.a.xs2, c.a.xq1, c.a.xs1, c.a.xq35, c.a.xs35}) CK(cudaFree(ptr));
+        CK(cudaFree(c.d_state));
+        for (auto& L : layers) L.moe_tp6_buf.ptr = nullptr;
+        embed.free();
+        kimi::free_pack_v6_bridge(pack);
+        return pass ? 0 : 1;
+    }
+#endif
     const uint32_t six = 6u;
     CK(cudaMemcpy(&c.d_state->active_rows, &six, 4u, cudaMemcpyHostToDevice));
     c.repack_bytes = 8336ull * H + 8336ull * H / 32u + 12u * 256u;

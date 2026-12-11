@@ -5,6 +5,10 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "kimi_comm_v5.h"
+#include "../src/decode_l2_prefetch.h"  // KIMI_L2_PF_WIDE default (1), before the first use below
+#if KIMI_L2_PF_WIDE
+#include <cuda/atomic>
+#endif
 
 namespace kimi_comm_v5 {
 
@@ -628,13 +632,59 @@ __device__ __forceinline__ bool wait_slot_send_credit(
     }
 }
 
+#if KIMI_L2_PF_WIDE
+using PollFlag = cuda::atomic_ref<uint32_t, cuda::thread_scope_block>;
+
+template<class Issue>
+__device__ __forceinline__ void prefetch_plan(const kimi::decode_l2::Plan& plan, bool resume, uint32_t* done, Issue issue) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warps = blockDim.x / 32u - 1u;
+    for (uint32_t slice = blockIdx.x * warps + threadIdx.x / 32u - 1u;
+         slice < kimi::decode_l2::slices; slice += gridDim.x * warps) {
+        const uint32_t saved = resume && lane == 0 ? plan.issued[slice] : 0u;
+        const auto t = plan.traversal(slice, resume, __shfl_sync(0xffffffffu, saved, 0));
+        uint32_t cursor = t.cursor;
+        while (cursor < t.end) {
+            const uint32_t stop = lane == 0 ? PollFlag(*done).load(cuda::std::memory_order_relaxed) : 0u;
+            if (__shfl_sync(0xffffffffu, stop, 0)) break;
+            if (cursor + lane < t.end) issue(plan.address(t.line(cursor + lane)));
+            cursor += min(32u, t.end - cursor);
+        }
+        // Stream order publishes progress to the next wait, including across pipeline joins.
+        if (lane == 0) plan.issued[slice] = resume ? 0u : cursor;
+    }
+}
+
+// Warp zero owns the peer poll. Other warps issue at most one more hint per lane
+// after the CTA sees completion, with no additional CTAs or barriers.
+template<unsigned PollEvery = 1u>
+__device__ __forceinline__ void prefetch_wait_slice(const uint8_t* base, uint32_t bytes,
+                                                    uint32_t* done) {
+    if (threadIdx.x < 32u || !base || !bytes) return;
+    if (bytes == kimi::decode_l2::first_window || bytes == kimi::decode_l2::second_window) {
+        const auto* plan = reinterpret_cast<const kimi::decode_l2::Plan*>(base);
+        prefetch_plan(*plan, bytes == kimi::decode_l2::second_window, done,
+                      [](const uint8_t* p) { l2_prefetch_128b(p); });
+        return;
+    }
+    const uint64_t lines = (uint64_t(bytes) + 127u) / 128u;
+    const uint64_t slice = (lines + gridDim.x - 1u) / gridDim.x;
+    const uint64_t begin = slice * blockIdx.x;
+    uint32_t burst = 0u;
+    for (uint64_t line = begin + threadIdx.x - 32u; line < lines && line < begin + slice;
+         line += blockDim.x - 32u) {
+        if ((burst++ % PollEvery) == 0u && PollFlag(*done).load(cuda::std::memory_order_relaxed)) break;
+        l2_prefetch_128b(base + line * 128u);
+    }
+}
+#endif
+
 // Multi-CTA peer arrival wait:
 // - Checks existing faults BEFORE inspecting flags (prevents spurious secondary errors).
 // - CTA 0 warp 0 polls all (peer, rail) 64-bit (epoch, seq) flags for EXACT match:
 //     got_seq == wait_seq && got_epoch == mem.epoch (with torn-write guard on initial epoch).
 // - CTA 0 warps 1..7 AND follower CTAs 1..grid-1 warps 1..7 cooperatively issue interruptible
-//   exact-byte L2 prefetch at 128B cacheline stride, checking volatile sm_poll_done every 4 lines
-//   so prefetch aborts in <50 ns upon peer arrival (ZERO added collective latency!).
+//   L2 prefetch at 128B cacheline stride while warp 0 polls for completion.
 // - CTA 0 executes __syncthreads() + fence_sys() BEFORE releasing wait_done_ok/wait_done_seq
 //   so follower CTAs get a strict transitive happens-before edge from ALL polling lanes!
 // - Separate wait_done_ok avoids stealing bit 63 of wait_seq (full 64-bit wrap safe!).
@@ -668,12 +718,20 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
             sm_enter_ok = 1u;
         }
         sm_ok = 1u;
+#if KIMI_L2_PF_WIDE
+        PollFlag(sm_poll_done).store(0u, cuda::std::memory_order_relaxed);
+#else
         sm_poll_done = 0u;
+#endif
     }
     __syncthreads();
     if (sm_enter_ok == 0u) return false;
 
+#if KIMI_L2_PF_WIDE
+    prefetch_wait_slice(prefetch_ptr, prefetch_bytes, &sm_poll_done);
+#endif
     if (blockIdx.x == 0u) {
+#if !KIMI_L2_PF_WIDE
         // Interruptible cooperative L2 prefetch (slice 0) on warps 1..7
         if (warp > 0u && prefetch_ptr != nullptr && prefetch_bytes > 0u) {
             const uint64_t limit     = static_cast<uint64_t>(prefetch_bytes);
@@ -690,6 +748,7 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                 burst++;
             }
         }
+#endif
 
         bool     b2_do_write    = false;
         bool     b2_write_slot  = false;
@@ -820,7 +879,11 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
 
             const uint64_t chk_val = (chk_ptr != nullptr) ? ld_vol_global_u64(chk_ptr) : 0ull;
             if (lane == 0u) {
+#if KIMI_L2_PF_WIDE
+                PollFlag(sm_poll_done).store(1u, cuda::std::memory_order_relaxed);
+#else
                 *reinterpret_cast<volatile uint32_t*>(&sm_poll_done) = 1u;
+#endif
             }
             // Converged warp-wide system-scope acquire/release fence + SM L1 invalidate:
             // every peer-polling lane & credit-reading lane orders its ld.volatile in program order!
@@ -866,6 +929,7 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
         }
         return sm_ok != 0u;
     } else {
+#if !KIMI_L2_PF_WIDE
         // Follower CTAs 1..grid-1: tid 0 polls wait_done_seq while warps 1..7 prefetch disjoint L2 slice!
         if (warp > 0u && prefetch_ptr != nullptr && prefetch_bytes > 0u) {
             const uint64_t limit     = static_cast<uint64_t>(prefetch_bytes);
@@ -883,6 +947,7 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                 burst++;
             }
         }
+#endif
         if (tid == 0u) {
             uint32_t ok = 1u;
             const uint64_t t0 = (mem.timeout_ns != 0ull) ? globaltimer_ns() : 0ull;
@@ -909,7 +974,11 @@ __device__ __forceinline__ bool multi_cta_wait_peers(
                 sleep_adaptive(spin, 64u);
             }
             sm_ok = ok;
+#if KIMI_L2_PF_WIDE
+            PollFlag(sm_poll_done).store(1u, cuda::std::memory_order_relaxed);
+#else
             *reinterpret_cast<volatile uint32_t*>(&sm_poll_done) = 1u;
+#endif
         }
         __syncthreads();
         return sm_ok != 0u;

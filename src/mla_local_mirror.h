@@ -1,7 +1,8 @@
 #pragma once
 #include <cstdint>
+#include "../include/kimi_fast.h"
 
-// Replicate the committed MLA rows of a single 8K–16K sharded decode sequence.
+// Replicate the committed MLA rows of one sharded decode sequence inside a fixed window.
 #ifndef KIMI_MLA_LOCAL_MIRROR
 #define KIMI_MLA_LOCAL_MIRROR 1
 #endif
@@ -13,12 +14,60 @@ static_assert(KIMI_MLA_LOCAL_MIRROR == 0 || KIMI_MLA_LOCAL_MIRROR == 1);
 static_assert(KIMI_MLA_LOCAL_MIRROR_CHECK == 0 ||
               (KIMI_MLA_LOCAL_MIRROR_CHECK == 1 && KIMI_MLA_LOCAL_MIRROR == 1));
 
+// Inclusive committed-length bounds for the local mirror, in tokens. Default window 2304..16384 (v1.5.2; v1.5.1 used
+// 8192..16384): the reservation depends only on the capacity (432 MiB/rank at 16384 over 24 layers). A capacity of
+// 32768 (+432 MiB/rank) also mirrors 16K..32K contexts; it stays a build option.
+#ifndef KIMI_MLA_MIRROR_CAPACITY_TOKENS
+#define KIMI_MLA_MIRROR_CAPACITY_TOKENS 16384
+#endif
+#ifndef KIMI_MLA_MIRROR_FIRST_TOKENS
+#define KIMI_MLA_MIRROR_FIRST_TOKENS 2304
+#endif
 namespace kimi::mla_mirror {
-constexpr uint32_t first_length = 8192u;
-constexpr uint32_t capacity = 16384u;
+constexpr uint32_t first_length = KIMI_MLA_MIRROR_FIRST_TOKENS;
+constexpr uint32_t capacity = KIMI_MLA_MIRROR_CAPACITY_TOKENS;
 constexpr uint32_t page_size = 256u;
+static_assert(KIMI_MLA_MIRROR_CAPACITY_TOKENS >= 16384 && KIMI_MLA_MIRROR_CAPACITY_TOKENS <= 131072 &&
+              KIMI_MLA_MIRROR_CAPACITY_TOKENS % page_size == 0,
+              "MLA mirror capacity must be 16384..131072 in multiples of 256");
+static_assert(KIMI_MLA_MIRROR_FIRST_TOKENS == 2049 ||
+              (KIMI_MLA_MIRROR_FIRST_TOKENS >= 2304 && KIMI_MLA_MIRROR_FIRST_TOKENS <= capacity &&
+               KIMI_MLA_MIRROR_FIRST_TOKENS % page_size == 0),
+              "MLA mirror first length must be 2049 or 2304..capacity in multiples of 256");
+constexpr uint32_t chunk_rows = capacity < 32768u ? capacity : 32768u;
 constexpr uint32_t width = 576u;
 constexpr uint64_t layer_elems = uint64_t(capacity) * width;
+
+constexpr bool custom_window = first_length != 8192u || capacity != 16384u;
+
+// Every rank in a mesh that requested the plan vote participates, including the failing rank.
+template<class Reduce>
+KimiFastStatus agree_plan(bool vote, bool local_fit, Reduce reduce) {
+    const uint8_t local = local_fit;
+    uint8_t all = local;
+    if (vote && !reduce(&local, &all)) return KIMI_FAST_ERR_RDMA;
+    return all ? KIMI_FAST_OK : KIMI_FAST_ERR_OOM;
+}
+
+struct PrefillBudget {
+    uint64_t v7{}, legacy{};
+
+    constexpr uint64_t outstanding(bool v7_ready, bool legacy_ready) const {
+        return (v7_ready ? 0u : v7) + (legacy_ready ? 0u : legacy);
+    }
+
+    template<class Available>
+    bool fits(bool v7_ready, bool legacy_ready, Available available) const {
+        const uint64_t need = outstanding(v7_ready, legacy_ready);
+        return !need || available() >= need;
+    }
+};
+
+// Keep the scheduler's 16-page floor and room for the first decode token at window entry.
+constexpr uint32_t min_local_kv_pages(uint32_t first, uint32_t ranks) {
+    const uint32_t pages = first / page_size + 1u;
+    return ((pages < 16u ? 16u : pages) + ranks - 1u) / ranks;
+}
 
 inline bool in_window(uint32_t n) { return n >= first_length && n <= capacity; }
 
@@ -30,23 +79,24 @@ inline bool append_slice(uint32_t& valid, uint32_t start, uint32_t count) {
     return true;
 }
 
-inline uint64_t bytes(uint32_t layers) {
+constexpr uint64_t bytes(uint32_t layers) {
     return layers ? layers * layer_elems * 2u + (KIMI_MLA_LOCAL_MIRROR_CHECK ? 256u : 0u) : 0u;
 }
 
-// Immutable kernel argument for a cold fill. Each logical page has a distinct packed range,
+// Immutable kernel argument for one page-aligned chunk. Each logical page has a distinct packed range,
 // including aliases of a physical page. A partial last page contributes only committed rows.
 struct FillPlan {
     uint32_t offsets[8]{}, counts[8]{};
-    uint32_t gp[capacity / page_size]{}, packed[capacity / page_size]{};
-    uint32_t peak{}, pages{};
+    uint32_t gp[chunk_rows / page_size]{}, packed[chunk_rows / page_size]{};
+    uint32_t peak{}, pages{}, first_page{};
 
     template<class Owner>
-    void build(const uint32_t* table, uint32_t rows, uint32_t world, Owner owner) {
+    void build(const uint32_t* table, uint32_t start_page, uint32_t rows, uint32_t world, Owner owner) {
+        first_page = start_page;
         pages = (rows + page_size - 1u) / page_size;
         for (uint32_t p = 0; p < pages; ++p) {
-            gp[p] = table[p];
-            const uint32_t rank = owner(gp[p], p, world);
+            gp[p] = table[first_page + p];
+            const uint32_t rank = owner(gp[p], first_page + p, world);
             packed[p] = counts[rank];
             const uint32_t left = rows - p * page_size;
             counts[rank] += left < page_size ? left : page_size;
@@ -55,7 +105,7 @@ struct FillPlan {
             if (r) offsets[r] = offsets[r - 1] + counts[r - 1];
             if (counts[r] > peak) peak = counts[r];
         }
-        for (uint32_t p = 0; p < pages; ++p) packed[p] += offsets[owner(gp[p], p, world)];
+        for (uint32_t p = 0; p < pages; ++p) packed[p] += offsets[owner(gp[p], first_page + p, world)];
     }
 };
 }

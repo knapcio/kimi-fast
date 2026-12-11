@@ -11,9 +11,7 @@
 //   - Verified quiescence teardown: stop -> cudaSetDevice+Sync -> join -> destroy QPs/MR -> unmap VMM
 //   - In-process 6-rank SimMeshV5 with snapshotted ordered delayed delivery
 #include "kimi_comm_v5.h"
-#if KIMI_PREFILL_SUPERCHUNK
 #include "prefill_reservation.h"
-#endif
 
 #include <arpa/inet.h>
 #include <cuda.h>
@@ -1830,12 +1828,16 @@ bool complete_ready_go_handshake(CommV5Handle* h, uint32_t rank, uint32_t world,
 // ============================================================================
 extern "C" {
 
-static CommV5Status init_transport(const CommV5Config* cfg, CommV5Handle** out_handle,
-                                   [[maybe_unused]] uint32_t local_mib, [[maybe_unused]] uint32_t* mesh_mib) {
+CommV5Status kimi_comm_v5_init_engine(const CommV5Config* cfg, CommV5Handle** out_handle,
+                                     [[maybe_unused]] uint32_t local_mib, uint32_t* mesh_mib,
+                                     int* plan_vote) {
     if (!cfg || !out_handle || cfg->world_size < 2u || cfg->world_size > COMM_V5_MAX_RANKS) {
         return COMM_V5_ERR_INVALID_ARG;
     }
     *out_handle = nullptr;
+    const uint32_t vote_capability = plan_vote ? (*plan_vote ? 2u : 1u) : 0u;
+    if (plan_vote) *plan_vote = 0;
+    if (mesh_mib) *mesh_mib = 0;
     const bool is_loopback = (!cfg->peers_csv || std::strcmp(cfg->peers_csv, "loopback") == 0);
     if (!is_loopback && cfg->rank >= cfg->world_size) {
         return COMM_V5_ERR_INVALID_ARG;
@@ -1956,6 +1958,9 @@ static CommV5Status init_transport(const CommV5Config* cfg, CommV5Handle** out_h
             // No rank opens a QP to itself. Ordinary peers send zero in this cell.
             my_msg.qpn[0][rank] = local_mib;
 #endif
+            // The unused second-rail self-QP negotiates the pre-digest plan vote, even on a single rail.
+            // Legacy callers send zero. Default-window engines support the vote but never request it.
+            my_msg.qpn[1][rank] = vote_capability;
             all_msgs[rank] = my_msg;
             BootstrapFdsGuard bguard;
             const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -2074,6 +2079,14 @@ static CommV5Status init_transport(const CommV5Config* cfg, CommV5Handle** out_h
 #if KIMI_PREFILL_SUPERCHUNK
             if (mesh_mib) *mesh_mib = kimi::comm::prefill_reservation_mib(all_msgs);
 #endif
+            const int vote = kimi::comm::mirror_plan_vote(all_msgs);
+            if (vote < 0) {
+                std::fprintf(stderr, "[comm_v5 r%u] custom MLA mirror requires startup plan voting on every rank\n", rank);
+                h->teardown();
+                delete h;
+                return COMM_V5_ERR_TCP_BOOTSTRAP;
+            }
+            if (plan_vote) *plan_vote = vote;
             // Initialize control block & receive flags BEFORE transitioning QPs to RTS or sending GO!
             h->dev = h->layout.bind(static_cast<uint8_t*>(h->region.ptr), rank, world, epoch,
                                     single_thresh, timeout_ns, active_rails, is_loopback, h->cuda_dev);
@@ -2114,7 +2127,7 @@ static CommV5Status init_transport(const CommV5Config* cfg, CommV5Handle** out_h
 }
 
 CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handle) {
-    return init_transport(cfg, out_handle, 0, nullptr);
+    return kimi_comm_v5_init_engine(cfg, out_handle, 0, nullptr, nullptr);
 }
 
 #if KIMI_PREFILL_SUPERCHUNK
@@ -2122,7 +2135,7 @@ CommV5Status kimi_comm_v5_init_prefill_reservation(const CommV5Config* cfg, Comm
                                                    uint32_t local_mib, uint32_t* mesh_mib) {
     if (!mesh_mib) return COMM_V5_ERR_INVALID_ARG;
     *mesh_mib = 0;
-    return init_transport(cfg, out_handle, local_mib, mesh_mib);
+    return kimi_comm_v5_init_engine(cfg, out_handle, local_mib, mesh_mib, nullptr);
 }
 #endif
 

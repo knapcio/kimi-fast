@@ -11,7 +11,6 @@ pub const KIMI_MAX_DECODE_M: usize = 16;
 pub const KIMI_BATCH_ABI_VERSION: u32 = 1;
 pub const KIMI_BATCH_MAX_CONCURRENCY: usize = 16;
 pub const KIMI_BATCH_MAX_STEP_TOKENS: usize = 16;
-pub const KIMI_BATCH_PREFIX_BLOCK_TOKENS: u32 = 256;
 pub const KIMI_MAX_TOP_LOGPROBS: usize = 20;
 
 pub const KIMI_BATCH_ERR_ADMISSION: i32 = -10;
@@ -1365,9 +1364,9 @@ fn admit_pending(
         }
         if rc == 0 {
             let prompt_len_u32 = req.params.prompt.len() as u32;
-            if prefix_hit > prompt_len_u32
-                || !prefix_hit.is_multiple_of(KIMI_BATCH_PREFIX_BLOCK_TOKENS)
-            {
+            // Not page aligned in general: with KIMI_PARTIAL_TIP_CACHE a hit ends inside the cached partial page
+            // of a finished sequence (full pages + tip length).
+            if prefix_hit > prompt_len_u32 {
                 release_seq(seq_id, zombie_releases);
                 let _ = req.tx.try_send(BatchEvent::Error(format!(
                     "kimi_fast_seq_acquire returned invalid prefix_hit_tokens={prefix_hit} for prompt_len={prompt_len_u32}"
@@ -2972,6 +2971,55 @@ mod tests {
             assert!(matches!(refused.try_recv(), Ok(BatchEvent::Error(e)) if e == KV_CAP_REJECTED));
             assert!(matches!(accepted.try_recv(), Ok(BatchEvent::Admitted { .. })));
             assert_eq!((active[0].seq_id, active[1].seq_id), (3, 4));
+            assert!(pending.is_empty() && healthy.load(Ordering::Acquire));
+        }
+
+        // KIMI_PARTIAL_TIP_CACHE: the third turn of a long agentic session hit 286 full pages plus a 138-token tip.
+        #[test]
+        fn unaligned_partial_tip_hit_is_admitted_and_a_hit_past_the_prompt_is_not() {
+            unsafe extern "C" fn acquire(
+                _: *mut KimiFastHandle, _: *const u32, n_prompt: u32, _: u64, _: f32, _: f32,
+                _: u32, id: *mut u32, hit: *mut u32,
+            ) -> i32 {
+                // Safety: the worker supplies both output slots.
+                unsafe {
+                    *id = n_prompt % 7;
+                    *hit = if n_prompt == 73955 { 73354 } else { n_prompt + 1 };
+                }
+                0
+            }
+            let lib = batch_capable_lib();
+            let vt = BatchVtable { seq_acquire: acquire, ..lib.batch.unwrap() };
+            let guard = HandleGuard {
+                lib, handle: fake_handle(), step_seq: 0, last_single_top_logprobs: 0,
+                greedy_sampling_set: false,
+            };
+            let request = |prompt_len: usize| {
+                let (tx, rx) = tokio_mpsc::channel(2);
+                (PendingBatchReq {
+                    params: BatchGenParams {
+                        prompt: vec![1; prompt_len], max_tokens: 1, stop_ids: vec![], seed: 0,
+                        temperature: 0.0, top_p: 1.0, top_logprobs: None,
+                    },
+                    cancel: Arc::new(AtomicBool::new(false)), tx, priority: false, hold: None,
+                    gate: None, prefix_wait: None, bypassed: 0,
+                }, rx)
+            };
+            let (turn, mut turn_rx) = request(73955);
+            let (bad, mut bad_rx) = request(300);
+            let mut pending = VecDeque::from([turn, bad]);
+            let mut active = Vec::new();
+            let healthy = AtomicBool::new(true);
+            let counters = PrefixCacheCounters::default();
+            let released = std::cell::RefCell::new(Vec::new());
+            admit_pending(&guard, vt, 4, &mut active, &mut pending, &mut Vec::new(), &healthy, &counters,
+                          &|sid, _| released.borrow_mut().push(sid), &mut 0, 0);
+            assert!(matches!(turn_rx.try_recv(), Ok(BatchEvent::Admitted { prefix_hit_tokens: 73354, .. })));
+            assert_eq!(active.len(), 1);
+            assert_eq!((active[0].prefill_pos, active[0].prefix_hit_tokens), (73354, 73354));
+            assert_eq!(counters.tokens_total.load(Ordering::Relaxed), 73354);
+            assert!(matches!(bad_rx.try_recv(), Ok(BatchEvent::Error(e)) if e.contains("prefix_hit_tokens=301")));
+            assert_eq!(*released.borrow(), vec![300 % 7]);
             assert!(pending.is_empty() && healthy.load(Ordering::Acquire));
         }
 
