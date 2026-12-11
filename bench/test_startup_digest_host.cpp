@@ -144,7 +144,8 @@ StartupDigest all_off_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild:
 StartupDigest default_build_digest() {
     StartupDigest d = all_off_build_digest();
     d.switch_flags |= kimi::kStartupSwitchMlaMirror;                // KIMI_MLA_LOCAL_MIRROR (wire only)
-    d.mla_mirror_window = kimi::startup_digest_mirror_window(2304u, 16384u);  // its default window (wire only)
+    d.switch_flags |= kimi::kStartupSwitchMlaMirrorCompact;
+    d.mla_mirror_window = kimi::startup_digest_mirror_window(2304u, 32768u);  // its default window (wire only)
     d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;        // KIMI_WIDE_DECODE_FAST (fingerprint)
     d.switch_flags |= kimi::startup_router_row_flags(true, false);  // KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS (wire only)
     d.sched_policy_version = SCHED_V7_POLICY_VERSION(1u, 0u);
@@ -201,7 +202,7 @@ constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint i
 // the crc32c of that input, and the crc32c of its 40-byte short-prompt prior record. The fingerprint words equal the
 // all-off ones except word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST). v1.5.1's default build had wire crc
 // 0xac174627 and the all-off fingerprint.
-constexpr uint32_t kDefaultWireCrc = 0x5f09149cu;
+constexpr uint32_t kDefaultWireCrc = 0x7729e781u;
 constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
     0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
@@ -292,13 +293,13 @@ void test_mirror_window() {
     const auto off = all_off_build_digest();
 #ifdef TEST_DEFAULT_MIRROR_WINDOW
     namespace mirror = kimi::mla_mirror;
-    static_assert(mirror::first_length == 2304u && mirror::capacity == 16384u, "default mirror window");
+    static_assert(mirror::first_length == 2304u && mirror::capacity == (KIMI_MLA_MIRROR_COMPACT ? 32768u : 16384u), "default mirror window");
     static_assert(kimi::startup_digest_mirror_window(mirror::first_length, mirror::capacity) ==
-                      (2304u | (64u << 18u)),
+                      (2304u | ((mirror::capacity / 256u) << 18u)),
                   "default mirror handshake");
     static_assert(kimi::startup_digest_mirror_window(8192u, 16384u) == 0u, "v1.5.1 mirror handshake");
 #if !KIMI_MLA_LOCAL_MIRROR_CHECK
-    static_assert(mirror::bytes(24u) == (432ull << 20), "default mirror reservation");
+    static_assert(mirror::base_bytes(24u) == (432ull << 20), "default mirror reservation");
 #endif
 #endif
     for (uint32_t cap = 16384; cap <= 131072; cap += 256) {
@@ -533,6 +534,7 @@ void test_fingerprint_invariance() {
         {"enable_dspark off", [](StartupDigest& d) { d.config_flags &= ~kimi::kStartupConfigEnableDspark; }},
         {"short unfused shadow collective", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchShortUnfusedCheck; }},
         {"MLA mirror", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchMlaMirror; }},
+        {"compact MLA mirror", [](StartupDigest& d) { d.switch_flags |= kimi::kStartupSwitchMlaMirrorCompact; }},
         {"MLA mirror check", [](StartupDigest& d) {
              d.switch_flags |= kimi::kStartupSwitchMlaMirror | kimi::kStartupSwitchMlaMirrorCheck;
          }},

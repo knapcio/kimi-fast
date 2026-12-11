@@ -675,8 +675,9 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 These figures include the prefill replicas (`+3.30 GiB`/rank) and `92/92` decode MoE sign factoring
 (`15.39 MiB`/rank).
 
-**Local MLA mirror.** The default build reserves `432 MiB` per rank for a local copy of the committed MLA rows of a
-single sequence whose context is `8,192` to `16,384` tokens ([internals.md](internals.md#default-build-switches)).
+**Local MLA mirror.** The compact default mirrors a single sequence from `2,304` through `32,768` committed tokens.
+Tier 0 adds `270 MiB` per rank at boot and shares `162 MiB` with the row cache. Above `16,384`, ranks borrow
+prefill storage or vote on an `864 MiB` lazy allocation ([internals.md](internals.md#default-build-switches)).
 `make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0` builds without it; all 6 ranks must use the same setting.
 
 **Remote-KV row cache.** The default build reserves about `174 MB` per rank at boot for the cache of gathered remote

@@ -16,7 +16,7 @@ This file lists where each switch is agreed between the six ranks.
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0x5f09149c` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0x7729e781` and NVMe fingerprint crc
 `0x44986f72`. The fingerprint differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default
 build use) by exactly `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so a `v1.5.2` default build uses a different
 NVMe key from `v1.5.0` and `v1.5.1`. `--turbo` keys entries of its own as before.
@@ -54,13 +54,13 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
-| | 16..31 | free | | |
+| | 18 | `KIMI_MLA_MIRROR_COMPACT` with preparation votes (17 was the original protocol) | compiled | no |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` 8192–16384 window.
 For any other window, bits 0..17 hold the first length in tokens and bits 18..31 hold capacity in 256-token pages.
-The default window is 2304–16384 (`0x01000900`, 432 MiB/rank); `-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` also
-mirrors 16K–32K contexts for another 432 MiB/rank and stays a build option.
+The compact default window is 2304–32768 (`0x02000900`). Tier 0 shares 162 MiB with the remote-KV cache
+and adds 270 MiB/rank at boot. Above 16384, all ranks borrow prefill storage or admit an 864 MiB allocation.
 The NVMe fingerprint copy replaces this word with `switch_flags & kStartupSwitchFingerprintMask`.
 
 Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,

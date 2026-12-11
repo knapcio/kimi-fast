@@ -1941,7 +1941,7 @@ bool BatchExecArena::bind_mirror_storage(void* raw_tail, uint64_t mirror_row_off
     mirror_lo       = gathered_kv + mirror_row_off * 576ull;
     mirror          = mirror_lo;
     mirror_hi       = nullptr;
-    mirror_hi_owned = false;
+    mirror_state.owned_by = UINT32_MAX;
     mirror_cap      = mla_mirror::base_capacity;
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
     mirror_counts = static_cast<unsigned long long*>(raw_tail);
@@ -2349,14 +2349,13 @@ void BatchExecArena::free() {
 #endif
 #if KIMI_MLA_LOCAL_MIRROR
 #if KIMI_MLA_MIRROR_COMPACT
-    if (mirror_hi && mirror_hi_owned) cudaFree(mirror_hi);
+    if (mirror_hi && mirror_state.owned_by != UINT32_MAX) cudaFree(mirror_hi);
     mirror_lo       = nullptr;
     mirror_hi       = nullptr;
-    mirror_hi_owned = false;
     mirror_cap      = mla_mirror::base_capacity;
 #endif
     mirror = nullptr;
-    mirror_len = 0u;
+    mirror_state = {};
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
     mirror_counts = nullptr;
     mirror_passes = 0;
@@ -3342,9 +3341,17 @@ void KimiEngine::fill_mirror_layer(const __nv_bfloat16* base, uint64_t stride, u
 }
 
 #if KIMI_MLA_MIRROR_COMPACT
+KimiFastStatus KimiEngine::agree_mirror_preparation(KimiFastStatus rc) {
+    if (!has_ctrl) return rc;
+    return mla_mirror::agree_prepared(rc, [&](const uint8_t* local, uint8_t* all) {
+        return kimi_comm_v5_ctrl_allreduce_and_bytes(comm, local, all, 1u);
+    });
+}
+
 void KimiEngine::release_mirror_hi() {
     auto& ba = batch_arena;
-    if (ba.mirror_hi && ba.mirror_hi_owned) {
+    if (ba.mirror_hi && ba.mirror_state.owned_by != UINT32_MAX) {
+        if (side_commit_fence != SideCommitFence::idle) (void)cudaStreamSynchronize(stream_side);
         (void)cudaStreamSynchronize(stream_main);
         // Evict any Tier-1 CUDA graphs referencing the soon-to-be-freed lazy mirror_hi pointer.
         for (size_t i = 0u; i < batch_graphs.size(); ) {
@@ -3358,14 +3365,14 @@ void KimiEngine::release_mirror_hi() {
         }
         cudaFree(ba.mirror_hi);
         ba.mirror_hi       = nullptr;
-        ba.mirror_hi_owned = false;
+        ba.mirror_state.owned_by = UINT32_MAX;
         const uint64_t full_b = mla_mirror::full_bytes(uint32_t(ctx_pools.size()));
         mirror_ram_used = (mirror_ram_used > full_b) ? (mirror_ram_used - full_b) : 0ull;
     }
     if (ba.mirror != ba.mirror_lo) {
         ba.mirror     = ba.mirror_lo;
         ba.mirror_cap = mla_mirror::base_capacity;
-        ba.mirror_len = 0u;
+        ba.mirror_state.len = 0u;
     }
 }
 
@@ -3376,9 +3383,6 @@ KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
         if (!ba.mirror_lo) return KIMI_FAST_ERR_CUDA;
         if (ba.needs_mirror_hi_release()) {
             release_mirror_hi();
-            ba.mirror     = ba.mirror_lo;
-            ba.mirror_cap = mla_mirror::base_capacity;
-            ba.mirror_len = 0u;
         }
         return KIMI_FAST_OK;
     }
@@ -3404,12 +3408,12 @@ KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
         if (brc == KIMI_FAST_OK) {
 #ifdef KIMI_HAS_PREFILL_V7
             ba.mirror_hi       = static_cast<__nv_bfloat16*>(pf_v7_ws.dev_arena);
-            ba.mirror_hi_owned = false;
+            ba.mirror_state.owned_by = UINT32_MAX;
 #endif
         } else {
-            const bool ram_fits = (mirror_ram_ceiling == 0ull) ||
-                                  (mirror_ram_used <= mirror_ram_ceiling &&
-                                   full_b <= mirror_ram_ceiling - mirror_ram_used);
+            uint64_t available = 0;
+            const bool ram_fits = host_mem_available_bytes(available) == cudaSuccess &&
+                                  mla_mirror::lazy_fits(mirror_ram_used, mirror_ram_ceiling, available, full_b);
             __nv_bfloat16* p = nullptr;
             if (ram_fits && (cfg.world_size == 1u || has_ctrl)) {
                 const cudaError_t ce = cudaMalloc(&p, full_b);
@@ -3424,14 +3428,14 @@ KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
                 return arc;
             }
             ba.mirror_hi       = p;
-            ba.mirror_hi_owned = true;
+            ba.mirror_state.owned_by = c1_pass_state.sid;
             mirror_ram_used   += full_b;
         }
     }
     if (ba.mirror != ba.mirror_hi) {
         ba.mirror     = ba.mirror_hi;
         ba.mirror_cap = mla_mirror::capacity;
-        ba.mirror_len = 0u;
+        ba.mirror_state.len = 0u;
     }
     return KIMI_FAST_OK;
 }
@@ -3444,35 +3448,63 @@ KimiFastStatus KimiEngine::prepare_mirror(uint32_t rows) {
     const KimiFastStatus trc = acquire_mirror_tier(rows);
     if (trc != KIMI_FAST_OK) return trc;
 #endif
-    if (!ba.mirror) return KIMI_FAST_ERR_CUDA;
     c1_pass_state.pass_launched();
-    if (ba.mirror_len == rows) return KIMI_FAST_OK;
+    if (ba.mirror_state.len == rows && ba.mirror_state.matches(c1_pass_state, c1_pass_state.sid))
+        return KIMI_FAST_OK;
+    ba.mirror_state.len = 0;
+    auto rc = fill_mirror(rows);
+#if KIMI_MLA_MIRROR_COMPACT
+    rc = agree_mirror_preparation(rc);
+    if (rc != KIMI_FAST_OK) {
+        if (has_ctrl) {
+            kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
+            kimi_comm_v5_close_ctrl(comm);
+        }
+        release_mirror_hi();
+    }
+#endif
+    if (rc == KIMI_FAST_OK) {
+        ba.mirror_state.sid = c1_pass_state.sid;
+        ba.mirror_state.epoch = c1_pass_state.epoch;
+        ba.mirror_state.len = rows;
+    }
+    return rc;
+}
+
+KimiFastStatus KimiEngine::fill_mirror(uint32_t rows) {
+    auto& ba = batch_arena;
+    // The scheduler slab is [page, layer, token, column]. Validate its extent before any fill launch.
+    constexpr uint64_t layer_page = uint64_t(mla_mirror::page_size) * mla_mirror::width;
+    const __nv_bfloat16* base = nullptr;
+    uint64_t stride = 0;
+    const bool ready = ba.mirror && sched_v7_get_mla_layer_view(sched, 0, &base, &stride) == SCHED_OK &&
+                       ctx_pools.size() <= stride / layer_page;
+    auto rc = ready ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+#if KIMI_MLA_MIRROR_COMPACT
+    rc = agree_mirror_preparation(rc);
+#endif
+    if (rc != KIMI_FAST_OK) return rc;
 #if KIMI_MLA_MIRROR_COMPACT && KIMI_REMOTE_KV_CACHE && !KIMI_REMOTE_KV_CACHE_CHECK
     // Tier 0 shares the RKV pool at gathered_kv + kUniqueRows: bump epoch so RKV never reads overwritten rows later.
     if (ba.mirror == ba.mirror_lo) c1_pass_state.next_epoch();
 #endif
-    ba.mirror_len = 0u;
     const uint32_t max_pages = sched_v7_get_gpu_kv_pages_allocated(sched);
     for (uint32_t first = 0; first < rows; first += mla_mirror::chunk_rows) {
         const uint32_t count = std::min(rows - first, mla_mirror::chunk_rows);
         const uint32_t peak = plan_mirror_fill(first, count, stream_main);
         for (uint32_t l = 0; l < ctx_pools.size(); ++l) {
-            const __nv_bfloat16* base = nullptr;
-            uint64_t stride = 0;
-            if (sched_v7_get_mla_layer_view(sched, l, &base, &stride) != SCHED_OK) return KIMI_FAST_ERR_CUDA;
-            fill_mirror_layer(base, stride, max_pages, l, peak, stream_main);
+            fill_mirror_layer(base + l * layer_page, stride, max_pages, l, peak, stream_main);
         }
     }
     if (cudaGetLastError() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
-    ba.mirror_len = rows;
     return KIMI_FAST_OK;
 }
 
 // Isolated copy verification commits a prefix of a single chain starting at batch row zero.
-cudaError_t KimiEngine::append_copy_mirror(uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st) {
+cudaError_t KimiEngine::append_copy_mirror(uint32_t sid, uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st) {
     auto& ba = batch_arena;
-    if (!mla_mirror::append_slice_cap(ba.mirror_len, ba.mirror_cap, pos, count)) return cudaErrorInvalidValue;
-    if (!ba.mirror_len) return cudaSuccess;  // the accepted prefix has left the active tier / window
+    if (!ba.mirror_state.append(c1_pass_state, sid, ba.mirror_cap, pos, count)) return cudaErrorInvalidValue;
+    if (!ba.mirror_state.len) return cudaSuccess;  // the accepted prefix has left the active tier / window
     const size_t row_bytes = mla_mirror::width * sizeof(__nv_bfloat16);
     return cudaMemcpy2DAsync(ba.mirror + size_t(pos) * mla_mirror::width, size_t(ba.mirror_cap) * row_bytes,
                              ba.stage_mla, BatchExecArena::MAX_B * row_bytes,
@@ -4682,6 +4714,9 @@ KimiFastStatus KimiEngine::ctrl_check_report(bool release) {
 
 #if KIMI_SHORT_SUFFIX_DECODE_PASS
 KimiFastStatus run_short_suffix_pass(KimiEngine& e, const KimiStepState& state, bool with_head) {
+#if KIMI_MLA_MIRROR_COMPACT
+    if (e.batch_arena.mirror_state.retire_before_step(state.seq_id)) e.release_mirror_hi();
+#endif
     C1ShardedPass pass{e, state.seq_id, state, with_head, true, true};
     auto rc = e.wait_pending_side_commit(e.stream_main) ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
     if (rc == KIMI_FAST_OK && e.pending_dspark_taps) {
@@ -4715,13 +4750,17 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
 #if KIMI_MLA_LOCAL_MIRROR
     pass.mirror_on = eng->mirror_active(sid, eff_state.kv_len);
     if (!pass.mirror_on) {
-        eng->batch_arena.mirror_len = 0u;
+        eng->batch_arena.mirror_state.len = 0u;
 #if KIMI_MLA_MIRROR_COMPACT
         if (eng->batch_arena.needs_mirror_hi_release()) eng->release_mirror_hi();
 #endif
     }
 #endif
     auto rc = pass.prepare();
+#if KIMI_MLA_MIRROR_COMPACT
+    if (pass.mirror_on && eff_state.kv_len > mla_mirror::base_capacity && !eng->batch_arena.mirror_hi)
+        rc = eng->agree_mirror_preparation(rc);
+#endif
     if (rc != KIMI_FAST_OK) return rc;
 #if KIMI_MLA_LOCAL_MIRROR
     if (pass.mirror_on) {
@@ -4730,7 +4769,7 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
         if (rc == KIMI_FAST_ERR_OOM) {
             // Unanimous lazy Tier-1 OOM fallback: keep decoding losslessly via the RKV delta cache.
             pass.mirror_on = false;
-            eng->batch_arena.mirror_len = 0u;
+            eng->batch_arena.mirror_state.len = 0u;
             rc = KIMI_FAST_OK;
         }
 #endif
@@ -5887,14 +5926,14 @@ struct BatchStep {
     int32_t launch_forward() {
 #if KIMI_MLA_LOCAL_MIRROR
         const uint32_t copy_sid = isolated_copy_sid();
-        copy_mirror = (prep_rc == KIMI_BATCH_OK) &&
-                      copy_sid != SCHED_INVALID_SEQ && engine.mirror_active(copy_sid, seq_prev_pos[0]);
+        const uint32_t copy_pos = batch.rows[batch.seqs[0].row_start].abs_pos;
+        copy_mirror = copy_sid != SCHED_INVALID_SEQ && engine.mirror_active(copy_sid, copy_pos);
 #if KIMI_MLA_MIRROR_COMPACT
         // Never vote on the control socket before run_plan_digest(prep_rc): if Tier 1 is cold (mirror_hi == nullptr),
         // run this single transition step eager after run_plan_digest agrees across all ranks; subsequent steps have
         // mirror_hi != nullptr and capture/replay the Tier-1 CUDA graph (bit 14) with 0 TCP votes.
         const bool tier1_cold = copy_mirror &&
-                                seq_prev_pos[0] > mla_mirror::base_capacity &&
+                                copy_pos > mla_mirror::base_capacity &&
                                 ba.mirror_hi == nullptr;
         if (tier1_cold) {
             graph_eligible = false;
@@ -5941,16 +5980,16 @@ struct BatchStep {
 #if KIMI_MLA_MIRROR_COMPACT
                 // Point ba.mirror to the already-allocated tier (0 TCP calls) so cold graph capture binds the
                 // exact pointer & stride; owned Tier-1 release happens after run_plan_digest agrees.
-                if (seq_prev_pos[0] <= mla_mirror::base_capacity) {
+                if (copy_pos <= mla_mirror::base_capacity) {
                     if (ba.mirror != ba.mirror_lo) {
                         ba.mirror     = ba.mirror_lo;
                         ba.mirror_cap = mla_mirror::base_capacity;
-                        ba.mirror_len = 0u;
+                        ba.mirror_state.len = 0u;
                     }
                 } else if (ba.mirror_hi != nullptr && ba.mirror != ba.mirror_hi) {
                     ba.mirror     = ba.mirror_hi;
                     ba.mirror_cap = mla_mirror::capacity;
-                    ba.mirror_len = 0u;
+                    ba.mirror_state.len = 0u;
                 }
 #endif
                 key.flags_bits |= 1u << 13u;
@@ -6037,7 +6076,7 @@ struct BatchStep {
 #if KIMI_MLA_MIRROR_COMPACT
             if (mrc == KIMI_FAST_ERR_OOM && !graph_eligible) {
                 copy_mirror = false;
-                ba.mirror_len = 0u;
+                ba.mirror_state.len = 0u;
             } else
 #endif
             if (mrc != KIMI_FAST_OK) {
@@ -6049,7 +6088,7 @@ struct BatchStep {
 #if KIMI_MLA_MIRROR_COMPACT
         else if ((copy_sid != SCHED_INVALID_SEQ || !engine.c1_pass_state.open) &&
                  ba.needs_mirror_hi_release()) {
-            ba.mirror_len = 0u;
+            ba.mirror_state.len = 0u;
             engine.release_mirror_hi();
         }
 #endif
@@ -6289,10 +6328,10 @@ struct BatchStep {
         }
 #if KIMI_MLA_LOCAL_MIRROR
         if (copy_mirror && cst == SCHED_OK &&
-            engine.append_copy_mirror(seq_prev_pos[0], result.commits[0].accepted_count, n_mla_total,
+            engine.append_copy_mirror(active_seqs[0], seq_prev_pos[0], result.commits[0].accepted_count, n_mla_total,
                                       commit_stream) != cudaSuccess) cst = SCHED_ERR_CUDA;
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
-        if (copy_mirror && cst == SCHED_OK && ba.mirror_len &&
+        if (copy_mirror && cst == SCHED_OK && ba.mirror_state.len &&
             engine.check_mirror_append(sched_v7_get_seq_page_table_dev(engine.sched, active_seqs[0]),
                                        seq_prev_pos[0], result.commits[0].accepted_count, commit_stream) != cudaSuccess)
             cst = SCHED_ERR_CUDA;

@@ -511,10 +511,6 @@ uint32_t KimiEngine::choose_verify_budget(const DSparkDraftTree& tree, bool has_
     return spec_boost::spec_horizon_rows(tree, has_confidence, row_cap, policy);
 }
 
-}  // namespace kimi
-
-namespace {
-
 #if defined(KIMI_HAS_PREFILL_V7) || KIMI_MLA_LOCAL_MIRROR
 // Prefer Linux MemAvailable on unified-memory hosts.
 cudaError_t host_mem_available_bytes(uint64_t& available) {
@@ -537,6 +533,10 @@ cudaError_t host_mem_available_bytes(uint64_t& available) {
     return rc;
 }
 #endif
+
+}  // namespace kimi
+
+namespace {
 
 // `--verbs` holds exactly two entries, `<dev0>[:<gid>],<dev1>[:<gid>]`. A missing rail-0 index means 3
 // and a missing rail-1 index means rail 0's. An index is a decimal 0..255 (the QP source GID index is
@@ -1891,7 +1891,7 @@ struct EngineInit {
         }
         const uint64_t need[2] = {layout.peer_bytes(rk, true), layout.peer_bytes(rk, false)};
         uint64_t avail = 0;
-        const cudaError_t headroom_rc = host_mem_available_bytes(avail);
+        const cudaError_t headroom_rc = kimi::host_mem_available_bytes(avail);
         constexpr uint64_t margin = 2ull << 30;
         // Vote on query success alongside both tiers so every rank sees a query fault.
         uint8_t fits[3] = {0u, 0u, uint8_t(headroom_rc == cudaSuccess)};
@@ -1942,9 +1942,7 @@ struct EngineInit {
                 return rc;
             }
         }
-#if KIMI_LONGCTX_CTRL_SLIM_CHECK
-        if (eng->pf_replicas.shared) ram_plan_total += need[eng->pf_replicas.router ? 0 : 1];
-#endif
+        ram_plan_total += eng->pf_replicas.buf.alloc_bytes;
         if (cfg->rank == 0u) {
             const int t = eng->pf_replicas.router ? 0 : 1;
             std::fprintf(stderr, "[kimi_fast r0] prefill replicas: shared_k2=%d router=%d (+%.2f GiB/rank; "
@@ -2300,7 +2298,7 @@ struct EngineInit {
                                   (eng->pf_ws.has_taps || !eng->has_dspark_loaded());
         uint64_t available = 0u;
         if (mirror_prefill_budget.fits(v7_ready, legacy_ready, [&] {
-                if (host_mem_available_bytes(available) != cudaSuccess)
+                if (kimi::host_mem_available_bytes(available) != cudaSuccess)
                     std::fprintf(stderr, "[kimi_fast r%u] cannot query prefill workspace headroom\n", cfg->rank);
                 return available;
             })) return true;
@@ -2473,7 +2471,8 @@ struct EngineInit {
 #if KIMI_LONGCTX_CTRL_SLIM
         eng->longctx_mode = all_ready;
 #if KIMI_LONGCTX_CTRL_SLIM_CHECK
-        if (!(all_ready & kimi::longctx::check_bit)) eng->batch_arena.free_ctrl_check();
+        if (all_ready & kimi::longctx::check_bit) ram_plan_total += kimi::BatchExecArena::ctrl_check_bytes;
+        else eng->batch_arena.free_ctrl_check();
 #endif
 #endif
 #if KIMI_LONE_DECODER_FAST_PATH
@@ -5291,7 +5290,7 @@ static KimiFastStatus short_suffix_writeback(kimi::KimiEngine& e, const KimiStep
 #if KIMI_MLA_LOCAL_MIRROR
     // KIMI_MLA_LOCAL_MIRROR: the suffix rows extend a materialized mirror like any C=1 commit (or retire it).
     auto& ba = e.batch_arena;
-    const bool append = kimi::mla_mirror::append_slice_cap(ba.mirror_len, ba.mirror_cap, s.kv_len, s.active_rows);
+    const bool append = ba.mirror_state.append(e.c1_pass_state, s.seq_id, ba.mirror_cap, s.kv_len, s.active_rows);
 #endif
     kimi::launch_c1_commit_staged_kv_to_sched(e.d_ctx_stage_mla_ptrs, e.d_ctx_stage_dsa_ptrs,
         e.d_state->accepted_path, pt, s.kv_len, s.active_rows, uint32_t(e.ctx_pools.size()),
@@ -5305,7 +5304,7 @@ static KimiFastStatus short_suffix_writeback(kimi::KimiEngine& e, const KimiStep
 #endif
         );
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
-    if (append && ba.mirror_len && e.check_mirror_append(pt, s.kv_len, s.active_rows, e.stream_main) != cudaSuccess)
+    if (append && ba.mirror_state.len && e.check_mirror_append(pt, s.kv_len, s.active_rows, e.stream_main) != cudaSuccess)
         return KIMI_FAST_ERR_CUDA;
 #endif
     if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(e.stream_main) != cudaSuccess)
@@ -6014,7 +6013,7 @@ struct C1DecodeStep {
             }
 #if KIMI_MLA_LOCAL_MIRROR
             auto& ba = eng->batch_arena;
-            const bool append = kimi::mla_mirror::append_slice_cap(ba.mirror_len, ba.mirror_cap, slice_pos, slice_cnt);
+            const bool append = ba.mirror_state.append(eng->c1_pass_state, sid, ba.mirror_cap, slice_pos, slice_cnt);
 #endif
             kimi::launch_c1_commit_staged_kv_to_sched(
                 eng->d_ctx_stage_mla_ptrs, eng->d_ctx_stage_dsa_ptrs,
@@ -6030,7 +6029,7 @@ struct C1DecodeStep {
 #endif
                 );
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
-            if (append && ba.mirror_len && eng->check_mirror_append(sched_pt, slice_pos, slice_cnt, st) != cudaSuccess)
+            if (append && ba.mirror_state.len && eng->check_mirror_append(sched_pt, slice_pos, slice_cnt, st) != cudaSuccess)
                 return false;
 #endif
             return cudaGetLastError() == cudaSuccess;
@@ -6230,7 +6229,10 @@ struct C1DecodeStep {
 // before peers can continue decoding.
 static void c1_stop_mesh(void* ctx) {
     auto* eng = static_cast<kimi::KimiEngine*>(ctx);
-    if (eng->has_ctrl && eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
+    kimi::stop_control_mesh(eng, KIMI_BATCH_ERR_CUDA);
+#if KIMI_MLA_MIRROR_COMPACT
+    if (eng->batch_arena.needs_mirror_hi_release()) eng->release_mirror_hi();
+#endif
 }
 #endif
 
@@ -7114,8 +7116,12 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (eng->mirror_report(true) != KIMI_FAST_OK) return KIMI_BATCH_ERR_CUDA;
 #endif
 #if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR
+#if KIMI_MLA_LOCAL_MIRROR
+    if (eng->batch_arena.mirror_state.release_sequence(seq_id)) {
 #if KIMI_MLA_MIRROR_COMPACT
-    if (eng->c1_pass_state.sid == seq_id) eng->release_mirror_hi();
+        eng->release_mirror_hi();
+#endif
+    }
 #endif
     eng->c1_pass_state.release(seq_id);  // its pages and its id may come back with other rows
 #endif

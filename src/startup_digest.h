@@ -266,8 +266,8 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
-// Compact MLA mirror (shared RKV pool + lazy >16K tier, bit-exact wire-only).
-constexpr uint32_t kStartupSwitchMlaMirrorCompact    = 1u << 17;
+// Bit 17 identified the original compact protocol. Its ranks do not join the preparation votes.
+constexpr uint32_t kStartupSwitchMlaMirrorCompact    = 1u << 18;
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
                                                        kStartupSwitchNearTailCkpt;

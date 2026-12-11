@@ -8,9 +8,9 @@
 #endif
 // Compact lossless MLA mirror: share Tier 0 (<=16K) with the mutually-exclusive remote-KV delta cache pool
 // (-162 MiB/rank) and activate Tier 1 (>16K..32K) lazily on first use (borrowing idle pf_v7_ws.dev_arena at
-// +0 B when large enough, or lazy cudaMalloc with unanimous OOM fallback). Default 0 (opt-in).
+// +0 B when large enough, or lazy cudaMalloc with unanimous OOM fallback). Enabled by default with the local mirror.
 #ifndef KIMI_MLA_MIRROR_COMPACT
-#define KIMI_MLA_MIRROR_COMPACT 0
+#define KIMI_MLA_MIRROR_COMPACT KIMI_MLA_LOCAL_MIRROR
 #endif
 // Gather selected rows independently and compare their bytes with the direct attention inputs.
 #ifndef KIMI_MLA_LOCAL_MIRROR_CHECK
@@ -23,11 +23,10 @@ static_assert(KIMI_MLA_MIRROR_COMPACT == 0 || KIMI_MLA_LOCAL_MIRROR == 1,
 static_assert(KIMI_MLA_LOCAL_MIRROR_CHECK == 0 ||
               (KIMI_MLA_LOCAL_MIRROR_CHECK == 1 && KIMI_MLA_LOCAL_MIRROR == 1));
 
-// Inclusive committed-length bounds for the local mirror, in tokens. Default window 2304..16384 (v1.5.2; v1.5.1 used
-// 8192..16384): the reservation depends only on the capacity (432 MiB/rank at 16384 over 24 layers). A capacity of
-// 32768 (+432 MiB/rank) also mirrors 16K..32K contexts; it stays a build option.
+// Inclusive committed-length bounds for the local mirror, in tokens. The compact default reserves Tier 0 at boot
+// and extends the window to 32768 on demand. The noncompact default keeps its original 16K reservation.
 #ifndef KIMI_MLA_MIRROR_CAPACITY_TOKENS
-#define KIMI_MLA_MIRROR_CAPACITY_TOKENS 16384
+#define KIMI_MLA_MIRROR_CAPACITY_TOKENS (KIMI_MLA_MIRROR_COMPACT ? 32768 : 16384)
 #endif
 #ifndef KIMI_MLA_MIRROR_FIRST_TOKENS
 #define KIMI_MLA_MIRROR_FIRST_TOKENS 2304
@@ -76,6 +75,39 @@ inline bool append_slice_cap(uint32_t& valid, uint32_t cap, uint32_t start, uint
     return true;
 }
 
+// A fill belongs to the decode ticket's epoch, which survives the step's own working-state writes.
+struct MirrorState {
+    uint32_t len{}, sid = UINT32_MAX, epoch{};
+    uint32_t owned_by = UINT32_MAX;  // lazy allocation only, independent of ticket and prefix validity
+
+    bool retire_before_step(uint32_t next) const { return owned_by != UINT32_MAX && owned_by != next; }
+
+    bool release_sequence(uint32_t released) {
+        if (released == UINT32_MAX) return false;
+        const bool prefix_owner = sid == released;
+        if (prefix_owner) {
+            len = 0;
+            sid = UINT32_MAX;
+        }
+        return owned_by == released || (owned_by == UINT32_MAX && prefix_owner);
+    }
+
+    template<class Ticket>
+    bool matches(const Ticket& ticket, uint32_t seq) const {
+        return ticket.open && ticket.sid == seq && sid == seq && epoch == ticket.epoch;
+    }
+
+    template<class Ticket>
+    bool append(const Ticket& ticket, uint32_t seq, uint32_t cap, uint32_t start, uint32_t count) {
+        if (!matches(ticket, seq)) len = 0;
+        return append_slice_cap(len, cap, start, count);
+    }
+};
+
+inline bool lazy_fits(uint64_t used, uint64_t ceiling, uint64_t available, uint64_t need) {
+    return available >= need && (!ceiling || (used <= ceiling && need <= ceiling - used));
+}
+
 constexpr bool custom_window = first_length != 8192u || capacity != 16384u;
 
 // Every rank in a mesh that requested the plan vote participates, including the failing rank.
@@ -85,6 +117,13 @@ KimiFastStatus agree_plan(bool vote, bool local_fit, Reduce reduce) {
     uint8_t all = local;
     if (vote && !reduce(&local, &all)) return KIMI_FAST_ERR_RDMA;
     return all ? KIMI_FAST_OK : KIMI_FAST_ERR_OOM;
+}
+
+// Even a rank whose upload failed must participate before any peer can vote to borrow.
+template<class Reduce>
+KimiFastStatus agree_prepared(KimiFastStatus local, Reduce reduce) {
+    const auto rc = agree_plan(true, local == KIMI_FAST_OK, reduce);
+    return rc == KIMI_FAST_ERR_OOM ? KIMI_FAST_ERR_CUDA : rc;
 }
 
 struct PrefillBudget {

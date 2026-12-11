@@ -490,7 +490,8 @@ each switch is agreed between the ranks: [v151-switches.md](v151-switches.md); t
 | `KIMI_DSPARK_SHORTLIST_MERGE` | the drafter merges the ranks' sorted shortlists after the all-gather (`include/kimi_dspark_shortlist.h`) | yes | — |
 | `KIMI_DSA_GLOBAL_THRESHOLD` | sharded DSA prefill selects in two stages with a certified seed floor (`prefill_v7/dsa_threshold.h`) | yes | readiness vote |
 | `KIMI_LONGCTX_CTRL_SLIM` | one-stream sharded DSA sends scores and slots; the KV gather uses at most two rounds and one tail launch (`src/longctx_ctrl.h`) | yes | readiness vote |
-| `KIMI_MLA_LOCAL_MIRROR` | each rank mirrors the committed MLA rows of one `8K–16K` sequence, `432 MiB` per rank (`src/mla_local_mirror.h`) | yes | `switch_flags` bit `1` |
+| `KIMI_MLA_MIRROR_COMPACT` | share 162 MiB with the remote-KV cache at boot and acquire Tier 1 on demand | yes | `switch_flags` bit `18` |
+| `KIMI_MLA_LOCAL_MIRROR` | each rank mirrors the committed MLA rows of one sequence in the 2304–32768 window (`src/mla_local_mirror.h`) | yes | `switch_flags` bit `1` |
 | `KIMI_IRLS_SHORT_PRIOR`, `DSPARK_WARM_SHORT_PROMPT_TOKENS=16384`, `DSPARK_WARM_MARGIN_SHORT_*` | default mode only: prompts of up to `16,384` tokens start from the short-prompt prior fitted to the k1p5-tuned drafter (`dspark_tree/kimi_dspark_tree.h`) | draft trees change, verified output does not | `dspark_irls_variant` bit `16`, `KIMISP01` record |
 | `KIMI_IRLS_FIRST_REFIT=24` | default mode only: the estimator refits first after `24` observed steps, then every `100` | draft trees change, verified output does not | `dspark_irls_variant` bits `0..15` |
 | `KIMI_TURBO_MLA_TC`, `KIMI_TURBO_DSA_TC` | `--turbo` only: tensor-core MLA attention; tensor-core DSA scoring up to `65,536` local keys (`include/kimi_turbo_tc.h`) | default mode unchanged | `config_flags` bits `11` / `12`, effective `sched_ready` bits `1` / `16` |

@@ -120,6 +120,20 @@ int main() {
     // Confirm ENTIRE 36 MiB unique region [0..uniq_b) was completely untouched!
     verify_const_byte_kernel<<<256, 256>>>(reinterpret_cast<const uint8_t*>(d_gathered), uniq_b, 0x5Au, d_bad);
 
+    // A releases an 8192-row mirror. B's short suffix shares its length with A's prefix.
+    // Poison the live row-cache pool and verify every byte after the writeback decision.
+    kimi::rkv::Ticket ticket;
+    ticket.begin_step(1, 0);
+    mm::MirrorState prefix{8192u, 1u, ticket.epoch};
+    prefix.release_sequence(1);
+    ticket.end_step(true, 0);
+    ticket.release(1);
+    ticket.pass_epoch(2);
+    CHECK_CUDA(cudaMemset(d_mirror_lo, 0xA5, rkv_b));
+    if (prefix.append(ticket, 2, mm::base_capacity, 8192u, 2u))
+        fill_tier_kernel<<<dim3(2u, kLayers), 256>>>(d_mirror_lo, mm::base_capacity, 2u, 8192u);
+    verify_const_byte_kernel<<<256, 256>>>(reinterpret_cast<const uint8_t*>(d_mirror_lo), rkv_b, 0xA5, d_bad);
+
     // 2) Verify append_slice_cap across Tier-0 (16,384) and Tier-1 (32,768) boundaries
     uint32_t mlen = 16380u;
     CHECK_TRUE(mm::append_slice_cap(mlen, mm::base_capacity, 16380u, 4u) && mlen == 16384u, "Tier-0 exact cap append");

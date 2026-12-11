@@ -322,7 +322,7 @@ struct Rank {
 #if !KIMI_MLA_LOCAL_MIRROR_CHECK && !KIMI_REMOTE_KV_CACHE_CHECK
             if (direct) require(entry.key.max_own_bkt == 0u, "mirror graph varies with gather bound");
 #endif
-            require(engine.batch_arena.mirror_len == (direct ? n : 0u), "materialized prefix length");
+            require(engine.batch_arena.mirror_state.len == (direct ? n : 0u), "materialized prefix length");
             serving[candidate] = entry.exec;
             return;
         }
@@ -356,7 +356,7 @@ struct Rank {
         auto st = engine.stream_main;
         auto ticket = engine.begin_mirror_step(sid, nullptr);
         if (wide) engine.touch_c1_work();
-        require(ba.mirror_len == start && engine.prepare_mirror(start) == KIMI_FAST_OK, "continue warm prefix");
+        require(ba.mirror_state.len == start && engine.prepare_mirror(start) == KIMI_FAST_OK, "continue warm prefix");
         if (wide) {
             uint32_t indices[max_rows], pages[max_rows], offsets[max_rows];
             for (uint32_t i = 0; i < count; ++i) {
@@ -369,10 +369,10 @@ struct Rank {
             upload(ba.d_dsa_off, offsets, count * 4);
             require(sched_v7_launch_batched_all_mla_dsa_kv_write(engine.sched, ba.stage_mla, nullptr, max_rows,
                     ba.d_dsa_sr, ba.d_dsa_pg, ba.d_dsa_off, count, 1u, st) == SCHED_OK, "wide accepted writes");
-            checked(engine.append_copy_mirror(start, count, layers, st));
+            checked(engine.append_copy_mirror(sid, start, count, layers, st));
         } else {
             upload(ba.d_toks, tree_path, sizeof(tree_path));
-            require(mirror::append_slice_cap(ba.mirror_len, ba.mirror_cap, start, count), "cold tree append");
+            require(ba.mirror_state.append(engine.c1_pass_state, sid, ba.mirror_cap, start, count), "cold tree append");
             kimi::launch_c1_commit_staged_kv_to_sched(engine.d_ctx_stage_mla_ptrs, nullptr, ba.d_toks,
                 sched_v7_get_seq_page_table_dev(engine.sched, sid), start, count, layers, ranks, engine.cfg.rank,
                 local_pages, ba.mirror, slab, nullptr, st, ba.mirror_cap);
@@ -382,7 +382,7 @@ struct Rank {
         checked(cudaStreamSynchronize(st));
         ticket.finish(true);
         const uint32_t expected = (start + count <= ba.mirror_cap && mirror::in_window(start + count)) ? start + count : 0u;
-        require(engine.c1_pass_state.continues(sid, engine.c1_work_gen) && ba.mirror_len == expected,
+        require(engine.c1_pass_state.continues(sid, engine.c1_work_gen) && ba.mirror_state.len == expected,
                 "accepted prefix length after commit");
     }
 
@@ -765,9 +765,35 @@ int test() {
             for (uint32_t r = 0; r < ranks; ++r) gpu[r].stage(seed, true);
             shape(gpu.get(), mesh, cap + 1, 17, peak + 1);
         }
-        for (uint32_t r = 0; r < ranks; ++r)
+        for (uint32_t r = 0; r < ranks; ++r) {
             require(kimi_fast_seq_release(&gpu[r].handle, gpu[r].sid) == 0, "sequence release");
+            require(!gpu[r].engine.batch_arena.mirror_state.len, "released sequence retained a valid prefix");
+        }
     }
+#if KIMI_MLA_MIRROR_COMPACT
+    if (cap > mirror::base_capacity) {
+        // Exercise the real lazy allocator without a prefill loan or control sockets.
+        auto& e = gpu[0].engine;
+        auto& ba = e.batch_arena;
+        e.cfg.world_size = 1;
+        ba.mirror_hi = nullptr;  // gpu[0] still owns its simulated prefill storage
+        const auto initial = e.mirror_ram_used;
+        const auto bytes = mirror::full_bytes(layers);
+        e.mirror_ram_ceiling = initial + bytes;
+        auto a = e.begin_mirror_step(1, nullptr);
+        require(e.acquire_mirror_tier(cap) == KIMI_FAST_OK && ba.mirror_state.owned_by == 1 &&
+                e.mirror_ram_used == initial + bytes, "lazy Tier 1 acquisition and charge");
+        a.finish(true);
+        auto b = e.begin_mirror_step(2, nullptr);
+        require(!ba.mirror_hi && e.mirror_ram_used == initial, "owner switch without a sharded pass");
+        auto* sched = e.sched;
+        e.sched = nullptr;  // fail the layer-view lookup after reacquisition
+        require(e.prepare_mirror(cap) == KIMI_FAST_ERR_CUDA && !ba.mirror_hi &&
+                e.mirror_ram_used == initial, "failed fill retained owned storage");
+        e.sched = sched;
+        b.finish(false);
+    }
+#endif
     gpu.reset();
     kimi_comm_v5_sim_destroy(mesh);
     return 0;

@@ -420,6 +420,10 @@ struct C1OwnerCounts {
     void add(uint32_t gp, uint32_t lp, uint32_t tokens, uint32_t world);
 };
 
+#if defined(KIMI_HAS_PREFILL_V7) || KIMI_MLA_LOCAL_MIRROR
+cudaError_t host_mem_available_bytes(uint64_t& available);
+#endif
+
 // Lazily allocated continuous-batching GPU scratch (B <= 64 rows, lazy moe_sc saves 124.8 MiB!)
 struct BatchExecArena {
     static constexpr uint32_t MAX_B = SCHED_MAX_BATCH_ROWS;  // 64
@@ -586,14 +590,13 @@ struct BatchExecArena {
 #if KIMI_MLA_LOCAL_MIRROR
     bool mirror_wanted = false;
     __nv_bfloat16* mirror = nullptr;
-    uint32_t mirror_len = 0u;
+    mla_mirror::MirrorState mirror_state;
 #if KIMI_MLA_MIRROR_COMPACT
     __nv_bfloat16* mirror_lo = nullptr;       // Tier 0 (<=16K), shares gathered_kv + kUniqueRows (162 MiB RKV pool)
     __nv_bfloat16* mirror_hi = nullptr;       // Tier 1 (>16K..32K): borrowed pf_v7_ws.dev_arena or lazy cudaMalloc
-    bool           mirror_hi_owned = false;   // true iff mirror_hi was lazily cudaMalloc'd
     uint32_t       mirror_cap = mla_mirror::base_capacity;
     // A cached address in the prefill arena costs no storage once mirror points back to tier 0.
-    bool needs_mirror_hi_release() const { return mirror != mirror_lo || mirror_hi_owned; }
+    bool needs_mirror_hi_release() const { return mirror != mirror_lo || mirror_state.owned_by != UINT32_MAX; }
     uint64_t       mirror_layer_elems() const { return mla_mirror::layer_elems_for(mirror_cap); }
 #else
     static constexpr uint32_t mirror_cap = mla_mirror::capacity;
@@ -1889,7 +1892,10 @@ struct KimiEngine {
 #if KIMI_MLA_LOCAL_MIRROR
     rkv::TicketStep<rkv::C1PassState> begin_mirror_step(uint32_t sid,
                                                         rkv::TicketStep<rkv::C1PassState>::StopFn stop) {
-        if (!c1_pass_state.continues(sid, c1_work_gen)) batch_arena.mirror_len = 0;
+#if KIMI_MLA_MIRROR_COMPACT
+        if (batch_arena.mirror_state.retire_before_step(sid)) release_mirror_hi();
+#endif
+        if (!c1_pass_state.continues(sid, c1_work_gen)) batch_arena.mirror_state.len = 0;
         return rkv::TicketStep<rkv::C1PassState>(c1_pass_state, sid, &c1_work_gen, stop, this);
     }
     bool mirror_active(uint32_t sid, uint32_t rows) const {
@@ -1897,13 +1903,15 @@ struct KimiEngine {
                c1_pass_state.sid == sid;
     }
     KimiFastStatus prepare_mirror(uint32_t rows);
+    KimiFastStatus fill_mirror(uint32_t rows);
 #if KIMI_MLA_MIRROR_COMPACT
     uint64_t mirror_ram_used    = 0ull;
     uint64_t mirror_ram_ceiling = 0ull;
+    KimiFastStatus agree_mirror_preparation(KimiFastStatus rc);
     KimiFastStatus acquire_mirror_tier(uint32_t rows);
     void release_mirror_hi();
 #endif
-    cudaError_t append_copy_mirror(uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st);
+    cudaError_t append_copy_mirror(uint32_t sid, uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st);
     void patch_copy_wave(uint32_t layer, uint32_t first, uint32_t n, uint32_t total, bool direct);
     KimiFastStatus attend_copy_mirror(uint32_t layer, uint32_t rows, const __nv_bfloat16* base,
                                      uint64_t stride, uint32_t max_pages, uint32_t owner_bound);

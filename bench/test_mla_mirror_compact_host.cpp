@@ -209,9 +209,90 @@ void test_lifecycle_and_exactness() {
     std::printf("[HOST] Lifecycle exactness (2100 -> 2304..16384 Tier 0 -> 16386..32768 Tier 1 -> prefill -> >32768 RKV): 0 diffs\n");
 }
 
+// Run the same preparation reduction as the cold C=1 path, including the failing follower.
+void test_failed_upload() {
+    namespace mm = kimi::mla_mirror;
+    for (unsigned failed = 0; failed <= kRanks; ++failed) {
+        uint8_t votes[kRanks]{};
+        unsigned participants = 0;
+        for (unsigned r = 0; r < kRanks; ++r) {
+            const auto local = r == failed ? KIMI_FAST_ERR_CUDA : KIMI_FAST_OK;
+            const auto rc = mm::agree_prepared(local, [&](const uint8_t* mine, uint8_t* all) {
+                ++participants;
+                votes[r] = *mine;
+                *all = failed == kRanks;
+                return true;
+            });
+            CHECK(rc == (failed == kRanks ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA),
+                  "rank %u entered a cold borrow vote after rank %u failed preparation", r, failed);
+        }
+        CHECK(participants == kRanks, "a rank skipped preparation agreement");
+        for (unsigned r = 0; r < kRanks; ++r) CHECK(votes[r] == (r != failed), "wrong readiness byte");
+    }
+    CHECK(mm::agree_prepared(KIMI_FAST_OK, [](auto, auto) { return false; }) == KIMI_FAST_ERR_RDMA,
+          "broken control channel must stop the step");
+}
+
+void test_lazy_headroom() {
+    namespace mm = kimi::mla_mirror;
+    constexpr uint64_t mib = 1u << 20, ceiling = 116ull << 30;
+    const auto need = mm::full_bytes(kMlaLayers);
+    const auto plan = ceiling - 880 * mib;
+    CHECK(mm::lazy_fits(plan, ceiling, need, need), "exact live fit");
+    CHECK(!mm::lazy_fits(plan + 36 * mib, ceiling, need, need), "collective-check reservation lost");
+    CHECK(!mm::lazy_fits(ceiling + 1, ceiling, need, need), "overdrawn plan wrapped");
+    for (unsigned r = 0; r < kRanks; ++r) {
+        const bool fit = mm::lazy_fits(plan, ceiling, r == 3 ? need - 1 : need, need);
+        CHECK(fit == (r != 3), "live headroom ignored on rank %u", r);
+        auto rc = mm::agree_plan(true, fit, [](auto, uint8_t* all) { *all = 0; return true; });
+        CHECK(rc == KIMI_FAST_ERR_OOM, "tight rank did not force common fallback");
+    }
+}
+
+void test_owned_tier() {
+    kimi::mla_mirror::MirrorState state;
+    kimi::rkv::Ticket ticket;
+    constexpr unsigned a = 1, b = 2;
+    ticket.begin_step(a, 0);
+    state.owned_by = a;
+    CHECK(!state.retire_before_step(a), "continuing the owner freed a warm tier");
+    CHECK(state.retire_before_step(b), "short decode for B kept A's tier");
+    ticket.begin_step(b, 1);
+    CHECK(!state.release_sequence(b), "release of a nonowner freed A's tier");
+    CHECK(state.release_sequence(a), "replaced ticket hid the allocation on release");
+    state.owned_by = UINT32_MAX;
+    CHECK(!state.retire_before_step(b), "borrowed prefill buffer treated as owned");
+}
+
+void test_suffix_writeback() {
+    namespace mm = kimi::mla_mirror;
+    kimi::rkv::Ticket ticket;
+    ticket.begin_step(1, 0);
+    mm::MirrorState prefix{8192, 1, ticket.epoch};
+    auto append = [&](uint32_t sid) { return prefix.append(ticket, sid, mm::base_capacity, 8192, 1); };
+    CHECK(append(1) && prefix.len == 8193, "valid same-owner append refused");
+    CHECK(prefix.release_sequence(1) && !prefix.len, "release left Tier 0 valid");
+    ticket.end_step(true, 0);
+    ticket.release(1);
+    CHECK(!append(2), "short suffix with an equal prefix length appended into the shared pool");
+    prefix.len = 8192;
+    CHECK(!append(1), "closed ticket allowed a suffix write");
+    ticket.begin_step(1, 1);
+    prefix.len = 8192;
+    CHECK(!append(1), "recycled SID accepted an old mirror generation");
+    ticket.begin_step(2, 2);
+    prefix.len = 8192;
+    prefix.epoch = ticket.epoch;
+    CHECK(!append(2), "different mirror owner accepted at the same length and epoch");
+}
+
 }  // namespace
 
 int main() {
+    test_failed_upload();
+    test_lazy_headroom();
+    test_owned_tier();
+    test_suffix_writeback();
     test_bytes_per_rank();
     test_lifecycle_and_exactness();
     std::printf("PASS: test_mla_mirror_compact_host\n");
