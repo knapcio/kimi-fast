@@ -38,6 +38,9 @@
 #include "../comm_v5/kimi_comm_v5.h"
 #include "../comm_v5/comm_ptx_v5.cuh"
 #include "../sched_v7/sched_v7.h"
+#if KIMI_WIDE_COPY_ADAPTIVE
+#include "../spec_boost_v7/wide_copy_policy.hpp"
+#endif
 #include "../nvme_cache_v8/kimi_nvme_cache.h"
 #ifdef KIMI_HAS_PREFILL_V7
 #include "kimi_prefill_v7_bridge.h"
@@ -374,6 +377,11 @@ struct BatchSeqMeta {
     // Proposal and gate verdict at copy_history_len (rank 0; the step log prints it). Derived from all_tokens like
     // copy_count, so nothing here needs carrying across the C=1 / batched paths.
     spec_boost::CopyBet copy_bet{};
+#if KIMI_WIDE_COPY_ADAPTIVE
+    spec_boost::WideHistory wide_history{};
+    spec_boost::WideCounters wide_stats{};
+    uint32_t wide_probe_pos = UINT32_MAX;
+#endif
 #if KIMI_LONE_DECODER_FAST_PATH || KIMI_COALESCE_COLD_PREFIX
     uint32_t lone_writeback_pos = UINT32_MAX;  // Position with a private root after a multi-resident C=1 commit.
 #endif
@@ -1116,6 +1124,66 @@ struct KimiEngine {
     bool wide_results = false;
     uint32_t result_tail[SCHED_MAX_SEQS][KIMI_BATCH_TAIL_TOKENS]{};
 
+#if KIMI_WIDE_COPY_ADAPTIVE
+    // Enabled at boot when narrow and wide verification use the same target arithmetic.
+    bool adaptive_wide = false;
+    spec_boost::WideCounters wide_stats{};
+
+    bool copy_needs_horizon = false;
+    uint32_t committed_wide_rows = 0;
+    uint32_t committed_wide_kept = 0;
+
+    void record_copy_choice(BatchSeqMeta& m, const spec_boost::WideChoice& choice) {
+        m.copy_bet.cap = m.copy_count = choice.rows;
+        m.copy_bet.held = !choice.rows;
+        m.copy_bet.rate = choice.rate;
+        m.copy_bet.narrow = choice.narrow;
+        if (!cfg.rank && m.wide_probe_pos != m.committed_pos()) {
+            m.wide_probe_pos = m.committed_pos();
+            ++m.wide_stats.proposals;
+            ++wide_stats.proposals;
+            m.wide_stats.refused += choice.lost_to_narrow;
+            wide_stats.refused += choice.lost_to_narrow;
+        }
+    }
+
+    // CTRL_BATCH_STEP carries the available continuation. Rank zero sends the
+    // selected width once the verifier has formed its actual narrow alternative.
+    bool finish_copy_choice(uint32_t sid, uint32_t logical, uint32_t launched,
+                            const DSparkDraftTree* tree, double draft_ms) {
+        auto& m = batch_seqs[sid];
+        const uint32_t available = m.copy_count;
+        uint32_t rows = 0;
+        if (!cfg.rank) {
+            const double rate = m.wide_history.horizon_rate(logical, launched, tree, m.wide_history.narrow_rate);
+            const auto choice = spec_boost::choose_wide(m.wide_history, m.committed_pos(), available, 0,
+                                                        m.copy_bet.match, rate, draft_ms);
+            record_copy_choice(m, choice);
+            rows = choice.rows;
+        }
+        if (has_ctrl && !(cfg.rank ? kimi_comm_v5_recv_ctrl(comm, &rows, sizeof(rows))
+                                   : kimi_comm_v5_bcast_ctrl(comm, &rows, sizeof(rows)))) return false;
+        if (rows > available || (rows && std::find(std::begin(spec_boost::wide_levels),
+                std::end(spec_boost::wide_levels), rows) == std::end(spec_boost::wide_levels))) return false;
+        m.copy_count = rows;
+        copy_needs_horizon = false;
+        return true;
+    }
+
+    void stage_copy_choice(BatchSeqMeta& m, uint32_t limit) {
+        if (!adaptive_wide || !m.copy_bet.rows) return;
+        const auto& bet = m.copy_bet;
+        m.copy_count = std::min(bet.rows, limit);
+        if (m.copy_count < spec_boost::wide_levels[0] || bet.match < spec_boost::copy_gate_min_match ||
+            KIMI_WIDE_COPY_FIXED_CAP) {
+            record_copy_choice(m, spec_boost::choose_wide(m.wide_history, m.committed_pos(), m.copy_count,
+                KIMI_WIDE_COPY_FIXED_CAP, bet.match, m.wide_history.narrow_rate, 0));
+        } else {
+            copy_needs_horizon = true;
+        }
+    }
+#endif
+
     uint32_t copy_rows(uint32_t sid, uint32_t limit) {
         auto& m = batch_seqs[sid];
         if (!wide_results || !sam_enabled || !sam_bypass_enabled || !cfg.enable_dspark || !m.in_decode ||
@@ -1157,6 +1225,9 @@ struct KimiEngine {
             }
             // A held index proposal does not fall back to SAM: the step stays narrow.
             m.copy_count = spec_boost::copy_gate_rows(m.copy_bet, kWideCopyGate);
+#if KIMI_WIDE_COPY_ADAPTIVE
+            stage_copy_choice(m, limit);
+#endif
         }
         return std::min(limit, m.copy_count);
     }

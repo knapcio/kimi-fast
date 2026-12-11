@@ -530,7 +530,7 @@ target verifies by maximizing modeled tokens per millisecond. The cost model is 
 **In short:** the switches in the table below (except `KIMI_IRLS_FIRST_REFIT`, a value) are listed in
 `KIMI_DEFAULT_ON_SWITCHES` (`kimi_switches.mk`) and default to `1` in their own headers, so a plain `make` builds the
 measured `v1.6.0` configuration. Turn one off with `-D<NAME>=0`, or all of them with
-`make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` (the `v1.5.0` configuration, for A/B runs). The last seven rows are new
+`make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` (the `v1.5.0` configuration, for A/B runs). The last eight rows are new
 in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every switch; where each one is agreed between the ranks is in
 [v151-switches.md](v151-switches.md).
 
@@ -569,6 +569,7 @@ in `v1.6.0`, the five before them in `v1.5.2`. The Makefile describes every swit
 | `KIMI_TURBO_DECODE_DYNK`, `KIMI_TURBO_EDV_SPECIAL_GUARD` | `--turbo` only: draft rows on layers `9..84` keep the experts that hold a per-sequence adaptive `85..60 %` (start `75 %`) of their post-EDV gate mass (`include/kimi_decode_dynk.h`); rows at and after control tokens stay exact (`src/edv_special.h`) | default mode unchanged | `switch_flags` bit `16`, effective bits `17..26` (NVMe key with `--turbo`), control-token bitmap |
 | `KIMI_MLA_MIRROR_COMPACT`, `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` | two-tier mirror: Tier 0 (to `16,384` tokens) shares `162 MiB` with the remote-KV row cache and adds `270 MiB` per rank at boot; Tier 1 (to `32,768`) borrows prefill storage or is allocated on demand after a vote of all ranks (`864 MiB`), and decode falls back to the row cache if the vote fails | yes | `switch_flags` bit `29` |
 | `KIMI_VISION` | image input built in (`vision_v1/`, `src/vision_serving.h`); it serves images only when `vision.kimi` lies next to the rank-0 pack and rank 0's memory plan fits, otherwise the engine stays text-only and rejects images; image pages key the prefix cache by image content and pack checksum | yes for text: text-path device code unchanged, no NVMe bit | `switch_flags` bit `30`, bootstrap magic `KIMICMV7`, vision-bytes broadcast and tower vote at startup |
+| `KIMI_WIDE_COPY_ADAPTIVE` | each sequence's wide-copy bet (`24` / `32` / `40` / `48` / `64` rows) is chosen by expected accepted tokens per millisecond against the narrow horizon (`spec_boost_v7/wide_copy_policy.hpp`); `KIMI_WIDE_COPY_FIXED_CAP=32` / `64` fixes the cap for A/B builds | yes: lossless, only the verified row count changes | decision-policy revision `+104`, StartupDigest `sam_bypass` bits `1..2` (outside the NVMe key) |
 
 With `KIMI_MLA_MIRROR_COMPACT=0` the mirror window is `2,304` to `16,384` tokens (`432 MiB` per rank);
 `-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` then extends it to `32,768` tokens for another `432 MiB` per rank (at `32K`
@@ -694,7 +695,8 @@ when the stored KV and KDA formats are unchanged:
 | `12 / 13` | Refused subsets yield to runnable peers. Partial plans can fence and retry before launch. Admission credits reclaimable replicas across the requested head pages. |
 | `14 / 15` | Decode reserves KV before launch. Restore votes cover copy completion. Admission credits matching replica leaves until publication. `16 / 17` with `--kv-admission-cap` (ordered allocation quote); never released |
 | `18 / 19` | Successful steps omit the final reservation vote; refused plans still agree before retry. `v1.6.0` with the serving switches off; `20 / 21` with `--kv-admission-cap` |
-| `118 / 119` | `v1.6.0` default: the same with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` on (their bits `26..28` added); `120 / 121` with `--kv-admission-cap` |
+| `118 / 119` | `v1.6.0`: the same with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` on (their bits `26..28` added); `120 / 121` with `--kv-admission-cap` |
+| `222 / 223` | `v1.6.0` default: `118 / 119` plus `104` for `KIMI_WIDE_COPY_ADAPTIVE` (`108` / `112` with `KIMI_WIDE_COPY_FIXED_CAP=32` / `64`); `224 / 225` with `--kv-admission-cap` |
 
 ### When ranks disagree
 

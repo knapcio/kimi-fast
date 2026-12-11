@@ -73,10 +73,25 @@ pub struct GraphCacheCounters {
     pub c1_replays: AtomicU64,
     pub batch_captures: AtomicU64,
     pub batch_replays: AtomicU64,
+    pub wide_copy_active: AtomicBool,
+    pub wide_copy: [AtomicU64; 10],
     pub dynk_steps: [AtomicU64; 6],
 }
 
 impl GraphCacheCounters {
+    fn record_wide_copy(&self, engine: &HandleGuard) {
+        if let Some(read) = engine.lib.wide_copy_histogram {
+            let mut buckets = [0; 10];
+            // Safety: the worker owns the engine and supplies ten writable counters.
+            if unsafe { read(engine.handle, buckets.as_mut_ptr()) } == 0 {
+                for (counter, value) in self.wide_copy.iter().zip(buckets) {
+                    counter.store(value, Ordering::Relaxed);
+                }
+                self.wide_copy_active.store(true, Ordering::Release);
+            }
+        }
+    }
+
     fn record_dynk(&self, engine: &HandleGuard) {
         if let Some(read) = engine.lib.dynk_histogram {
             let mut buckets = [0; 6];
@@ -339,7 +354,7 @@ type FnCommit = unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32) 
 type FnFollower = unsafe extern "C" fn(*mut KimiFastHandle) -> c_int;
 type FnFree = unsafe extern "C" fn(*mut KimiFastHandle);
 type FnSetTopLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> c_int;
-type FnDynkHistogram = unsafe extern "C" fn(*mut KimiFastHandle, *mut u64) -> c_int;
+type FnHistogram = unsafe extern "C" fn(*mut KimiFastHandle, *mut u64) -> c_int;
 type FnSetSampling = unsafe extern "C" fn(*mut KimiFastHandle, f32, u64) -> c_int;
 type FnGetStepLogprobs =
     unsafe extern "C" fn(*mut KimiFastHandle, *mut KimiTokenLogprob, u32, *mut u32) -> c_int;
@@ -488,7 +503,8 @@ pub struct KimiFastLib {
     /// sampling control and decodes greedily.
     set_sampling: Option<FnSetSampling>,
     query_caps: Option<FnQueryCaps>,
-    dynk_histogram: Option<FnDynkHistogram>,
+    dynk_histogram: Option<FnHistogram>,
+    wide_copy_histogram: Option<FnHistogram>,
     batch: Option<BatchVtable>,
 }
 
@@ -608,8 +624,11 @@ impl KimiFastLib {
                     });
                     let query_caps = opt_sym("kimi_fast_query_caps")
                         .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnQueryCaps>(p) });
+                    let wide_copy_histogram = opt_sym("kimi_fast_wide_copy_histogram").map(|p| unsafe {
+                        std::mem::transmute::<*mut c_void, FnHistogram>(p)
+                    });
                     let dynk_histogram = opt_sym("kimi_fast_decode_dynk_histogram").map(|p| unsafe {
-                        std::mem::transmute::<*mut c_void, FnDynkHistogram>(p)
+                        std::mem::transmute::<*mut c_void, FnHistogram>(p)
                     });
                     let set_sampling = opt_sym("kimi_fast_set_sampling")
                         .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnSetSampling>(p) });
@@ -679,6 +698,7 @@ impl KimiFastLib {
                         set_sampling,
                         query_caps,
                         dynk_histogram,
+                        wide_copy_histogram,
                         batch,
                     });
                 }
@@ -2089,6 +2109,7 @@ fn run_batch_worker(
         steps.fetch_add(1, Ordering::Release);
         graph_counters.record(&results[0].graph_stats);
         graph_counters.record_dynk(&guard);
+        graph_counters.record_wide_copy(&guard);
 
         // 5. Route per-sequence results back to each async HTTP handler and release finished/cancelled seqs.
         let mut finished_indices: Vec<usize> = Vec::new();
@@ -2328,6 +2349,10 @@ impl FastEngine {
         let healthy = Arc::new(AtomicBool::new(true));
         let prefix_counters = Arc::new(PrefixCacheCounters::default());
         let graph_counters = Arc::new(GraphCacheCounters::default());
+
+        if p.rank == 0 {
+            graph_counters.record_wide_copy(&guard);
+        }
 
         // Follower ranks (rank > 0) stay in SingleStream mode to call `run_follower`.
         let (mode, caps) = if p.rank == 0 && caps.supports_batching && !force_single {
@@ -3137,6 +3162,7 @@ mod tests {
                 set_sampling: None,
                 query_caps: None,
                 dynk_histogram: None,
+                wide_copy_histogram: None,
                 batch: None,
             }
         }

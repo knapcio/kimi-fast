@@ -43,6 +43,9 @@
 
 #include <stdint.h>
 
+// Per-sequence wide-copy bet size (default 1 since v1.6.0: agentic benchmark 990.1 points / 35.8 tok/s against
+// 943.3 / 33.8 with it off, quick outputs identical); defaults in include/kimi_wide_copy_switch.h.
+#include "../include/kimi_wide_copy_switch.h"
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
@@ -153,7 +156,17 @@
 #define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) \
     (((wide_copy_gate) ? 18u : 19u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + \
      (((bits) & SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP) ? 2u : 0u) + (bits))
-#define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
+// The copy policy adds 104 (adaptive), 108 (fixed 32) or 112 (fixed 64) to the revision: base pairs 122/123, 126/127,
+// 130/131 with the serving switches off, 222/223, 226/227, 230/231 with them (the v1.6.0 default is 222), two more
+// with --kv-admission-cap. The low byte stays below 256.
+#define SCHED_V7_COPY_REVISION (KIMI_WIDE_COPY_ADAPTIVE ? (104u + (KIMI_WIDE_COPY_FIXED_CAP / 8u)) : 0u)
+#define SCHED_V7_BUILD_POLICY_VERSION(gate, bits) (SCHED_V7_POLICY_VERSION(gate, bits) + SCHED_V7_COPY_REVISION)
+#define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_BUILD_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
+#ifdef __cplusplus
+static_assert(((SCHED_V7_BUILD_POLICY_VERSION(0, SCHED_V7_CACHE_POLICIES | SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP)) & 0xFFu) ==
+                  (19u + 100u + 2u + SCHED_V7_COPY_REVISION),
+              "the decision-policy revision carries into a switch bit");
+#endif
 
 #ifdef __cplusplus
 // Every single-bit entry of the table (the wide-copy threshold field, bits 16..23, is checked on its own), for the

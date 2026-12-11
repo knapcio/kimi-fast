@@ -16,6 +16,8 @@
 #error "KIMI_TURBO_EDV_SPECIAL_GUARD must be 0 or 1"
 #endif
 
+#include "kimi_wide_copy_switch.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -189,6 +191,11 @@ KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOp
 // Turbo init with the tokenizer's sorted, distinct special IDs. Copies the list before returning.
 KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t kv_admission_cap,
                                          const uint32_t* ids, uint32_t count, KimiFastHandle** out_handle);
+#endif
+
+#if KIMI_WIDE_COPY_ADAPTIVE
+// Committed bets by row count (24, 32, 40, 48, 64), followed by accepted draft tokens in that order.
+KimiFastStatus kimi_fast_wide_copy_histogram(KimiFastHandle* h, uint64_t out[10]);
 #endif
 
 #if KIMI_TURBO_DECODE_DYNK

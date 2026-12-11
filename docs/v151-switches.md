@@ -24,12 +24,16 @@ configuration, for A/B runs).
   `KIMI_COALESCE_COLD_PREFIX` (prefix-cache fixes, decision-policy bits 26..28 below); `KIMI_PREFILL_DSA_THRESH`
   (exact DSA selector cutoffs 8,192 / 32,768 / 32,768: cold prefill +2.0–4.2% on 14K–58K prompts with identical
   outputs); `KIMI_MLA_MIRROR_COMPACT` (two-tier mirror to 32,768 tokens: step at 32K context 85.2 → 81.8 ms, equal at
-  64K/128K, identical outputs, 270 MiB reserved per rank at boot instead of 432 MiB); `KIMI_VISION` (image input built in, front cargo feature `KIMI_VISION` likewise default on;
-  images are served only when `vision.kimi` lies next to the rank-0 pack and the memory plan fits, so without the pack
-  the engine stays text-only; text-path device code unchanged, see below); and for `--turbo` only
-  `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (fixed 75 %: RealMark 979.6 against 972.9 with
-  them off, quality set 30/30; the adaptive level that replaced it: RealMark 993.5
-  against 978.7 for fixed 75 %, see below). Without `--turbo` the two turbo switches leave the decode path and outputs
+  64K/128K, identical outputs, 270 MiB reserved per rank at boot instead of 432 MiB); `KIMI_VISION` (image input built
+  in, front cargo feature `KIMI_VISION` likewise default on; images are served only when `vision.kimi` lies next to
+  the rank-0 pack and the memory plan fits, so without the pack the engine stays text-only; text-path device code
+  unchanged, see below); `KIMI_WIDE_COPY_ADAPTIVE` (per-sequence wide-copy bet of 24/32/40/48/64 rows chosen by
+  expected accepted tokens per millisecond, host-side and lossless; against the same build with it off: quick outputs
+  identical 30/30, agentic benchmark 990.1 points / 35.8 tok/s / 462.1 s against 943.3 / 33.8 / 490.5 s, one-stream
+  copy test slightly slower, 96–104 against 104–108 tok/s; `KIMI_WIDE_COPY_FIXED_CAP=32` or `64` fixes the cap for A/B
+  builds); and for `--turbo` only `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (fixed 75 %: RealMark
+  979.6 against 972.9 with them off, quality set 30/30; the adaptive level that replaced it: RealMark 993.5 against
+  978.7 for fixed 75 %, see below). Without `--turbo` the two turbo switches leave the decode path and outputs
   unchanged.
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304` to
   `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` (`v1.5.1`: `8192` to `16384`; `v1.5.2`: `2304` to `16384`, still the default
@@ -43,7 +47,7 @@ configuration, for A/B runs).
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0x4fd3c73f` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0x420e45f1` and NVMe fingerprint crc
 `0x80295202` (`v1.5.2`: `0x5f09149c` / `0x44986f72`; `v1.5.1` default build: wire crc `0xac174627`). The fingerprint
 differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by
 `KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so the default
@@ -146,10 +150,12 @@ thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DE
 
 `SCHED_V7_DECISION_POLICY_VERSION` = low byte (the revision) + one bit per switch (bits 8..31). The `v1.6.0` revision
 is 18 with the wide-copy gate on and 19 with it off (n10's last round: a successful step sends no reservation vote);
-it adds 100 when any of the serving switches (bits 26..28) is on and 2 with the run-time KV admission cap (bit 29).
-The low byte stays below 256, so no revision carries into a switch bit. The `v1.6.0` default build has `0x1c000076`
-(118 + bits 26..28). The host test checks that every single switch and every pair of switches gives a distinct
-version, and the revision arithmetic.
+it adds 100 when any of the serving switches (bits 26..28) is on, 2 with the run-time KV admission cap (bit 29) and
+the wide-copy policy's revision: 104 with `KIMI_WIDE_COPY_ADAPTIVE`, 108 / 112 with `KIMI_WIDE_COPY_FIXED_CAP=32` /
+`64`. The low byte stays below 256, so no revision carries into a switch bit. The `v1.6.0` default build has
+`0x1c0000de` (222 = 118 + 104, + bits 26..28); the largest revision, 19 + 100 + 2 + 112 = 233, stays below 256 (static
+assertion). The host test checks that every single switch and every pair of switches gives a distinct version, and the
+revision arithmetic.
 
 | Revision (low byte) | Meaning |
 |---|---|
@@ -157,16 +163,20 @@ version, and the revision arithmetic.
 | 10 / 11, 12 / 13, 14 / 15 (16 / 17, 114..117) | intermediate `work/a151-n10-tip-cache-fixes` rounds, never released (14 / 15 had a cross-rank reservation vote after every step, about 1.2 ms per decode step) |
 | 18 / 19 | `v1.6.0` with the serving switches off |
 | 20 / 21 | `v1.6.0`, serving switches off, `--kv-admission-cap` |
-| 118 / 119 | `v1.6.0` with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` (default) |
+| 118 / 119 | `v1.6.0` with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` |
 | 120 / 121 | the same with `--kv-admission-cap` |
+| +104 / +108 / +112 | `KIMI_WIDE_COPY_ADAPTIVE` (default: 222 / 223, 224 / 225 with the cap; 122 / 123 with the serving switches off), with `KIMI_WIDE_COPY_FIXED_CAP=32` / `64` |
 
 Of the `v1.6.0` merges only `work/a151-n10-tip-cache-fixes` changes scheduler decisions (the revision above);
 `KIMI_PREFILL_DSA_THRESH`, `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` are kernel-side and agreed
 through `switch_flags`; `KIMI_MLA_MIRROR_COMPACT` changes the mirror's memory tiers and RAM accounting, not
 scheduling, and is agreed through `switch_flags` and the mirror votes. `KIMI_VISION` claims no policy bit either: text
 requests are scheduled as before and batch with image requests; one image request at a time owns the tower and row
-injection until its last image row is prefilled (a second one gets the prefix-wait status and retries). No branch held
-back from `v1.6.0` claims a policy bit.
+injection until its last image row is prefilled (a second one gets the prefix-wait status and retries).
+`KIMI_WIDE_COPY_ADAPTIVE` (`work/a151-n18-widecopy-bet`) changes copy proposals, so scheduling: it claims no
+`switch_flags` bit (the word is full) but adds its revision above and sets StartupDigest `sam_bypass` bits 1..2 (copy
+policy 1 adaptive, 2 / 3 fixed 32 / 64), which the NVMe fingerprint masks out because the stored KV does not change.
+No branch held back from `v1.6.0` claims a policy bit.
 
 | Bit | Switch |
 |---|---|

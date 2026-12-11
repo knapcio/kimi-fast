@@ -46,7 +46,7 @@ lib: libkimi_sched_v7.a
 libkimi_sched_v7.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-SCHED_HDRS := ../include/kimi_prefix_images.h sched_internal.h ../include/kimi_retained_memory.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h ../include/kimi_dspark_tip.h
+SCHED_HDRS := ../include/kimi_wide_copy_switch.h ../include/kimi_prefix_images.h sched_internal.h ../include/kimi_retained_memory.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h ../include/kimi_dspark_tip.h
 
 seq_pool.o: seq_pool.cpp $(SCHED_HDRS) $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

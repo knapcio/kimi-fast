@@ -498,7 +498,7 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
 }
 
 uint32_t sched_v7_decision_policy_version(uint32_t kv_admission_cap) {
-    return SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS |
+    return SCHED_V7_BUILD_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS |
                                    (kv_admission_cap ? SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP : 0u));
 }
 

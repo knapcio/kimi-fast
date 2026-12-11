@@ -161,7 +161,10 @@ StartupDigest default_build_digest() {
     d.switch_flags |= kimi::kStartupPrefillGeometry;               // prefill v7 workspace geometry vote (wire only)
     d.switch_flags |= kimi::kStartupSwitchDsaDispatch;             // KIMI_PREFILL_DSA_THRESH record (wire only)
     d.switch_flags |= kimi::kStartupSwitchTurboDecodeDynk;         // KIMI_TURBO_DECODE_DYNK compiled (wire only)
-    d.sched_policy_version = SCHED_V7_POLICY_VERSION(1u, SCHED_V7_CACHE_POLICIES);
+    // KIMI_WIDE_COPY_ADAPTIVE (v1.6.0): copy policy 1 in sam_bypass bits 1..2 (outside the NVMe key) and +104 in the
+    // decision-policy revision.
+    d.sam_bypass |= kimi::startup_copy_policy_bits(0u);
+    d.sched_policy_version = SCHED_V7_POLICY_VERSION(1u, SCHED_V7_CACHE_POLICIES) + 104u;
     d.config_flags |= (1u << kimi::kStartupConfigTurboPrefillFp8Shift) |  // compiled --turbo switches (startup only)
                       kimi::kStartupConfigTurboKdaFp16 | kimi::kStartupConfigTurboMlaTc | kimi::kStartupConfigTurboDsaTc;
     d.dspark_irls_variant = kimi::startup_digest_irls_variant(24u, 1u);  // KIMI_IRLS_FIRST_REFIT=24, KIMI_IRLS_SHORT_PRIOR=1
@@ -217,7 +220,7 @@ constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint i
 // all-off ones except word 12 (KIMI_PARTIAL_TIP_CACHE) and word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST).
 // v1.5.2's default build had wire crc 0x5f09149c and fingerprint crc 0x44986f72 (word 19 only); v1.5.1's had wire crc
 // 0xac174627 and the all-off fingerprint.
-constexpr uint32_t kDefaultWireCrc = 0x4fd3c73fu;
+constexpr uint32_t kDefaultWireCrc = 0x420e45f1u;
 constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
     0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
@@ -577,6 +580,11 @@ void test_fingerprint_invariance() {
              d.sched_policy_version = SCHED_V7_POLICY_VERSION(
                  1u, SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP);
          }},
+#if KIMI_WIDE_COPY_ADAPTIVE
+        {"wide copy adaptive", [](StartupDigest& d) { d.sam_bypass |= kimi::startup_copy_policy_bits(0); }},
+        {"wide copy fixed 32", [](StartupDigest& d) { d.sam_bypass |= kimi::startup_copy_policy_bits(32); }},
+        {"wide copy fixed 64", [](StartupDigest& d) { d.sam_bypass |= kimi::startup_copy_policy_bits(64); }},
+#endif
         {"scheduler policy 2", [](StartupDigest& d) { d.sched_policy_version = 2u; }},
         {"logical context 1M", [](StartupDigest& d) {
              d.max_context_tokens = 1048576u;
@@ -1308,11 +1316,12 @@ void test_v160_default_build() {
     CHECK(sp_crc == kDefaultShortPriorCrc, "default short-prior record crc 0x%08x, pinned 0x%08x", sp_crc,
           kDefaultShortPriorCrc);
 
-    // Against the all-off build: exactly six fields differ, so the two refuse to start together.
+    // Against the all-off build: exactly seven fields differ (sam_bypass since KIMI_WIDE_COPY_ADAPTIVE), so the two
+    // refuse to start together.
     uint32_t n = 0u;
     const std::string out = capture_diff(def, off, n);
-    CHECK(n == 6u, "default vs all-off: %u differing fields, want 6:\n%s", n, out.c_str());
-    for (const char* f : {"mla_mirror_window", "use_prefill_v7", "sched_policy_version", "config_flags",
+    CHECK(n == 7u, "default vs all-off: %u differing fields, want 7:\n%s", n, out.c_str());
+    for (const char* f : {"mla_mirror_window", "sam_bypass", "use_prefill_v7", "sched_policy_version", "config_flags",
                           "dspark_irls_variant", "switch_flags"}) {
         CHECK(out.find(std::string("[t]  ") + f + ":") != std::string::npos, "default vs all-off: %s not named:\n%s",
               f, out.c_str());
@@ -1497,7 +1506,9 @@ static void test_switch_bits() {
               SCHED_V7_POLICY_VERSION(0, bits) == bits + 119u, "cache policy revision for mask %u", mask);
     }
     const uint32_t revision = (expect_bits & (7u << 26)) ? 100u : 0u;
-    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 18u : 19u) + revision + expect_bits;
+    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 18u : 19u) + revision + expect_bits +
+        (KIMI_WIDE_COPY_ADAPTIVE ? (KIMI_WIDE_COPY_FIXED_CAP == 64 ? 112u :
+                                    KIMI_WIDE_COPY_FIXED_CAP == 32 ? 108u : 104u) : 0u);
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }
