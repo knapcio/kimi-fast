@@ -8,52 +8,63 @@ release.
 | **Cluster** | 6× NVIDIA DGX Spark (Blackwell GB10, `sm_121a`), dual-rail 200G ConnectX-7 RoCE via MikroTik CRS812 |
 | **Weights** | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` + `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5` (`v1.6.0`, `v1.5.2` and `v1.5.1`) or `Inferact/Kimi-K3.1-Pro-DSpark` (`v1.5.0` and earlier) |
 | **Tools** | [`knapcio/speedbench`](https://github.com/knapcio/speedbench) `0.3.0` (commit `e95a638`), [`scripts/probe_steady_state.py`](../scripts/probe_steady_state.py), and [`kindlingai/realmark`](https://github.com/kindlingai/realmark) (`ripal-v19`, commit `957f600`; see [realmark.md](realmark.md)) |
-| **Versions** | **`kimi-fast v1.6.0`**, measured on release-candidate commit **`b3254c3`** and confirmed on the release build **`af23458`** (one `libkimi_fast.so` built with a plain `make` and one `kimi-serve` on all 6 nodes, sha256 checked before every boot; image input with `vision.kimi` on rank 0). **`v1.5.2`** was measured on its final release code and **`v1.5.1`** on commit **`9527655`** (same procedure) |
+| **Versions** | **`kimi-fast v1.6.0`**, measured on the release build **`23f770d`**, with the release candidate **`b3254c3`** and **`af23458`** where noted (one `libkimi_fast.so` built with a plain `make` and one `kimi-serve` on all 6 nodes, sha256 checked before every boot; image input with `vision.kimi` on rank 0). **`v1.5.2`** was measured on its final release code and **`v1.5.1`** on commit **`9527655`** (same procedure) |
 | **`v1.5.0` columns** | In the `v1.5.1` tables: the previous build (`v1.5.0`), measured on `2026-12-10` in the `v1.5.1` release pass. In sections 1 to 4: the archived `results/kimi_fast_v150_*.json` (commit `33ae757`) |
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, the reference environment of [running.md, sections 12 to 14](running.md#12-reference-environment), zero `KIMI_*` overrides |
 | **`v1.4.0` columns** | From the archived `results/kimi_fast_v140_*.json` (commit `362bee1`) |
 
 ## At a glance (`v1.6.0`)
 
+Release build `23f770d`; rows marked `b3254c3` (release candidate) or `af23458` come from earlier builds of the same
+release (see the method notes).
+
 | | Default | `--turbo` *(lossy)* |
 |---|---:|---:|
-| One stream, `speedbench quick` median | **35.43 tok/s** (candidate `34.91`; `v1.5.2`: `35.14`) | **45.56 tok/s** (candidate `44.73`; `v1.5.2`: `43.58`) |
-| First token, median (candidate) | **497.4 ms** | **491.3 ms** |
-| `speedbench load` total `C=1 / C=16` | **32.5 / 72.1 tok/s** (`v1.5.2`: `32.7 / 72.6`) | **`C=16`: 88.3 tok/s** (`v1.5.2`: `83.0`) |
-| `speedbench load` first token `C=16`, median | **6.11 s** (`v1.5.2`: `3.77 s`; two clusters at about `3.3` and `8.8 s` in both) | not reported |
-| One-stream step at `2.3K` / `32K` / `128K` context | **78.7 / 81.8 / 87.1 ms** (`v1.5.2`: `78.2 / 85.2 / 86.8`) | not run |
-| Cold prefill at `32K` | **941.0 tok/s** (candidate `936.9`; `v1.5.2`: `917.2`) | **954.2 tok/s** (`v1.5.2`: `936.2 / 937.0`) |
-| RealMark lane 1 (`16` agentic tasks) | **`952.9`, `34.2 tok/s`, `484.4 s`, `16/16`** | **`985.3–992.1`, `41.7–41.9 tok/s`, `460.9–464.9 s`, `16/16`** (two runs) |
-| Needle retrieval (`5` needles) | not run | **`5/5` at `31.9K`, `5/5` at `126.9K`** |
-| Copy task, one stream | **103.6 / 107.4 tok/s** | not run |
-| Image probes (synthetic, known answers) | **8/8** | not run |
+| One stream, `speedbench quick` median / geomean | **35.16 / 35.98 tok/s** (`v1.5.2`: `35.14 / 35.82`) | **45.70 / 45.52 tok/s** (`v1.5.2`: `43.58 / 44.29`) |
+| First token, median | **486.5 ms** | **498.7 ms** |
+| RealMark lane 1 (`16` agentic tasks) | **`979.1`, `36.3 tok/s`, `468.5 s`, `16/16`** (`v1.5.2`: `948.2`, `34.3`, `487.3 s`) | **`991.5`, `42.1 tok/s`, `461.3 s`, `16/16`** |
+| `speedbench load` total `C=1 / C=16` | **32.5 / 74.1 tok/s** (`v1.5.2`: `32.7 / 72.6`) | **`C=16`: 88.3 tok/s** (`b3254c3`; `v1.5.2`: `83.0`) |
+| `speedbench load` first token `C=16`, median | **3.40 s** (`v1.5.2`: `3.77 s`) | not reported |
+| One-stream step at `2.3K` / `32K` / `128K` context (`b3254c3`) | **78.7 / 81.8 / 87.1 ms** (`v1.5.2`: `78.2 / 85.2 / 86.8`) | not run |
+| Cold prefill at `32K` | **936.7 tok/s** (`v1.5.2`: `917.2`) | **954.2 tok/s** (`b3254c3`; `v1.5.2`: `936.2 / 937.0`) |
+| Needle retrieval (`5` needles) | not run | **`5/5` at `31.9K`, `5/5` at `126.9K`** (`23f770d`) |
+| Copy task, one stream | **103.2 / 108.2 tok/s** | not run |
+| Image probes (synthetic, known answers) | **all correct** (`8/8` on `b3254c3`) | not run |
 | Quality guard | **30/30** | **30/30** |
-| Free memory after boot (`MemAvailable`), rank 0 / ranks 1–5 | **4,786 MiB** with the image tower (candidate: `4,120–5,336`) / **6.7–7.1 GiB** | candidate: `4,292` / `6,325–6,572 MiB` |
+| Free memory after boot (`MemAvailable`), rank 0 / ranks 1–5 | **5,030 MiB** with the image tower / up to **7,061 MiB** | `b3254c3`: `4,292` / `6,325–6,572 MiB` |
 
 ## Method notes (`v1.6.0`)
 
-- **Builds.** The release pass used candidate commit `b3254c3` with `vision.kimi` next to the rank-0 pack. The
-  release build `af23458` adds two changes (the image tower's working buffers are allocated on first use, and the
-  server caps decoded-image memory at `512 MiB`). A confirmation pass on it ran `speedbench quick` with the guard in
-  both modes, the same-boot repeat, cold prefill at `32K`, RealMark lane 1 in both modes and the image probes. Where
-  both passes exist, the tables give the release build for default mode, both runs for `--turbo` RealMark, and the
-  candidate elsewhere. The archived JSON files are from the candidate pass.
-- **Runs.** One default-mode boot ran the release suite: two `speedbench quick` runs for the same-boot repeat, a third
-  with the quality guard, the follow-up workload, the step sweep, cold prefill at `32K` and at four other lengths,
+- **Builds.** Three builds of `v1.6.0` were measured, each one `libkimi_fast.so` from a plain `make` with `vision.kimi`
+  next to the rank-0 pack:
+  - `b3254c3`, the release candidate, ran the full release suite (next item).
+  - `af23458` adds the lazy image-tower working buffers and the `512 MiB` decoded-image cap. A confirmation pass ran
+    `speedbench quick` in both modes, the same-boot repeat, cold prefill at `32K`, RealMark lane 1 in both modes, the
+    image probes and free memory after boot.
+  - `23f770d`, the release build, adds adaptive wide-copy bets, a host-side change: all `548` kernels are identical to
+    those of `af23458`. Its confirmation pass ran `speedbench quick` with the guard and two more `quick` runs (same-boot
+    repeat), the follow-up workload, RealMark lane 1 in default mode, `speedbench load`, the copy task at `1`, `2` and
+    `4` streams, cold prefill at `32K`, the burst test, the image probes and free memory after boot; in `--turbo`,
+    `quick` with the guard, RealMark lane 1 and needle retrieval.
+
+  The tables give the release build wherever it was measured. The step sweep, cold prefill at `14K–58K` tokens,
+  `--turbo` cold prefill and `--turbo` load come from `b3254c3`.
+- **Candidate suite.** One default-mode boot of `b3254c3` ran two `speedbench quick` runs for the same-boot repeat, a
+  third with the quality guard, the follow-up workload, the step sweep, cold prefill at `32K` and at four other lengths,
   RealMark lane 1, `speedbench load`, the copy task, the burst test and the image probes. A `--turbo` boot ran `quick`
   with the guard, cold prefill at `32K`, RealMark lane 1, the needle test at `32K` and `128K` and `speedbench load`.
-  The steady-state probe was not run.
+  The steady-state probe was not run on any build.
 - **`v1.5.2` columns.** The `v1.5.2` release runs of the same morning (same cluster, harness and GPU clock cap), and a
   second `v1.5.2` boot in the afternoon, just before the `v1.6.0` boots: `speedbench quick` `35.38 tok/s`, step sweep
   `77.9 / 80.2 / 83.5 / 85.1 / 87.8 ms` at `2.3K / 6.5K / 16K / 32K / 64K`. The two `v1.5.2` boots bracket the
   boot-to-boot spread of the step times (`0.1–1.5 ms`).
 - **Cold prefill at other lengths.** Cold prompts of `13.8K`, `18K`, `53.9K` and `57.9K` tokens were run on
-  `v1.6.0` and on a build equivalent to `v1.5.2` with the same harness.
+  `b3254c3` and on a build equivalent to `v1.5.2` with the same harness.
 - **Load.** One `speedbench load` run per build, as in `v1.5.2` (see the [`v1.5.1` method notes](#method-notes-v151)
   on its run-to-run spread). The `--turbo` load file holds all five levels; this page quotes `16` streams.
 - **`--turbo` expert-pruning study.** Development builds, each with one setting of the draft-row expert share, ran
   RealMark lane 1 and the quality check in `--turbo` with the special-token guard on. The `off` row is the
-  `v1.5.2 --turbo` release run; the last row also gives the release candidate's run.
+  `v1.5.2 --turbo` release run; the last row also gives the `b3254c3` and `af23458` runs.
 - **Image probes.** Synthetic images whose answers are known (random characters, colours, word positions, a digit
   grid, two images in one request, a text-only control), a three-turn conversation about one image, and a JPEG with
   an EXIF orientation tag. Real-world photographs were not part of it.
@@ -62,80 +73,90 @@ release.
 
 ### Against `v1.5.2`
 
+Release build `23f770d` unless the row names another build.
+
 | | `v1.5.2` | **`v1.6.0`** | Diff |
 |---|---:|---:|---:|
-| `speedbench quick` median, default, release build | 35.14 | **35.43** | `+0.8%` |
-| `speedbench quick` median / geomean, default, candidate | 35.14 / 35.82 | **34.91 / 35.70** | `-0.7%` / `-0.3%` |
-| `speedbench quick` first token, median, candidate | 490.4 ms | **497.4 ms** | `+1.4%` |
-| `speedbench quick` median, `--turbo`, release build | 43.58 | **45.56** | `+4.5%` |
-| `speedbench quick` median / geomean, `--turbo`, candidate | 43.58 / 44.29 | **44.73 / 45.25** | `+2.6%` / `+2.2%` |
-| `speedbench quick` first token, median, `--turbo`, candidate | 501.6 ms | **491.3 ms** | `-2.1%` |
-| One-stream step at `2.3K` context | 78.2 ms | **78.7 ms** | `+0.5 ms` |
-| One-stream step at `6.5K` context | 80.1 ms | **80.4 ms** | `+0.3 ms` |
-| One-stream step at `16K` context | 83.7 ms | **83.7 ms** | `0.0 ms` |
-| One-stream step at `32K` context | 85.2 ms | **81.8 ms** | `-3.4 ms` |
-| One-stream step at `64K` context | 86.3 ms | **86.6 ms** | `+0.3 ms` |
-| One-stream step at `128K` context | 86.8 ms | **87.1 ms** | `+0.3 ms` |
-| Tokens per step in the step sweep (`2.3K / 6.5K / 16K / 32K / 64K / 128K`) | 2.161 / 2.237 / 2.297 / 2.143 / 2.143 / 1.889 | **the same** | |
-| Cold prefill at `32K` (`36,021` prompt tokens) | 917.2 tok/s | **941.0 tok/s** (candidate: 936.9) | `+2.6%` |
-| Cold prefill at `32K`, `--turbo` | 936.2 / 937.0 tok/s | **954.2 tok/s** | `+1.9%` |
-| RealMark lane 1 score | 948.2 | **952.9** (candidate: 950.8) | `+0.5%` |
-| RealMark lane 1 decode | 34.3 tok/s | **34.2 tok/s** (candidate: 34.1) | `-0.3%` |
-| RealMark lane 1 wall time | 487.3 s | **484.4 s** (candidate: 485.7) | `-0.6%` |
+| `speedbench quick` median / geomean, default | 35.14 / 35.82 | **35.16 / 35.98** | `+0.1%` / `+0.4%` |
+| `speedbench quick` first token, median, default | 490.4 ms | **486.5 ms** | `-0.8%` |
+| `speedbench quick` median / geomean, `--turbo` | 43.58 / 44.29 | **45.70 / 45.52** | `+4.9%` / `+2.8%` |
+| `speedbench quick` first token, median, `--turbo` | 501.6 ms | **498.7 ms** | `-0.6%` |
+| RealMark lane 1 score | 948.2 | **979.1** | `+3.3%` |
+| RealMark lane 1 decode | 34.3 tok/s | **36.3 tok/s** | `+5.8%` |
+| RealMark lane 1 wall time | 487.3 s | **468.5 s** | `-3.9%` |
 | RealMark lane 1 tasks done | 16/16 | **16/16** | |
-| RealMark lane 1, `--turbo`, two runs: score / decode / wall time | 972.9 / 41.1 tok/s / 472.2 s | **985.3–992.1 / 41.7–41.9 tok/s / 460.9–464.9 s** | `+1.3–2.0%` / `+1.5–1.9%` / `-1.5–2.4%` |
-| `speedbench load` total at `16` streams, `--turbo` | 83.0 tok/s | **88.3 tok/s** | `+6.4%` |
-| Needle retrieval, `--turbo` (`5` needles at `31.9K` / `126.9K`) | not reported | **5/5 / 5/5** | |
-| Copy task, one stream | 105.2 / 105.8 tok/s | **103.6 / 107.4 tok/s** | |
-| Same-boot repeat of `quick` (`T=0`), identical outputs | 30/30 | **30/30** (both builds) | |
-| Follow-up workload, requests completed (`28`) | 28/28 | **28/28**, no server error | |
+| RealMark lane 1, `--turbo`, score / decode / wall time | 972.9 / 41.1 tok/s / 472.2 s | **991.5 / 42.1 tok/s / 461.3 s** | `+1.9%` / `+2.4%` / `-2.3%` |
+| One-stream step at `2.3K` context (`b3254c3`) | 78.2 ms | **78.7 ms** | `+0.5 ms` |
+| One-stream step at `6.5K` context (`b3254c3`) | 80.1 ms | **80.4 ms** | `+0.3 ms` |
+| One-stream step at `16K` context (`b3254c3`) | 83.7 ms | **83.7 ms** | `0.0 ms` |
+| One-stream step at `32K` context (`b3254c3`) | 85.2 ms | **81.8 ms** | `-3.4 ms` |
+| One-stream step at `64K` context (`b3254c3`) | 86.3 ms | **86.6 ms** | `+0.3 ms` |
+| One-stream step at `128K` context (`b3254c3`) | 86.8 ms | **87.1 ms** | `+0.3 ms` |
+| Tokens per step in the step sweep (`2.3K / 6.5K / 16K / 32K / 64K / 128K`, `b3254c3`) | 2.161 / 2.237 / 2.297 / 2.143 / 2.143 / 1.889 | **the same** | |
+| Cold prefill at `32K` (`36,024` prompt tokens) | 917.2 tok/s | **936.7 tok/s** | `+2.1%` |
+| Cold prefill at `32K`, `--turbo` (`b3254c3`) | 936.2 / 937.0 tok/s | **954.2 tok/s** | `+1.9%` |
+| `speedbench load` total at `16` streams, `--turbo` (`b3254c3`) | 83.0 tok/s | **88.3 tok/s** | `+6.4%` |
+| Needle retrieval, `--turbo` (`5` needles at `31.9K` / `126.9K`, `23f770d`) | not reported | **5/5 / 5/5** | |
+| Copy task, `1` stream (two runs) | 105.2 / 105.8 tok/s | **103.2 / 108.2 tok/s** | |
+| Copy task, `2` streams | 85.7 / 83.2 tok/s | **85.7 / 85.9 tok/s** | |
+| Copy task, `4` streams | 80.5 / 76.5 tok/s | **79.9 / 80.4 tok/s** | |
+| Same-boot repeat of `quick` (`T=0`), identical outputs | 30/30 | **30/30** (all three builds) | |
+| `quick` outputs identical to `af23458` (no wide-copy bets) | | **30/30** | |
+| Follow-up workload, requests completed (`28`) | 28/28 | **28/28** | |
 | Long stream with bursts of short requests | PASS | **PASS** | |
+
+- **RealMark, default mode.** The gain comes from adaptive wide-copy bets. `af23458`, the same build without them,
+  scored `952.9` points at `34.2 tok/s` in `484.4 s`, and `b3254c3` `950.8` / `34.1` / `485.7 s`. A paired run on the
+  feature branch before integration gave `943.3` / `33.8 tok/s` / `490.5 s` without and `990.1` / `35.8 tok/s` /
+  `462.1 s` with them. One run per build.
+- **Earlier builds of `v1.6.0`.** `speedbench quick` medians: `af23458` `35.43` (`--turbo` `45.56`), `b3254c3`
+  `34.90–35.05` over three runs (`--turbo` `44.73`). Cold prefill at `32K`: `941.0` and `936.9 tok/s`.
 
 `speedbench load`, default mode, `60 s` per level (no request failed in either build):
 
 | Streams | `v1.5.2` total | **`v1.6.0` total** | Diff | `v1.5.2` first token | **`v1.6.0` first token** | Diff |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 32.7 tok/s | **32.5 tok/s** | `-0.6%` | 0.48 s | **0.48 s** | `+0%` |
-| 2 | 38.7 tok/s | **37.9 tok/s** | `-2.0%` | 1.18 s | **1.20 s** | `+2%` |
-| 4 | 53.4 tok/s | **51.9 tok/s** | `-2.8%` | 1.32 s | **1.41 s** | `+7%` |
-| 8 | 68.4 tok/s | **66.7 tok/s** | `-2.6%` | 2.34 s | **2.40 s** | `+2%` |
-| 16 | 72.6 tok/s | **72.1 tok/s** | `-0.7%` | 3.77 s | **6.11 s** | see below |
+| 1 | 32.7 tok/s | **32.5 tok/s** | `-0.4%` | 0.48 s | **0.48 s** | `+0%` |
+| 2 | 38.7 tok/s | **38.8 tok/s** | `+0.3%` | 1.18 s | **1.24 s** | `+5%` |
+| 4 | 53.4 tok/s | **52.9 tok/s** | `-1.0%` | 1.32 s | **1.20 s** | `-9%` |
+| 8 | 68.4 tok/s | **67.5 tok/s** | `-1.4%` | 2.34 s | **2.36 s** | `+1%` |
+| 16 | 72.6 tok/s | **74.1 tok/s** | `+2.0%` | 3.77 s | **3.40 s** | `-10%` |
 
-The throughput differences are within the spread of single load runs of one build. The `C=16` first-token median is
-a property of the metric on this workload, not a change in the engine: in both versions the per-request first-token
-times fall into two clusters, about `3.3 s` and `8.8 s`. With `26` requests completed in the `60 s` window instead of
-`27–28`, the `v1.6.0` median lands between the clusters.
+The differences are within the spread of single load runs of one build. The median first token at `16` streams moves
+between runs for a reason of its own: in every version the per-request first-token times fall into two clusters,
+about `3.3 s` and `8.8 s`, and the median lands in one cluster or between them depending on how many requests complete
+in the `60 s` window. The release build completed `28` and measured `3.40 s`; `b3254c3` completed `26` and measured
+`6.11 s`. This is a property of the metric on this workload, not a change in the engine.
 
-Cold prefill at the DSA thresholds (default mode, one cold prompt each):
+Cold prefill at the DSA thresholds (default mode, `b3254c3`, one cold prompt each):
 
 | Prompt tokens | `13.8K` | `18K` | `53.9K` | `57.9K` |
 |---|---:|---:|---:|---:|
 | Build equivalent to `v1.5.2` | 898.5 tok/s | 897.0 tok/s | 901.0 tok/s | 899.0 tok/s |
-| **`v1.6.0`** | **927.1 tok/s** | **934.6 tok/s** | **920.1 tok/s** | **916.7 tok/s** |
+| **`v1.6.0`** (`b3254c3`) | **927.1 tok/s** | **934.6 tok/s** | **920.1 tok/s** | **916.7 tok/s** |
 | Diff | `+3.2%` | `+4.2%` | `+2.1%` | `+2.0%` |
 
-`speedbench quick` per category (median tok/s; `30` prompts + `2` sentinels, `160` tok, thinking on, `T=0`). The
-`v1.5.2` default column is its archived second boot (`35.01` overall).
+`speedbench quick` per category (median tok/s; `30` prompts + `2` sentinels, `160` tok, thinking on, `T=0`; release
+build). The `v1.5.2` default column is its archived second boot (`35.01` overall).
 
 | Category | Prompts | `v1.5.2` | **`v1.6.0`** | Diff | `v1.5.2 --turbo` | **`v1.6.0 --turbo`** | Diff |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Prose | 8 | 33.27 | **33.62** | `+1.1%` | 40.45 | **43.36** | `+7.2%` |
-| Code | 6 | 36.36 | **36.30** | `-0.2%` | 47.00 | **46.63** | `-0.8%` |
-| Structured | 4 | 44.17 | **43.31** | `-1.9%` | 47.58 | **52.20** | `+9.7%` |
-| Agentic | 4 | 38.00 | **37.60** | `-1.1%` | 48.51 | **46.99** | `-3.1%` |
-| Multilingual | 4 | 34.48 | **34.14** | `-1.0%` | 39.24 | **38.86** | `-1.0%` |
-| Long context | 4 | 32.04 | **32.02** | `-0.1%` | 40.46 | **39.86** | `-1.5%` |
-| **Overall** | **30** | **35.01** | **34.91** | **`-0.3%`** | **43.58** | **44.73** | **`+2.6%`** |
+| Prose | 8 | 33.27 | **33.89** | `+1.9%` | 40.45 | **43.39** | `+7.3%` |
+| Code | 6 | 36.36 | **36.41** | `+0.1%` | 47.00 | **46.82** | `-0.4%` |
+| Structured | 4 | 44.17 | **44.02** | `-0.3%` | 47.58 | **52.19** | `+9.7%` |
+| Agentic | 4 | 38.00 | **38.45** | `+1.2%` | 48.51 | **46.30** | `-4.6%` |
+| Multilingual | 4 | 34.48 | **34.99** | `+1.5%` | 39.24 | **39.54** | `+0.8%` |
+| Long context | 4 | 32.04 | **31.96** | `-0.2%` | 40.46 | **40.77** | `+0.8%` |
+| **Overall** | **30** | **35.01** | **35.16** | **`+0.4%`** | **43.58** | **45.70** | **`+4.9%`** |
 
-- First token, median (all / long context): default `497.4 / 634.5 ms`, `--turbo` `491.3 / 641.3 ms`. Quality guard
+- First token, median (all / long context): default `486.5 / 635.8 ms`, `--turbo` `498.7 / 633.4 ms`. Quality guard
   `30/30` and `2/2` identical-text sentinels in both modes.
-- **Default mode.** This table is the archived candidate run. Tokens per step are the same as in `v1.5.2` (`2.72`),
-  and the median step is `78.58 ms` against `78.21` in the archived `v1.5.2` file. The three candidate runs in one
-  boot gave `35.05`, `34.90` and `34.91 tok/s`; the release build gave `35.43 tok/s` at a `77.8 ms` median step.
-  Whether `v1.6.0` default outputs equal `v1.5.2`'s was not checked in this pass.
-- **`--turbo`.** The median step fell from `61.61` to `59.69 ms` and tokens per step from `2.698` to `2.672`, as
+- **Default mode.** Tokens per step are the same as in `v1.5.2` (`2.72`), and the median step is `78.26 ms` against
+  `78.21` in the archived `v1.5.2` file. Two more release-build runs in the same boot gave `35.29` and `35.44 tok/s`.
+  Whether `v1.6.0` default outputs equal `v1.5.2`'s was not checked.
+- **`--turbo`.** The median step fell from `61.61` to `58.30 ms` and tokens per step from `2.698` to `2.672`, as
   expected when draft rows read fewer experts and are accepted slightly less often. Single `--turbo` `quick` runs
-  vary by about `±3%`, so the category differences are one run each; the release build gave `45.56 tok/s` overall.
+  vary by about `±3%`, so the category differences are one run each.
 
 `--turbo` draft-row expert pruning, RealMark lane 1, special-token guard on (one run per row unless noted):
 
@@ -146,9 +167,9 @@ Cold prefill at the DSA thresholds (default mode, one cold prompt each):
 | Fixed `75%` (two runs) | 979.6 / 978.7 | 468.2 / 468.8 s | 30/30 |
 | Fixed `70%` | 981.7 | 467.0 s | 30/30 |
 | Fixed `60%` | 982.0 | 466.8 s | 30/30 |
-| **Adaptive** (`v1.6.0` default) | **993.5** (candidate: 992.1; release build: 985.3) | **460.2 s** (460.9 s; 464.9 s) | **30/30** |
+| **Adaptive** (`v1.6.0` default) | **993.5** (`b3254c3`: 992.1; `af23458`: 985.3) | **460.2 s** (460.9 s; 464.9 s) | **30/30** |
 
-Image input (default mode, `v1.6.0` candidate, `vision.kimi` on rank 0):
+Image input (default mode, `vision.kimi` on rank 0; first measured on `b3254c3`):
 
 | Check | Result |
 |---|---|
@@ -159,19 +180,20 @@ Image input (default mode, `v1.6.0` candidate, `vision.kimi` on rank 0):
 | Four image requests at once | `8.9 s` in total (`11.2 s` while an image request held the whole engine) |
 | Response time | `1.3–1.7 s` for small images; `5.4–5.6 s` for `1920x1080` (`2,729` prompt tokens) |
 
-- **Release build.** The image probes were repeated on `af23458` with the same results (character reading, two
-  images, the three-turn conversation with `1,024` of `1,070` tokens cached in `1.2 s`, the EXIF JPEG, four
-  concurrent requests in `8.9 s`).
-- **Memory.** Rank 0 had `4,786 MiB` free after boot with the image tower loaded on the release build (`v1.5.2`:
-  `5.8–6.6 GiB`). The candidate, which allocated the tower's working buffers at boot, gave `4,120 MiB` in the release
-  pass and `4,745–5,336 MiB` in other boots, depending on system state. Ranks 1–5 had `6.7–7.1 GiB`.
-- Raw JSON: [`kimi_fast_v160_quick.json`](../results/kimi_fast_v160_quick.json),
+- **Later builds.** `af23458` repeated the probes with the same results (including four concurrent requests in
+  `8.9 s`). The release build repeated character reading, two images, the three-turn conversation (`1,024` of `1,070`
+  tokens cached) and the JPEG, all correct.
+- **Memory.** Rank 0 had `5,030 MiB` free after boot with the image tower loaded on the release build (`af23458`:
+  `4,786 MiB`; `v1.5.2`: `5.8–6.6 GiB`), and ranks 1–5 up to `7,061 MiB`. `b3254c3`, which allocated the tower's
+  working buffers at boot, gave `4,120 MiB` in its release pass and `4,745–5,336 MiB` in other boots, depending on
+  system state.
+- Raw JSON (release build `23f770d` unless noted):
+  [`kimi_fast_v160_quick.json`](../results/kimi_fast_v160_quick.json),
   [`kimi_fast_v160_turbo_quick.json`](../results/kimi_fast_v160_turbo_quick.json),
   [`kimi_fast_v160_load.json`](../results/kimi_fast_v160_load.json),
   [`kimi_fast_v160_longctx.json`](../results/kimi_fast_v160_longctx.json) (cold and cached `32K`),
   [`kimi_fast_v160_turbo_longctx.json`](../results/kimi_fast_v160_turbo_longctx.json) (cold and cached `32K`,
-  `--turbo`), [`kimi_fast_v160_turbo_load.json`](../results/kimi_fast_v160_turbo_load.json); all from the candidate
-  pass.
+  `--turbo`, `b3254c3`), [`kimi_fast_v160_turbo_load.json`](../results/kimi_fast_v160_turbo_load.json) (`b3254c3`).
 
 ## At a glance (`v1.5.2`)
 

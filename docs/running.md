@@ -319,6 +319,7 @@ The other switches that `v1.6.0` turns on by default:
 | `KIMI_PREFILL_DSA_THRESH` | Sharded prefill selects DSA keys in two stages from `8,192` tokens (was `16,384`) and prunes pages by score bounds only above `32,768` keys (was `8,192`). The selection is exact either way; cold prefill is `2.0–4.2%` faster at `14K–58K` tokens | [internals.md](internals.md#prefill-dsa-thresholds) |
 | `KIMI_MLA_MIRROR_COMPACT` | Two-tier local MLA mirror up to `32,768` tokens | [section 8](#8-memory-rules-on-gb10) |
 | `KIMI_VISION` | Image input, active only with `vision.kimi` | [section 8](#image-input) |
+| `KIMI_WIDE_COPY_ADAPTIVE` | When the output copies earlier text, the engine bets on one wide verify step of up to `64` rows. It now sizes that bet per sequence (`24` to `64` rows, the exact legal width, or no bet) to maximise expected accepted tokens per millisecond, from the sequence's recent kept lengths and a step-cost table by row count and context band; after eight narrow steps it tries a full-width bet again. Lossless; `-DKIMI_WIDE_COPY_FIXED_CAP=32` or `64` fixes the cap. RealMark lane 1 (default mode) `952.9 → 979.1` points against the same build without it | [internals.md](internals.md#adaptive-wide-copy-bets) |
 | `KIMI_TURBO_DECODE_DYNK`, `KIMI_TURBO_EDV_SPECIAL_GUARD` | `--turbo` only: adaptive expert pruning on draft rows, full experts at control tokens | [section 6](#--turbo) |
 
 ### Helper scripts
@@ -480,10 +481,12 @@ These changes can affect an existing setup:
   are not read ([section 7](#7-optional-nvme-prompt-cache)).
 - **Memory:** the local MLA mirror reserves `270 MiB` per rank at boot instead of `432 MiB`, and allocates up to
   `864 MiB` more on demand above `16,384` tokens. With `vision.kimi`, rank 0 holds `853 MiB` of image-tower weights
-  plus up to about `450 MiB` of working buffers while images are served; we measured `4,786 MiB` free on rank 0
+  plus up to about `450 MiB` of working buffers while images are served; we measured `5,030 MiB` free on rank 0
   after boot ([section 8](#8-memory-rules-on-gb10)).
 - **Serving:** the partial-tip cache, replicated head-page reclaim and cold-prefix coalescing are on
   ([section 3](#release-build-settings)). A follow-up turn can now hit the cache inside a partly filled page.
+- **Wide-copy bets:** wide verify steps on copied text are sized per sequence (lossless). The decision-policy
+  revision is now `222`; the NVMe keys do not depend on it.
 - **`--turbo`:** draft rows prune experts adaptively, and the library needs the tokenizer's control-token IDs at init
   (`kimi-serve` passes them).
 
@@ -624,10 +627,9 @@ The release results and method are in [benchmarks.md](benchmarks.md). The archiv
 | DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + per-sequence Top-2 margin IRLS | same + EDV-aware verify horizon |
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
 | Attention in prefill and decode | exact kernels | MLA on BF16 tensor cores; DSA scoring on tensor cores up to `65,536` local keys per rank |
-| `speedbench quick` (6× Spark, `v1.6.0`) | `35.43` tok/s, TTFT `497.4 ms` | `45.56` tok/s, TTFT `491.3 ms` |
+| `speedbench quick` (6× Spark, `v1.6.0`) | `35.16` tok/s, TTFT `486.5 ms` | `45.70` tok/s, TTFT `498.7 ms` |
 
-The `speedbench quick` medians come from the `v1.6.0` release build and the first-token times from the archived
-release-candidate runs ([benchmarks.md](benchmarks.md#v160-results)).
+The `speedbench quick` figures come from the `v1.6.0` release build ([benchmarks.md](benchmarks.md#v160-results)).
 
 ### Default mode
 
@@ -743,7 +745,7 @@ settings are clamped by the engine's unified-RAM guard.
 
 **Image tower (rank 0).** With `vision.kimi` next to the rank-0 pack, rank 0 holds the image tower's weights
 (`853 MiB`). Its working buffers (about `450 MiB`) are allocated on the first image request and freed after `120 s`
-without one, and `kimi-serve` holds at most `512 MiB` of decoded images. We measured `4,786 MiB` free on rank 0
+without one, and `kimi-serve` holds at most `512 MiB` of decoded images. We measured `5,030 MiB` free on rank 0
 after boot with the tower loaded (ranks 1–5: `6.7–7.1 GiB`); the free memory at boot varies by a few hundred MiB with
 the system state. If rank 0's
 memory plan cannot fit the tower and the KV floor, boot logs `[vision] refused` and the server stays text-only.

@@ -1,6 +1,6 @@
 # kimi-fast ⚡
 
-**Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks at 35.4 tokens per second (45.6 tok/s with `--turbo`), now with image input.**
+**Run Kimi-K3.1-Pro, a 2.8-trillion-parameter model, on six NVIDIA DGX Sparks at 35.2 tokens per second (45.7 tok/s with `--turbo`), now with image input.**
 
 `kimi-fast` is an inference engine written from scratch for one model on one setup:
 [Kimi-K3.1-Pro (`exlr8-k1p5`)](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) with a public DSpark
@@ -17,10 +17,12 @@ OpenAI API.
 
 ## ✨ What you get
 
-- **35.4 tok/s** lossless on a single stream with thinking on (**45.6 tok/s** with `--turbo`), first token in
+- **35.2 tok/s** lossless on a single stream with thinking on (**45.7 tok/s** with `--turbo`), first token in
   about **0.5 s**
-- **72.1 tok/s** in total when 16 requests run at once (**88.3 tok/s** with `--turbo`)
-- Prompts are read at about **941 tok/s** (32K tokens)
+- **979 points** on a long-context agentic RealMark lane in the lossless mode (`v1.5.2`: 948) and 3.9% less wall
+  time, from wide verify steps on copied text that are now sized per sequence
+- **74.1 tok/s** in total when 16 requests run at once
+- Prompts are read at about **937 tok/s** (32K tokens)
 - **1M tokens** of context per request (`2M` shared BF16 KV pool)
 - OpenAI-compatible API with streaming, reasoning and tool calls
 - **Image input**: PNG and JPEG in chat messages, read by the model's own vision encoder (see "Image input" below)
@@ -35,15 +37,16 @@ OpenAI API.
 |---|---|---|
 | **What it does** | Runs the model as is | Stores part of the weights in 4 and 6 bits, skips minor experts on draft tokens (adaptively since `v1.6.0`), uses BF16 wire for MoE all-reduce, runs attention on tensor cores and the prompt's KDA layers in FP16 |
 | **Output** | Unchanged | Can differ from the default mode |
-| **Speed, one stream** | 35.4 tok/s | 45.6 tok/s |
+| **Speed, one stream** | 35.2 tok/s | 45.7 tok/s |
 
 **Default** is lossless. The full model checks every draft token, and the compressed weights decode to exactly the
 same bytes. The precision the engine runs at is written down in the [precision contract](docs/quality.md).
 
 **`--turbo`** is opt-in and lossy. On `v1.6.0` it passed the 30-question `speedbench` quality guard (`30/30`),
-scored `985–992` points in two runs of a long-context agentic [RealMark](docs/realmark.md) lane at `41.7–41.9 tok/s`
-(default mode: `952.9` at `34.2 tok/s`), and found `5/5` needles at both `32K` and `127K` tokens of context. That is
-not a full benchmark suite, so try it on your own tasks before you rely on it.
+scored `991.5` points on the long-context agentic [RealMark](docs/realmark.md) lane 1 at `42.1 tok/s` in `461.3 s`
+(`16/16` tasks) on release build `23f770d` (default mode: `979.1` at `36.3 tok/s`), and found `5/5` needles at both
+`31.9K` and `126.9K` tokens of context on the same build. That is not a full benchmark suite, so try it on your own
+tasks before you rely on it.
 
 ## 📊 Numbers
 
@@ -53,13 +56,12 @@ Measured on 6× DGX Spark with [`knapcio/speedbench`](https://github.com/knapcio
 
 ### One stream
 
-Median tok/s over 30 prompts, thinking on, 160 tokens each. First token: median of the archived run of the
-release candidate.
+Median tok/s over 30 prompts, thinking on, 160 tokens each, with the quality guard.
 
 | | **all** | first token |
 |---|---:|---:|
-| **Default** | **35.43** | 0.50 s |
-| **`--turbo`** *(lossy)* | **45.56** | 0.49 s |
+| **Default** | **35.16** | 0.49 s |
+| **`--turbo`** *(lossy)* | **45.70** | 0.50 s |
 
 ### Many streams
 
@@ -68,24 +70,25 @@ across all streams, and the median time to the first token.
 
 | streams | 1 | 2 | 4 | 8 | 16 |
 |---|---:|---:|---:|---:|---:|
-| **Total tok/s** | 32.5 | 37.9 | 51.9 | 66.7 | 72.1 |
-| **First token** | 0.48 s | 1.20 s | 1.41 s | 2.40 s | 6.11 s ¹ |
+| **Total tok/s** | 32.5 | 38.8 | 52.9 | 67.5 | 74.1 |
+| **First token** | 0.48 s | 1.24 s | 1.20 s | 2.36 s | 3.40 s ¹ |
 
 ¹ At 16 streams the first-token times fall into two clusters, about 3.3 s and 8.8 s, in this and the previous
-release; the median lands in one or between them depending on how many requests finish in the 60 s window (`v1.5.2`
-measured 3.77 s). With `--turbo` the total at 16 streams is 88.3 tok/s.
+release; the median lands in one or between them depending on how many requests finish in the 60 s window (an
+earlier `v1.6.0` build measured 6.11 s). With `--turbo` the total at 16 streams is 88.3 tok/s (release candidate).
 
 ### Long prompts
 
-Default mode, one stream. A step is one check of the draft tree by the full model; it produces several tokens.
+Default mode, one stream, measured on the release candidate `b3254c3`. A step is one check of the draft tree by the
+full model; it produces several tokens.
 
 | context | 2.3K | 6.5K | 16K | 32K | 64K | 128K |
 |---|---:|---:|---:|---:|---:|---:|
 | **Step time** | 78.7 ms | 80.4 ms | 83.7 ms | 81.8 ms | 86.6 ms | 87.1 ms |
 
 The step at 32K is shorter than at 16K because the local MLA mirror now covers it. A cold 32K-token prompt is read at
-941.0 tok/s. On RealMark lane 1 (16 multi-turn tool-call tasks at about 105K tokens of context) the default mode scores
-952.9 points and decodes at 34.2 tok/s.
+936.7 tok/s. On RealMark lane 1 (16 multi-turn tool-call tasks at about 105K tokens of context) the default mode scores
+979.1 points (`v1.5.2`: 948.2), decodes at 36.3 tok/s and finishes in 468.5 s (`v1.5.2`: 487.3 s).
 
 ## 🚀 Quick start
 

@@ -358,7 +358,7 @@ IDs at startup, so `--turbo` needs those IDs at init (`kimi_fast_init_edv_specia
 
 RealMark lane 1 in `--turbo`, guard on: off `972.9` points (`472.2 s`); fixed `80 / 75 / 70 / 60%`
 `971.4 / 979.6 / 981.7 / 982.0`; adaptive `993.5` (`460.2 s`), `992.1` (`460.9 s`) on the release candidate and
-`985.3` (`464.9 s`) on the release build. Quality
+`985.3` (`464.9 s`) on `af23458`. Quality
 check `30/30` at every setting. Full table: [benchmarks.md](benchmarks.md#v160-results).
 
 ---
@@ -409,7 +409,38 @@ The C batch API supports up to 64 target rows per step.
   `make EXTRA_CXXFLAGS=-DKIMI_BATCH_SAM_DRAFT=0` restores DSpark-only batched rows and the rebuilt `C=1` session
   (speed A/B only; the builds differ in StartupDigest `opt_flags` bit 10 and do not boot together).
 - The frontend loads `kimi_fast_batch_step_wide` when available. C callers using it supply a 48-token tail per result
-  in addition to the 16 inline tokens.
+  in addition to the 16 inline tokens. Since `v1.6.0` it uses `kimi_fast_batch_step_wide_stops`, which also takes the
+  request's stop token IDs, so a wide step commits nothing past a stop (`v1.5.2` and earlier could commit KV and KDA
+  state past a stop token inside a wide step).
+
+### Adaptive wide-copy bets
+
+**What a bet is.** When the output copies earlier text, the engine can verify a long stretch of the copy in one wide
+step of up to `64` rows. That step is a bet: if the model leaves the copy early, the rows after that point were
+computed for nothing. `v1.5.2` always bet the full legal width (limited by the page, the context and `max_tokens`),
+but above about `20K` tokens of context such bets rarely keep more than about `31` tokens.
+
+**The policy** (`KIMI_WIDE_COPY_ADAPTIVE`, default on since `v1.6.0`, `spec_boost_v7/wide_copy_policy.hpp`). For each
+sequence the engine estimates how many tokens a bet would keep, from that sequence's recent kept lengths (a survival
+estimate blended with priors for the context band), and prices each candidate width (`24`, `32`, `40`, `48` or `64`
+rows) with a step-cost table by row count and context band (below `2,048`, below `20,480`, and above). It places the
+bet, or the normal narrow verify step, that maximises expected accepted tokens per millisecond. A copy that has been
+fully accepted keeps the exact legal width, and after eight narrow steps a full-width bet is tried again so the
+estimate can recover.
+
+- **Lossless.** Only the number of rows verified changes; every committed token is the one the full model chooses.
+  `speedbench quick` outputs were identical (`30/30`) to the same build without the policy.
+- **Override.** `-DKIMI_WIDE_COPY_FIXED_CAP=32` or `64` bets the available width up to that cap (A/B builds);
+  `-DKIMI_WIDE_COPY_ADAPTIVE=0` restores the full-width bet.
+- **Agreement.** Every rank must choose the same bet, so the policy adds `104` to the scheduler decision-policy
+  revision (`108` / `112` with a fixed cap of `32` / `64`) and puts the policy and a hash of its tables in
+  StartupDigest `sam_bypass` ([v151-switches.md](v151-switches.md)). The NVMe fingerprint does not change.
+- **Counters.** `/metrics` exports `kimi_fast:wide_copy_bets_total{rows="..."}` and
+  `kimi_fast:wide_copy_kept_tokens_total{rows="..."}` by bet size (`kimi_fast_wide_copy_histogram`).
+- **Measured.** RealMark lane 1, default mode: `979.1` points, `36.3 tok/s`, `468.5 s` on the release build, against
+  `952.9` / `34.2` / `484.4 s` on the same build without the policy (`af23458`) and `948.2` / `34.3` / `487.3 s` on
+  `v1.5.2`. The copy task was unchanged (`103.2` / `108.2 tok/s` at one stream). The policy was found by replaying
+  recorded step logs.
 
 ### Testing it on GB10
 
@@ -846,7 +877,8 @@ old thresholds is Neon's.
   now never prune. This defect was in `v1.5.2` and earlier.
 - **Measured** (one cold prompt each, `v1.6.0` against a build equivalent to `v1.5.2`, same harness):
   `13.8K / 18K / 53.9K / 57.9K` tokens `927.1 / 934.6 / 920.1 / 916.7` against `898.5 / 897.0 / 901.0 / 899.0 tok/s`;
-  `32K` `941.0` on the release build (`936.9` on the candidate) against `917.2 tok/s` (`v1.5.2` release run).
+  `32K` `936.7` on the release build (`941.0` on `af23458`, `936.9` on `b3254c3`) against `917.2 tok/s` (`v1.5.2`
+  release run).
 - **Tests.** `test_prefill_v7` test `26` checks the dispatch on one GPU; `-DKIMI_PREFILL_DSA_THRESH_CHECK=1` builds a
   check mode. `-DKIMI_PREFILL_DSA_THRESH=0` restores the `v1.5.2` thresholds.
 
@@ -959,7 +991,7 @@ Measured on the same process before and after the pool ran out: `63.5 → 59.2 t
   whenever a counter changes. `sharded head pages` counts head pages that had to be sharded for lack of replicated
   pages, including pages restored from the NVMe cache.
 - Scheduler decision-policy revision `18` (`19` with the wide-copy gate off), `118` / `119` with any of the serving
-  switches on (the default since `v1.6.0`). `sched_v7/test_repl_head_sched_host.cpp`
+  switches on, and `222` / `223` in the `v1.6.0` default build, where adaptive wide-copy bets add `104`. `sched_v7/test_repl_head_sched_host.cpp`
   runs the scheduler in metadata-only mode on the host: short requests, eviction order against a reference scan, and
   rank-identical results after a mixed load.
 
@@ -1003,7 +1035,7 @@ kernels and the injection primitive are by Neon.
   request and freed after `120 s` without one (`KIMI_VISION_WORKSPACE_IDLE_SECONDS`). If the allocation fails, the
   request gets `503`.
 - If rank 0's plan cannot fit the tower and the KV floor, boot logs `[vision] refused` and the engine stays text-only.
-- Measured: rank 0 had `4,786 MiB` free after boot with the tower loaded on the release build (`v1.5.2`:
+- Measured: rank 0 had `5,030 MiB` free after boot with the tower loaded on the release build (`v1.5.2`:
   `5.8–6.6 GiB`); the candidate, which allocated the working buffers at boot, gave `4,120–5,336 MiB`. The other ranks
   are unchanged by image input.
 

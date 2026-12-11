@@ -134,10 +134,10 @@ approximate rows, so `--turbo` output can differ from the default mode.
 
 | Check | Result |
 |---|---|
-| `speedbench` quality guard (`30` arithmetic, fact, format, code and multilingual questions) | `30/30` on the release candidate and on the release build |
+| `speedbench` quality guard (`30` arithmetic, fact, format, code and multilingual questions) | `30/30` on all three measured builds, including the release build `23f770d` |
 | `2` identical-text sentinels of `speedbench quick` | `2/2` |
-| RealMark lane 1 (`16` multi-turn tool-call tasks at about `105K` context) | `16/16` tasks, `985.3–992.1` points over two runs (default mode: `952.9`) |
-| Needle retrieval (`5` needles at `31.9K` and `126.9K` tokens of context) | `5/5` and `5/5` |
+| RealMark lane 1 (`16` multi-turn tool-call tasks at about `105K` context) | `16/16` tasks, `985.3–992.1` points over two runs on `af23458` and `b3254c3` (default mode on the release build: `979.1`) |
+| Needle retrieval (`5` needles at `31.9K` and `126.9K` tokens of context, `b3254c3`) | `5/5` and `5/5` |
 
 **The special-token guard.** Some tokens switch the model's output mode, for example the marker that ends the
 thinking block. The rows that read such a control token, and their direct children, decide what comes right after
