@@ -26,6 +26,7 @@ sched_v7/extra_cxxflags.stamp
 sched_v7/test_prefill_pick_host
 sched_v7/test_prefill_plan_host
 sched_v7/test_onepass_sched_host
+sched_v7/test_dynk_tip_cpu
 spec_boost_v7/test_spec_boost_v7
 spec_boost_v7/test_wave_l2_host
 spec_boost_v7/test_spec_horizon_host

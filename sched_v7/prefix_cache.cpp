@@ -329,15 +329,16 @@ static bool can_copy_tip(const SchedEngine* eng, const PartialTip& tip, uint32_t
 }
 
 // Match only complete tips along the verified chain and leave a prompt token for logits.
-// A KV-only block below a matched tip need not have its own KDA checkpoint.
-static PartialTip* match_tip(SchedEngine* eng, const uint32_t* tokens, uint32_t len, uint32_t aligned,
-                             bool& transfer) {
+// A KV-only block below a matched tip need not have its own KDA checkpoint. A tip must end before `limit`
+// (at most `len`: the request's prefix-cache limit, see prefill_dynk::cache_limit).
+static PartialTip* match_tip(SchedEngine* eng, const uint32_t* tokens, uint32_t len, uint32_t limit,
+                             uint32_t aligned, bool& transfer) {
     const auto& chain = eng->prefix_cache.match_scratch;
     PartialTip* best = nullptr;
     uint32_t longest = aligned;
     for (auto& tip : eng->prefix_cache.tips) {
         const uint32_t end = tip.blocks * SCHED_PAGE_TOKENS + tip.length;
-        if (!tip_ready(eng, tip) || end <= longest || end >= len || tip.blocks > chain.size()) continue;
+        if (!tip_ready(eng, tip) || end <= longest || end >= limit || tip.blocks > chain.size()) continue;
         if (tip.parent != (tip.blocks ? chain[tip.blocks - 1u]->node_id : 0ull)) continue;
         if (std::memcmp(tip.tokens, tokens + end - tip.length, tip.length * sizeof(*tokens))) continue;
         const bool copy = can_copy_tip(eng, tip, len);
@@ -424,7 +425,10 @@ SchedPrefixMatch prefix_cache_lookup_and_pin(
 
 #if KIMI_PARTIAL_TIP_CACHE
     bool transfer = false;
-    auto* partial = match_tip(eng, prompt_tokens, prompt_len, uint32_t(deepest_kda_idx + 1) * SCHED_PAGE_TOKENS, transfer);
+    // Like the full blocks above, a partial tip stays within the request's prefix-cache limit.
+    const uint32_t tip_limit = std::min(prompt_len, prefill_dynk::cache_limit(eng->dynk_prefill, prompt_len));
+    auto* partial = match_tip(eng, prompt_tokens, prompt_len, tip_limit,
+                              uint32_t(deepest_kda_idx + 1) * SCHED_PAGE_TOKENS, transfer);
     uint32_t private_page = SCHED_INVALID_SLOT;
     if (partial && !transfer) {
         private_page = (partial->page & SCHED_PAGE_REPL_BIT) ? alloc_seq_page(eng->kv_pool, seq, partial->blocks)
@@ -1237,7 +1241,7 @@ uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32
     }
     const uint32_t aligned = *full_blocks * SCHED_PAGE_TOKENS;
     bool transfer = false;
-    const auto* tip = match_tip(eng, tokens, len, aligned, transfer);
+    const auto* tip = match_tip(eng, tokens, len, len, aligned, transfer);
     return tip ? tip->blocks * SCHED_PAGE_TOKENS + tip->length : aligned;
 }
 

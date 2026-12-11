@@ -114,6 +114,15 @@ test_kv_admission_cpu: test_repl_head_sched_host.cpp seq_pool.cpp prefix_cache.c
 	    -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@
 
 test_host: test_kv_admission_cpu
+
+# The partial-tip prefix-cache limit under --turbo dynamic experts, on the same stubs with KIMI_TURBO_PREFILL_DYNK=1.
+test_dynk_tip_cpu: test_onepass_sched_host.cpp seq_pool.cpp prefix_cache.cpp batch_sched.cpp prefill_plan.h \
+                   ../include/kimi_prefill_dynk.h test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h \
+                   cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
+	$(HOST_CXX) $(filter-out -DKIMI_TURBO_PREFILL_DYNK%,$(HOST_CXXFLAGS)) -DKIMI_TURBO_PREFILL_DYNK=1 \
+	    -I../spec_boost_v7/host_stubs -D__host__= -D__device__= -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@
+
+test_host: test_dynk_tip_cpu
 endif
 
 test_host: test_prefill_pick_host test_prefill_plan_host test_prefill_plan_near_tail_host
@@ -122,10 +131,11 @@ test_host: test_prefill_pick_host test_prefill_plan_host test_prefill_plan_near_
 	./test_prefill_plan_near_tail_host
 ifeq ($(HOST_STUBS),1)
 	./test_kv_admission_cpu --kv-admission
+	./test_dynk_tip_cpu --dynk-tip
 endif
 
 
 clean:
 	rm -f $(OBJS) libkimi_sched_v7.a test_sched_v7 test_prefill_pick_host test_prefill_plan_host \
 	      test_prefill_plan_near_tail_host test_onepass_sched_host test_onepass_sched_near_tail_host \
-	      test_repl_head_sched_host test_kv_admission_cpu $(FLAGS_STAMP)
+	      test_repl_head_sched_host test_kv_admission_cpu test_dynk_tip_cpu $(FLAGS_STAMP)

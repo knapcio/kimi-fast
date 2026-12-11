@@ -9,9 +9,11 @@
 #include "prefill_plan.h"
 #include "sched_v7.h"
 #include "sched_internal.h"
+#include "../include/kimi_prefill_dynk.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -647,11 +649,49 @@ void test_long_tip_destination() {
     }
 }
 
+#if KIMI_TURBO_PREFILL_DYNK
+// --turbo dynamic experts: a partial tip, like a full block, is matched only below the request's prefix-cache limit
+// (prefill_dynk::cache_limit, prompt length - 256). The tip is published before the limit is switched on, since a
+// --turbo engine publishes no tip past its own prompt's limit.
+void test_dynk_tip_limit() {
+    auto e = make_engine(16);
+    CHECK(e);
+    if (!e) return;
+    const auto tokens = make_prompt(800, 919);
+    uint32_t sid = SCHED_INVALID_SEQ;
+    SchedPrefixMatch pm{};
+    CHECK(sched_v7_seq_create(e.get(), tokens.data(), 511, 16, 1, 1, &sid, &pm) == SCHED_OK);
+    CHECK(chunk_step(e.get(), sid, 0, 256) && chunk_step(e.get(), sid, 256, 255));
+    CHECK(sched_v7_seq_release_with_tip(e.get(), sid, nullptr) == SCHED_OK);
+    sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    sched_v7_enable_dynk_prefill(e.get());
+    // Limit 444: the 511-token tip is past it, only the checkpointed first block is a hit. Limit 544: the tip is in.
+    for (const auto& [len, hit] : {std::pair<uint32_t, uint32_t>{700u, 256u}, {800u, 511u}}) {
+        CHECK(sched_v7_seq_create(e.get(), tokens.data(), len, 16, 1, 1, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == hit);
+        CHECK(sched_v7_seq_release(e.get(), sid, nullptr) == SCHED_OK);
+        sched_v7_reclaim_retired_slots(e.get(), sched_v7_current_epoch(e.get()));
+    }
+}
+#endif
+
 #endif
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // --dynk-tip: only the --turbo dynamic-experts tip limit (sched_v7/Makefile test_dynk_tip_cpu, host stubs).
+    if (argc == 2 && std::strcmp(argv[1], "--dynk-tip") == 0) {
+#if KIMI_PARTIAL_TIP_CACHE && KIMI_TURBO_PREFILL_DYNK
+        test_dynk_tip_limit();
+        if (g_failures) return 1;
+        std::printf("test_onepass_sched_host --dynk-tip: passed\n");
+#else
+        std::printf("test_onepass_sched_host --dynk-tip: not built (KIMI_PARTIAL_TIP_CACHE and KIMI_TURBO_PREFILL_DYNK)\n");
+#endif
+        return 0;
+    }
+    if (argc != 1) return 2;
 #if KIMI_PREFILL_SUPERCHUNK
     test_reservation_failure();
     test_staged_interval();
@@ -672,6 +712,9 @@ int main() {
     test_tip_registration_collision();
     test_long_tip_destination();
     test_concurrent_tip_crossing();
+#if KIMI_TURBO_PREFILL_DYNK
+    test_dynk_tip_limit();
+#endif
 #endif
     test_concurrent_near_tail();
     test_near_tail_slot_budget();
