@@ -536,7 +536,8 @@ struct PrefillV7RunArgs {
 #if KIMI_PREFILL_DSA_THRESH
 // Run a single MLA and dense FFN layer on the single-GPU mesh.
 KimiFastStatus replay_dsa_dispatch(PrefillV7Workspace& ws, const PrefillV7RunArgs& args,
-                                   unsigned rows, unsigned start, kimi_v7::DsaDispatch limits, bool legacy, uint8_t* snapshot);
+                                   unsigned rows, unsigned start, kimi_v7::DsaDispatch limits, bool legacy, uint8_t* snapshot,
+                                   void (*sim_send_barrier)(cudaStream_t, const char*));
 #endif
 #if KIMI_DSA_GLOBAL_THRESHOLD
 // Run stage one in isolation on a packed key shard with a fresh set of collective slots.

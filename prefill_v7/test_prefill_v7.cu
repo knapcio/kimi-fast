@@ -81,6 +81,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -7609,6 +7611,7 @@ int main(int argc, char** argv) {
 #if KIMI_PREFILL_DSA_THRESH
     if (argc == 2 && std::string(argv[1]) == "26") {
         if (setenv("CUDA_MODULE_LOADING", "EAGER", 1) || setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 1)) return 1;
+        std::setvbuf(stdout, nullptr, _IOLBF, 0);
         return test_dsa_dispatch() ? 0 : 1;
     }
 #endif

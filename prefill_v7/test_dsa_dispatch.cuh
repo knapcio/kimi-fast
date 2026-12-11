@@ -2,6 +2,64 @@
 namespace dispatch_test {
 using namespace kimi_prefill_v7;
 constexpr unsigned world = 6;
+struct Case {
+    const char* name = "setup";
+    unsigned rows{}, length{}, rank{};
+    kimi_v7::DsaDispatch policy{};
+    const char* phase = "setup";
+    CommV5SimMesh* mesh{};
+};
+static thread_local Case current;
+
+[[noreturn]] static void fail(const char* step, KimiFastStatus rc, cudaError_t cuda = cudaSuccess, CommV5Status comm = COMM_V5_OK) {
+    const auto& c = current;
+    if (c.mesh) comm = kimi_comm_v5_sim_get_error(c.mesh, c.rank);
+    std::fprintf(stderr, "[26] FAIL case=%s M=%u L=%u rank=%u phase=%s stage/keys/slab=%u/%u/%u "
+                 "step=%s kimi_rc=%d comm_rc=%d cuda=%s\n", c.name, c.rows, c.length, c.rank, c.phase,
+                 c.policy.two_stage, c.policy.prune_keys, c.policy.prune_slab, step, int(rc), int(comm),
+                 cuda == cudaSuccess ? "n/a" : cudaGetErrorString(cuda));
+    std::fflush(stderr);
+    // Peers may still be inside CUDA or waiting for this rank. Avoid concurrent CUDA exit handlers.
+    std::_Exit(EXIT_FAILURE);
+}
+static void check_cuda(cudaError_t status, const char* step) {
+    if (status != cudaSuccess) fail(step, KIMI_FAST_ERR_CUDA, status);
+}
+#define DSA_TEST_CUDA(expr) check_cuda((expr), #expr)
+
+static void check_allocation(bool ok, const char* step) {
+    if (ok) return;
+    const auto error = cudaGetLastError();
+    size_t available{}, total{};
+    if (cudaMemGetInfo(&available, &total) == cudaSuccess)
+        std::fprintf(stderr, "[26] %s failed with %zu of %zu device bytes free\n", step, available, total);
+    fail(step, error == cudaErrorMemoryAllocation ? KIMI_FAST_ERR_OOM : KIMI_FAST_ERR_CUDA, error);
+}
+
+// Complete each producer window on all six simulated ranks before any receiver can occupy the GPU.
+static void finish_sends(cudaStream_t stream, const char* operation) {
+    check_cuda(cudaStreamSynchronize(stream), operation);
+    if (kimi_comm_v5_sim_get_error(current.mesh, current.rank) != COMM_V5_OK)
+        fail(operation, KIMI_FAST_ERR_RDMA);
+    static std::mutex mutex;
+    static std::condition_variable ready;
+    static unsigned arrived{}, generation{};
+    static const char* waiting{};
+    std::unique_lock<std::mutex> lock(mutex);
+    const auto round = generation;
+    if (arrived && std::strcmp(waiting, operation)) {
+        std::fprintf(stderr, "[26] peers reached %s while rank %u reached %s\n", waiting, current.rank, operation);
+        fail(operation, KIMI_FAST_ERR_INVALID_ARG);
+    }
+    waiting = operation;
+    if (++arrived == world) {
+        arrived = 0;
+        ++generation;
+        ready.notify_all();
+    } else {
+        ready.wait(lock, [&] { return generation != round; });
+    }
+}
 __global__ void fill_weights(uint8_t* out, unsigned count, unsigned seed) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
         unsigned h = (i ^ seed) * 0x9e3779b9u;
@@ -14,13 +72,18 @@ struct Storage {
     std::vector<void*> allocations;
     template<class T> T* device(size_t count) {
         T* p{};
-        CHECK_CUDA(cudaMalloc(&p, count * sizeof(T)));
+        DSA_TEST_CUDA(cudaMalloc(&p, count * sizeof(T)));
         allocations.push_back(p);
         return p;
     }
+    template<class T> static std::vector<T> download(const T* p, size_t count) {
+        std::vector<T> data(count);
+        DSA_TEST_CUDA(cudaMemcpy(data.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost));
+        return data;
+    }
     template<class T> T* upload(const std::vector<T>& data) {
         auto* p = device<T>(data.size());
-        CHECK_CUDA(cudaMemcpy(p, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice));
+        DSA_TEST_CUDA(cudaMemcpy(p, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice));
         return p;
     }
     __nv_bfloat16* random(size_t count, unsigned seed) {
@@ -32,8 +95,8 @@ struct Storage {
         weight = device<uint8_t>(size_t(n) * k);
         scale = device<uint8_t>(size_t(n) * k / 32u);
         fill_weights<<<256, 256>>>(weight, n * k, seed);
-        CHECK_CUDA(cudaGetLastError());
-        CHECK_CUDA(cudaMemset(scale, 122, size_t(n) * k / 32u));
+        DSA_TEST_CUDA(cudaGetLastError());
+        DSA_TEST_CUDA(cudaMemset(scale, 122, size_t(n) * k / 32u));
     }
     ~Storage() { for (auto* p : allocations) cudaFree(p); }
 };
@@ -75,6 +138,8 @@ static bool test_overflow_page(unsigned hot, bool sharded) {
         weights[head + 1] = 1;
     }
 
+    current = {sharded ? "sharded 2^80" : "contiguous 2^80", rows, length};
+    std::printf("[26] %s page=%u\n", current.name, hot);
     Storage mem;
     auto* k = mem.upload(keys);
     auto* q = mem.upload(queries);
@@ -91,10 +156,10 @@ static bool test_overflow_page(unsigned hot, bool sharded) {
     };
     ok = ok && run(0);
     if (ok) {
-        const auto exact = t10_d2h(pos, rows * keep);
-        const auto values = t10_d2h(scores, rows * keep);
+        const auto exact = Storage::download(pos, rows * keep);
+        const auto values = Storage::download(scores, rows * keep);
         ok = exact[(rows - 1) * keep] == hot * 256 + 1 && values[(rows - 1) * keep] == 2 &&
-             run(1) && t10_d2h(pos, rows * keep) == exact && t10_d2h(scores, rows * keep) == values;
+             run(1) && Storage::download(pos, rows * keep) == exact && Storage::download(scores, rows * keep) == values;
     }
     sc.free();
     std::printf("[26] 2^80 outlier page=%u sharded=%u %s\n", hot, unsigned(sharded), ok ? "PASS" : "FAIL");
@@ -124,6 +189,13 @@ struct Rank {
     cudaEvent_t begin{}, end{};
     std::vector<uint8_t> reference;
 
+    // A replay must exercise one of the two bulk paths. The engine normally supplies this fallback.
+    static KimiFastStatus unexpected_fallback(void*, uint32_t, const kimi::LoadedLayer&,
+            const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
+            const __nv_bfloat16*, const __nv_bfloat16*, uint32_t, uint32_t, __nv_bfloat16*,
+            uint8_t*, uint8_t*, cudaStream_t) {
+        fail("replay_dsa_dispatch unexpected sharded MLA fallback", KIMI_FAST_ERR_INVALID_ARG);
+    }
     static KimiFastStatus view(void* user, uint32_t, const __nv_bfloat16** mla, uint64_t* ms,
                                const __nv_bfloat16** dsa, uint64_t* ds, cudaStream_t) {
         auto& self = *static_cast<Rank*>(user);
@@ -139,7 +211,8 @@ struct Rank {
         omit_word = self.test_missed_commit && ++self.commit_calls == 2;
 #endif
         store_rows<<<n, 256, 0, st>>>(mla, dsa, self.mla_pages, self.dsa_pages, self.start, self.mem.rank, omit_word);
-        return cudaGetLastError() == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA;
+        DSA_TEST_CUDA(cudaGetLastError());
+        return KIMI_FAST_OK;
     }
     void init(CommV5SimMesh* mesh, unsigned rank, unsigned n, unsigned len) {
         rows = n; length = len; start = len - n;
@@ -154,19 +227,20 @@ struct Rank {
         ws.d_sh_bulk_rank_lps = memory.device<unsigned>(world * table.max_local_pages);
         ws.d_sh_bulk_rank_cnts = memory.device<unsigned>(world);
         args.sharded_bulk_kv = &table;
-        CHECK_CUDA(cudaStreamCreateWithFlags(&args.stream_main, cudaStreamNonBlocking));
-        CHECK_CUDA(cudaStreamCreateWithFlags(&args.stream_side, cudaStreamNonBlocking));
+        args.sharded_mla_fn = unexpected_fallback;
+        DSA_TEST_CUDA(cudaStreamCreateWithFlags(&args.stream_main, cudaStreamNonBlocking));
+        DSA_TEST_CUDA(cudaStreamCreateWithFlags(&args.stream_side, cudaStreamNonBlocking));
         for (auto* e : {&args.ev_split, &args.ev_join, &ws.ev_pp_a, &ws.ev_pp_b, &ws.ev_pp_c})
-            CHECK_CUDA(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
-        CHECK_CUDA(cudaEventCreate(&begin)); CHECK_CUDA(cudaEventCreate(&end));
+            DSA_TEST_CUDA(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+        DSA_TEST_CUDA(cudaEventCreate(&begin)); DSA_TEST_CUDA(cudaEventCreate(&end));
         args.layers = &layer;
         args.num_layers = 1;
         args.weights_v7_repacked = true;
         args.comm_mem = &mem;
         args.opt_dsa_owner_merge = 1;
-        CHECK_CUDA(cudaMallocHost(&ws.h_act_cnts_pinned, dsa_host_count_words * sizeof(unsigned)));
+        DSA_TEST_CUDA(cudaMallocHost(&ws.h_act_cnts_pinned, dsa_host_count_words * sizeof(unsigned)));
         ws.d_fb_amax_val = memory.device<float>(1);
-        CHECK_CUDA(cudaMemset(ws.d_fb_amax_val, 0, sizeof(float)));
+        DSA_TEST_CUDA(cudaMemset(ws.d_fb_amax_val, 0, sizeof(float)));
         size_t local = table.max_local_pages * 256u;
         mla_pages = memory.random(local * 576, 71 + rank);
         std::vector<__nv_bfloat16> keys(local * 128);
@@ -179,11 +253,11 @@ struct Rank {
         ws.sh_tmp_mla = memory.device<__nv_bfloat16>(size_t(ws.sh_tmp_cap) * 576);
         ws.sh_tmp_dsa = memory.device<__nv_bfloat16>(size_t(ws.sh_tmp_dsa_cap) * 128);
         ws.cfg.max_kv_len = length;
-        CHECK_CUDA(ws.su_sc.alloc(length, 1310720ull) ? cudaSuccess : cudaErrorUnknown);
-        CHECK_CUDA(kimi_v7::alloc_flash_mla_v7_scratch(ws.mla_sc, rows, rows <= 1536 ? 8u : 4u)
-                   ? cudaSuccess : cudaErrorUnknown);
+        check_allocation(ws.su_sc.alloc(length, 1310720ull), "sparse union scratch");
+        check_allocation(kimi_v7::alloc_flash_mla_v7_scratch(ws.mla_sc, rows, rows <= 1536 ? 8u : 4u),
+                         "flash MLA scratch");
         ws.cfg.dsa_slab_m = std::min(rows, 1024u);
-        CHECK_CUDA(ws.dsa_sc.alloc(ws.cfg.dsa_slab_m, length, 32) ? cudaSuccess : cudaErrorUnknown);
+        check_allocation(ws.dsa_sc.alloc(ws.cfg.dsa_slab_m, length, 32), "DSA scorer scratch");
         ws.dsa_bounds_bytes = ((length + 255u) / 256u) * sizeof(kimi_v7::DsaPageBoundsV7);
         ws.d_dsa_bounds = memory.device<kimi_v7::DsaPageBoundsV7>((length + 255u) / 256u);
         // The small tail uses the same lifetime aliases and staging space as a serving workspace.
@@ -192,7 +266,7 @@ struct Rank {
 #if KIMI_PREFILL_SUPERCHUNK
         ws.arena_rows = capacity;
 #endif
-        CHECK_CUDA(ws.layout_arena(capacity, capacity, true) ? cudaSuccess : cudaErrorUnknown);
+        check_allocation(ws.layout_arena(capacity, capacity, true), "layout_arena");
         if (length != 12288 || rank + 1 != world)
             ws.dsa_topk_scores_alt = memory.device<float>(size_t(ws.cfg.dsa_slab_m) * KIMI_IDX_KEEP);
 #if KIMI_DSA_GLOBAL_THRESHOLD
@@ -233,23 +307,24 @@ struct Rank {
         output = memory.device<uint8_t>(key_bytes + out_bytes + hidden_bytes);
         args.out_final_hidden = reinterpret_cast<__nv_bfloat16*>(output + key_bytes + out_bytes);
         residual = memory.random(size_t(rows) * KIMI_HIDDEN, 167);
-        CHECK_CUDA(cudaMemset(residual, 0, KIMI_HIDDEN * sizeof(*residual)));  // row zero ties all causal keys
+        DSA_TEST_CUDA(cudaMemset(residual, 0, KIMI_HIDDEN * sizeof(*residual)));  // row zero ties all causal keys
     }
 
     float run(kimi_v7::DsaDispatch policy, bool legacy, bool parity) {
         auto rc = prepare_bulk_page_table(ws, table, mem, world, pages.data(), start, rows,
                                           policy, counts, logical, args.stream_main);
-        CHECK_CUDA(rc == KIMI_FAST_OK && table.rank_own_cnts_dev ? cudaSuccess : cudaErrorUnknown);
-        CHECK_CUDA(cudaMemcpyAsync(ws.bank[0], residual, hidden_bytes, cudaMemcpyDeviceToDevice, args.stream_main));
+        if (rc != KIMI_FAST_OK) fail("prepare_bulk_page_table", rc);
+        if (!table.rank_own_cnts_dev) fail("prepare_bulk_page_table missing count table", KIMI_FAST_ERR_INVALID_ARG);
+        DSA_TEST_CUDA(cudaMemcpyAsync(ws.bank[0], residual, hidden_bytes, cudaMemcpyDeviceToDevice, args.stream_main));
         paths = {};
         ws.dsa_sc.trace = parity ? &paths : nullptr;
-        CHECK_CUDA(cudaEventRecord(begin, args.stream_main));
-        rc = replay_dsa_dispatch(ws, args, rows, start, policy, legacy, parity ? output : nullptr);
-        CHECK_CUDA(rc == KIMI_FAST_OK ? cudaSuccess : cudaErrorUnknown);
-        CHECK_CUDA(cudaEventRecord(end, args.stream_main));
-        CHECK_CUDA(cudaEventSynchronize(end));
+        DSA_TEST_CUDA(cudaEventRecord(begin, args.stream_main));
+        rc = replay_dsa_dispatch(ws, args, rows, start, policy, legacy, parity ? output : nullptr, finish_sends);
+        if (rc != KIMI_FAST_OK) fail("replay_dsa_dispatch", rc);
+        DSA_TEST_CUDA(cudaEventRecord(end, args.stream_main));
+        DSA_TEST_CUDA(cudaEventSynchronize(end));
         float ms{};
-        CHECK_CUDA(cudaEventElapsedTime(&ms, begin, end));
+        DSA_TEST_CUDA(cudaEventElapsedTime(&ms, begin, end));
         return ms;
     }
 
@@ -268,27 +343,38 @@ struct Mesh {
     CommV5SimMesh* mesh{};
     Rank ranks[world];
     int device{};
-    Mesh(unsigned rows, unsigned length) {
-        CHECK_CUDA(cudaGetDevice(&device));
-        CHECK_CUDA(kimi_comm_v5_sim_create(world, 4u << 20, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh) == COMM_V5_OK
-                   ? cudaSuccess : cudaErrorUnknown);
+    const char* name;
+    Mesh(const char* subcase, unsigned rows, unsigned length) : name(subcase) {
+        current = {name, rows, length};
+        std::printf("[26] case=%s M=%u L=%u\n", name, rows, length);
+        DSA_TEST_CUDA(cudaGetDevice(&device));
+        const auto status = kimi_comm_v5_sim_create(world, 4u << 20, 0, COMM_V5_DEFAULT_SINGLE_RAIL, &mesh);
+        if (status != COMM_V5_OK) fail("kimi_comm_v5_sim_create", KIMI_FAST_ERR_RDMA, cudaSuccess, status);
         uint8_t agreed = 3u;
         for (unsigned r = 0; r < world; ++r) {
+            current.rank = r;
+            current.mesh = mesh;
             ranks[r].init(mesh, r, rows, length);
             agreed &= ranks[r].ws.overlap_capability(true);
         }
         for (auto& r : ranks) r.ws.dsa_overlap = agreed;
-        CHECK_CUDA(cudaDeviceSynchronize());
+        DSA_TEST_CUDA(cudaDeviceSynchronize());
     }
-    ~Mesh() { kimi_comm_v5_sim_destroy(mesh); }
+    ~Mesh() {
+        current.mesh = nullptr;
+        kimi_comm_v5_sim_destroy(mesh);
+    }
 
     float replay(kimi_v7::DsaDispatch policy, bool legacy, bool parity = false) {
         std::thread workers[world];
         float elapsed[world]{};
         for (unsigned r = 0; r < world; ++r) workers[r] = std::thread([&, r] {
-            CHECK_CUDA(cudaSetDevice(device));
+            current = {name, ranks[r].rows, ranks[r].length, r, policy,
+                       legacy ? (parity ? "legacy snapshot" : "legacy timing")
+                              : (parity ? "candidate snapshot" : "candidate timing"), mesh};
+            DSA_TEST_CUDA(cudaSetDevice(device));
             elapsed[r] = ranks[r].run(policy, legacy, parity);
-            CHECK_CUDA(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK ? cudaSuccess : cudaErrorUnknown);
+            finish_sends(ranks[r].args.stream_main, "end of replay");
         });
         for (auto& worker : workers) worker.join();
         return *std::max_element(elapsed, elapsed + world);
@@ -302,30 +388,34 @@ struct Mesh {
     }
     void poison(int byte) {
         for (auto& r : ranks) {
+            current.rank = r.mem.rank;
             auto owned_keys = [&](unsigned len) {
                 unsigned tail = len % (world * 256), first = r.mem.rank * 256;
                 return (len / (world * 256)) * 256 + (tail > first ? std::min(256u, tail - first) : 0u);
             };
             size_t first = owned_keys(r.start), n = owned_keys(r.length) - first;
             if (n) {
-                CHECK_CUDA(cudaMemset(r.mla_pages + first * 576, byte, n * 1152));
-                CHECK_CUDA(cudaMemset(r.dsa_pages + first * 128, byte, n * 256));
+                DSA_TEST_CUDA(cudaMemset(r.mla_pages + first * 576, byte, n * 1152));
+                DSA_TEST_CUDA(cudaMemset(r.dsa_pages + first * 128, byte, n * 256));
             }
-            CHECK_CUDA(cudaMemset(r.ws.sh_tmp_mla, byte, size_t(r.ws.sh_tmp_cap) * 1152));
-            CHECK_CUDA(cudaMemset(r.ws.sh_tmp_dsa, byte, size_t(r.ws.sh_tmp_dsa_cap) * 256));
-            CHECK_CUDA(cudaMemset(r.output, byte, r.key_bytes + r.out_bytes + r.hidden_bytes));
-            CHECK_CUDA(cudaMemset(r.ws.dev_arena, byte, r.ws.arena_bytes));
+            DSA_TEST_CUDA(cudaMemset(r.ws.sh_tmp_mla, byte, size_t(r.ws.sh_tmp_cap) * 1152));
+            DSA_TEST_CUDA(cudaMemset(r.ws.sh_tmp_dsa, byte, size_t(r.ws.sh_tmp_dsa_cap) * 256));
+            DSA_TEST_CUDA(cudaMemset(r.output, byte, r.key_bytes + r.out_bytes + r.hidden_bytes));
+            DSA_TEST_CUDA(cudaMemset(r.ws.dev_arena, byte, r.ws.arena_bytes));
         }
-        CHECK_CUDA(cudaDeviceSynchronize());
+        DSA_TEST_CUDA(cudaDeviceSynchronize());
     }
     bool compare(unsigned rows, unsigned length) {
         using namespace kimi_v7;
+        current.phase = "legacy snapshot";
+        current.policy = legacy_dsa_dispatch;
         poison(0xa5);
         replay(legacy_dsa_dispatch, true, true);
         bool ok = true;
         for (auto& r : ranks) {
-            r.reference = t10_d2h(r.output, r.key_bytes + r.out_bytes + r.hidden_bytes);
-            auto first = t10_d2h(reinterpret_cast<const unsigned*>(r.output), KIMI_IDX_KEEP);
+            current.rank = r.mem.rank;
+            r.reference = Storage::download(r.output, r.key_bytes + r.out_bytes + r.hidden_bytes);
+            auto first = Storage::download(reinterpret_cast<const unsigned*>(r.output), KIMI_IDX_KEEP);
             for (unsigned i = 0; i < first.size(); ++i) ok &= first[i] == i;
             ok &= !std::memcmp(r.reference.data(), ranks[0].reference.data(), r.key_bytes);
         }
@@ -339,6 +429,10 @@ struct Mesh {
             nonzero |= (bits & 0x7fffu) != 0;
         }
         ok &= nonzero;
+        if (!ok) {
+            std::fprintf(stderr, "[26] FAIL case=%s M=%u L=%u invalid legacy snapshot\n", name, rows, length);
+            return false;
+        }
         float original = measure(legacy_dsa_dispatch, true);
         std::vector<DsaDispatch> policies{{8192, 16384, 8192}, {8192, 32768, 8192}, {16384, 32768, 16384}};
         auto same_build = [](const DsaDispatch& p) {
@@ -347,11 +441,14 @@ struct Mesh {
         };
         if (std::none_of(policies.begin(), policies.end(), same_build)) policies.push_back(prefill_dsa_dispatch);
         for (auto policy : policies) {
+            current.phase = "candidate snapshot";
+            current.policy = policy;
             poison(0x5a);
             replay(policy, false, true);
             uint64_t keys = 0, out = 0, hidden = 0;
             for (auto& r : ranks) {
-                auto got = t10_d2h(r.output, r.key_bytes + r.out_bytes + r.hidden_bytes);
+                current.rank = r.mem.rank;
+                auto got = Storage::download(r.output, r.key_bytes + r.out_bytes + r.hidden_bytes);
 #if KIMI_PREFILL_DSA_THRESH_CHECK
                 ok &= r.ws.threshold_entries > 0 && !r.ws.threshold_bad;
 #endif
@@ -365,26 +462,28 @@ struct Mesh {
                 if (length == 86272 && r.table.min_own_keys <= policy.prune_keys)
                     ok &= r.paths.exhaustive_waves == 3;
             }
-            float candidate = measure(policy, false);
+            ok &= !keys && !out && !hidden;
+            float candidate = ok ? measure(policy, false) : 0.0f;
             printf("[26] M=%u L=%u stage/keys/slab=%u/%u/%u base_ms=%.3f tuned_ms=%.3f "
                    "key_diff_bytes=%llu mla_diff_bytes=%llu hidden_diff_bytes=%llu %s\n", rows, length, policy.two_stage,
                    policy.prune_keys, policy.prune_slab, original, candidate, (unsigned long long)keys,
-                   (unsigned long long)out, (unsigned long long)hidden, ok && !keys && !out && !hidden ? "PASS" : "FAIL");
-            ok &= !keys && !out && !hidden;
+                   (unsigned long long)out, (unsigned long long)hidden, ok ? "PASS" : "FAIL");
+            if (!ok) return false;
         }
         return ok;
     }
 };
+#undef DSA_TEST_CUDA
 } // namespace dispatch_test
 
 static bool test_dsa_dispatch() {
-    bool ok = true;
     for (unsigned hot : {27u, 32u})
-        for (bool sharded : {false, true}) ok &= dispatch_test::test_overflow_page(hot, sharded);
+        for (bool sharded : {false, true})
+            if (!dispatch_test::test_overflow_page(hot, sharded)) return false;
     for (const auto& shape : {std::pair<unsigned, unsigned>{4096, 12288}, {4096, 16384}, {4096, 49152},
                               {4096, 53248}, {1024, 48128}, {1024, 52224}, {65, 86272}, {65, 102401}}) {
-        dispatch_test::Mesh mesh(shape.first, shape.second);
-        ok = mesh.compare(shape.first, shape.second) && ok;
+        dispatch_test::Mesh mesh("layer parity", shape.first, shape.second);
+        if (!mesh.compare(shape.first, shape.second)) return false;
     }
     // The last owner has cutoff+1 live keys after five complete round-robin tail pages.
     for (unsigned cutoff : {8192u, 16384u, 32768u}) {
@@ -392,7 +491,7 @@ static bool test_dsa_dispatch() {
             if (!shard && cutoff == 32768u) continue;
             for (unsigned above : {0u, 1u}) {
                 unsigned length = shard ? dispatch_test::world * cutoff + above * ((dispatch_test::world - 1) * 256u + 1u) : cutoff + above;
-                dispatch_test::Mesh mesh(65, length);
+                dispatch_test::Mesh mesh(shard ? "shard cutoff" : "slab cutoff", 65, length);
                 kimi_v7::DsaDispatch policy{shard ? 8192u : 65536u, cutoff, cutoff};
                 mesh.replay(policy, false, true);
                 bool hit = true;
@@ -407,19 +506,19 @@ static bool test_dsa_dispatch() {
                 printf("[26] %s keys=%u bounds=%u shard_prunes=%u slab_prunes=%u %s\n",
                        shard ? "shard" : "slab", cutoff + above, c.bounds, c.shard_prunes,
                        c.slab_prunes, hit ? "PASS" : "FAIL");
-                ok &= hit;
+                if (!hit) return false;
             }
         }
     }
 #if KIMI_PREFILL_DSA_THRESH_CHECK
-    dispatch_test::Mesh fault(65, 12288);
+    dispatch_test::Mesh fault("omitted KV write", 65, 12288);
     fault.poison(0x5a);
     for (auto& r : fault.ranks) r.test_missed_commit = true;
     fault.replay({8192, 16384, 8192}, false, true);
     bool detected = true;
     for (auto& r : fault.ranks) detected &= r.commit_calls == 2 && r.ws.threshold_bad > 0;
     printf("[26] omitted KV write detected %s\n", detected ? "PASS" : "FAIL");
-    ok &= detected;
+    if (!detected) return false;
 #endif
-    return ok;
+    return true;
 }
