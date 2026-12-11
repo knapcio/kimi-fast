@@ -10,15 +10,15 @@ This file lists where each switch is agreed between the six ranks.
 `KIMI_PREFILL_KDA_L2` and `KIMI_STATIC_ROW_FUSE` (its chains 2 and 3; chain 1 is the separate
 `KIMI_STATIC_ROW_FUSE_FB`, default 0), and moves the MLA mirror window to 2304–16384
 (`KIMI_MLA_MIRROR_FIRST_TOKENS=2304`). `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`,
-`KIMI_COALESCE_COLD_PREFIX` and the run-time options `--kv-admission-cap` and `--incremental-tokenize` default off.
+and `KIMI_COALESCE_COLD_PREFIX` default on. The run-time options `--kv-admission-cap` and `--incremental-tokenize` default off.
 
 ## StartupDigest (`src/startup_digest.h`)
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0x5f09149c` and NVMe fingerprint crc
-`0x44986f72`. The fingerprint differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default
-build use) by exactly `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so a `v1.5.2` default build uses a different
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0x15784a5f` and NVMe fingerprint crc
+`0x80295202`. The fingerprint differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default
+build use) by `KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so a `v1.5.2` default build uses a different
 NVMe key from `v1.5.0` and `v1.5.1`. `--turbo` keys entries of its own as before.
 (`v1.5.1` default build: wire crc `0xac174627`.) Columns: **compiled** bits are set
 whenever the switch is built in; **effective** bits only when it acts (for example with `--turbo`); **NVMe** says
@@ -84,8 +84,8 @@ thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DE
 
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
-`SCHED_V7_DECISION_POLICY_VERSION` = 8 with the wide-copy gate on, 9 with it off, plus one bit per switch. All off
-keeps 8 / 9. The `v1.5.2` default build has `0x00000008`. The host test checks that every single switch and every
+`SCHED_V7_DECISION_POLICY_VERSION` uses base 10 with the wide-copy gate on and 11 with it off, plus one bit per switch
+and 100 when any of bits 26..28 are set. The default build has `0x1c00006e`. The host test checks that every single switch and every
 pair of switches gives a distinct version.
 
 | Bit | Switch |
@@ -101,17 +101,12 @@ pair of switches gives a distinct version.
 | 16..23 | `KIMI_WIDE_COPY_MIN_MATCH` when not 16 |
 | 24 | `KIMI_PREFILL_SUPERCHUNK` |
 | 25 | `KIMI_PACKED_PREFILL` |
-| 26 | `KIMI_REPL_HEAD_DEMOTE` (opt-in, default 0) |
-| 27 | `KIMI_PARTIAL_TIP_CACHE` (opt-in, default 0) |
-| 28 | `KIMI_COALESCE_COLD_PREFIX` (opt-in, default 0: the producer's `cold_boundary` is never cleared after its snapshot is published, so a follower sharing the prefix waits for the producer's whole decode) |
+| 26 | `KIMI_REPL_HEAD_DEMOTE` (default 1) |
+| 27 | `KIMI_PARTIAL_TIP_CACHE` (default 1) |
+| 28 | `KIMI_COALESCE_COLD_PREFIX` (default 1) |
 | 29 | run-time KV admission cap (`--kv-admission-cap`) |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
 | 31 | free |
-
-- `KIMI_REPL_HEAD_DEMOTE`\
-  off by default in v1.5.2: a review found eviction and admission defects under KV memory pressure (tip parent eviction, replicated-tip copy fault, fenced-tip admission block, copy-on-write admission); fixes planned for v1.6.0
-- `KIMI_PARTIAL_TIP_CACHE`\
-  off by default in v1.5.2: a review found eviction and admission defects under KV memory pressure (tip parent eviction, replicated-tip copy fault, fenced-tip admission block, copy-on-write admission); fixes planned for v1.6.0
 
 ## Other shared tables
 

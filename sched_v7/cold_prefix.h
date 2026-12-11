@@ -2,7 +2,7 @@
 #pragma once
 
 #ifndef KIMI_COALESCE_COLD_PREFIX
-#define KIMI_COALESCE_COLD_PREFIX 0  // opt-in (docs/v151-switches.md, bit 28)
+#define KIMI_COALESCE_COLD_PREFIX 1  // docs/v151-switches.md, bit 28
 #endif
 
 #if KIMI_COALESCE_COLD_PREFIX && defined(__cplusplus)
@@ -24,6 +24,10 @@ inline uint32_t shared_boundary(const uint32_t* follower, uint32_t count,
         pos += page;
     }
     return pos;
+}
+
+inline void begin_slice(bool ordinary, uint32_t count, uint32_t& decode_budget, uint32_t& short_cursor) {
+    if (ordinary && count < 2) decode_budget = short_cursor = 0;
 }
 
 // A deeper existing checkpoint (including a restored NVMe tip) independently satisfies this

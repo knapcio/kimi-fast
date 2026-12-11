@@ -566,8 +566,9 @@ when the stored KV and KDA formats are unchanged:
 | `5` | After a prefix-cache hit the copy index holds the cached prefix from the first decode step |
 | `6` | The copy index is a pure function of the committed tokens |
 | `7` | Wide-copy gate (`KIMI_WIDE_COPY_GATE=1`) |
-| `8` | Replicated head pages: admission evicts old all-replicated cache leaves when the replicated pool is short, and a prompt longer than `2,048` tokens takes sharded head pages ([Replicated head pages](#replicated-head-pages)). The default build |
+| `8` | Replicated head pages: admission evicts old all-replicated cache leaves when the replicated pool is short, and a prompt longer than `2,048` tokens takes sharded head pages ([Replicated head pages](#replicated-head-pages)). |
 | `9` | The same as `8` with the wide-copy gate off (`KIMI_WIDE_COPY_GATE=0`) |
+| `10 / 11` | Restore preparation is agreed before a sharded KV gather. Disk restores pin their RAM ancestors. |
 
 ### When ranks disagree
 
@@ -797,7 +798,7 @@ Measured on the same process before and after the pool ran out: `63.5 → 59.2 t
 - **Counters.** Rank 0 logs `replicated head pages: cache evictions=N sharded head pages=M long-prompt head pages=K`
   whenever a counter changes. `sharded head pages` counts head pages that had to be sharded for lack of replicated
   pages, including pages restored from the NVMe cache.
-- Scheduler decision-policy version `8` (`9` with the wide-copy gate off). `sched_v7/test_repl_head_sched_host.cpp`
+- Scheduler decision-policy base `10` (`11` with the wide-copy gate off). `sched_v7/test_repl_head_sched_host.cpp`
   runs the scheduler in metadata-only mode on the host: short requests, eviction order against a reference scan, and
   rank-identical results after a mixed load.
 

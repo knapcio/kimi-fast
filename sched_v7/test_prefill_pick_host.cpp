@@ -2,6 +2,7 @@
 // behaviour, the aging bound and freedom from starvation under a simulated serving loop.
 #include "prefill_pick.h"
 #include "cold_prefix.h"
+#include "page_restore.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -316,8 +317,47 @@ static void test_lone_decode_subset() {
 }
 #endif
 
+// Rank 2 fails to record the staging event. Every rank votes, and none enters the gather.
+static void test_restore_preparation_vote() {
+    using namespace kimi::sched;
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        PageRestoreVote votes[6];
+        for (unsigned rank = 0; rank < 6; ++rank) {
+            PageRestore mode = PageRestore::gather;
+            if (rank == 2 && scenario == 1) mode = PageRestore::failed;
+            if (rank == 2 && scenario == 2) mode = PageRestore::local;
+            votes[rank] = page_restore_vote(mode, rank == 2 && scenario == 3 ? 609 : 608, 24);
+        }
+        unsigned reductions = 0, gathers = 0;
+        for (const auto& local : votes) {
+            bool voted = false;
+            const bool ok = restore_prepared_pages(local, [&](const auto& sent, auto& agreed) {
+                CHECK(sent == local);
+                ++reductions;
+                voted = true;
+                for (const auto& peer : votes)
+                    for (size_t i = 0; i < agreed.size(); ++i) agreed[i] &= peer[i];
+                return true;
+            }, [&] { CHECK(voted); ++gathers; });
+            CHECK(ok == (scenario == 0));
+        }
+        CHECK(reductions == 6 && gathers == (scenario == 0 ? 6u : 0u));
+    }
+}
+
 int main() {
+    test_restore_preparation_vote();
 #if KIMI_COALESCE_COLD_PREFIX
+    uint32_t budget = 3, cursor = 7;
+    for (unsigned turn = 0; turn < 3; ++turn) {
+        kimi::sched::begin_slice(false, 1, budget, cursor);
+        kimi::sched::begin_slice(true, 2, budget, cursor);
+        CHECK(budget == 3 - turn && cursor == 7 + turn);
+        --budget;
+        ++cursor;
+    }
+    kimi::sched::begin_slice(true, 1, budget, cursor);
+    CHECK(!budget && !cursor);
     test_shared_checkpoint();
 #endif
 #if KIMI_LONE_DECODER_FAST_PATH

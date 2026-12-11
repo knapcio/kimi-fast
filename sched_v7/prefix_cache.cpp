@@ -3,6 +3,7 @@
 // keyed by (parent_id, 128-bit block hash, exact 256-token memcmp, model_precision_id),
 // with LRU eviction of unreferenced leaf blocks under explicit memory pressure!
 #include "sched_internal.h"
+#include "restore_ancestors.h"
 #include "../include/kimi_prefill_dynk.h"
 
 #include <algorithm>
@@ -140,6 +141,22 @@ static bool tip_ready(const SchedEngine* eng, const PartialTip& tip) {
 
 static bool tip_evictable(const SchedEngine* eng, const PartialTip& tip) {
     return tip_ready(eng, tip) && eng->kda_pool.last_gpu_use_epoch[tip.slot] <= eng->completed_epoch;
+}
+
+template<class Eligible>
+static PartialTip* oldest_ready_tip_if(SchedEngine* eng, Eligible eligible) {
+    PartialTip* oldest = nullptr;
+    for (auto& tip : eng->prefix_cache.tips) {
+        if (tip_evictable(eng, tip) && eligible(tip) && (!oldest || tip.tick < oldest->tick)) oldest = &tip;
+    }
+    return oldest;
+}
+
+static PartialTip* oldest_ready_tip(SchedEngine* eng, bool replicated_only = false, bool free_slot = false) {
+    return oldest_ready_tip_if(eng, [&](const PartialTip& tip) {
+        return (!replicated_only || (tip.page & SCHED_PAGE_REPL_BIT)) &&
+               (!free_slot || eng->kda_pool.refcount[tip.slot] == 1u);
+    });
 }
 
 #if KIMI_REPL_HEAD_DEMOTE
@@ -564,6 +581,12 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
     // Creation pins the hit, then immediately allocates one uncached page. All proper ancestors
     // of the hit have children, so only its tip can stop being an eligible replica leaf.
     bool reclaim_head = !partial_hit && len && !sharded_heads && hit < kHeadPages && !replicas && eng.repl_head_evict;
+#if KIMI_PARTIAL_TIP_CACHE
+    if (reclaim_head && oldest_ready_tip(&eng, true)) {
+        ++replicas;
+        reclaim_head = false;
+    }
+#endif
     for (const auto& entry : cache.nodes) {
         if (reusable_shard(eng, *entry.second)) {
             ++reusable;
@@ -594,22 +617,6 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
 }  // namespace
 
 #if KIMI_PARTIAL_TIP_CACHE
-template<class Eligible>
-static PartialTip* oldest_ready_tip_if(SchedEngine* eng, Eligible eligible) {
-    PartialTip* oldest = nullptr;
-    for (auto& tip : eng->prefix_cache.tips) {
-        if (tip_evictable(eng, tip) && eligible(tip) && (!oldest || tip.tick < oldest->tick)) oldest = &tip;
-    }
-    return oldest;
-}
-
-static PartialTip* oldest_ready_tip(SchedEngine* eng, bool replicated_only = false, bool free_slot = false) {
-    return oldest_ready_tip_if(eng, [&](const PartialTip& tip) {
-        return (!replicated_only || (tip.page & SCHED_PAGE_REPL_BIT)) &&
-               (!free_slot || eng->kda_pool.refcount[tip.slot] == 1u);
-    });
-}
-
 static void drop_ready_tip(SchedEngine* eng, PartialTip& tip) {
     if (tip.parent) --eng->prefix_cache.nodes.at(tip.parent)->pin_count;
     eng->kv_pool.release_immediate(tip.page, true);
@@ -1436,6 +1443,29 @@ bool evict_for_sharded_page(SchedEngine* eng, uint32_t owner) {
 }  // namespace kimi::sched
 #endif
 
+namespace kimi::sched {
+SchedStatus RestoreAncestors::prepare(const uint32_t* tokens, uint32_t start, uint32_t end,
+                                      uint32_t* pages, uint32_t* slot) {
+    if (!eng || !tokens || parent || start >= end || end > eng->cfg.max_seq_pages) return SCHED_ERR_INVALID_ARG;
+    walk_prefix(eng, tokens, start, 0);
+    const auto& chain = eng->prefix_cache.match_scratch;
+    if (chain.size() != start) return SCHED_ERR_STATE;
+    for (auto* node : chain) {
+        ++node->pin_count;
+        parent = node->node_id;
+    }
+    return sched_v7_prefix_cache_prepare_restore(eng, start, end, pages, slot);
+}
+
+RestoreAncestors::~RestoreAncestors() {
+    while (parent) {
+        auto& node = *eng->prefix_cache.nodes.at(parent);
+        --node.pin_count;
+        parent = node.parent_id;
+    }
+}
+}  // namespace kimi::sched
+
 extern "C" {
 
 #if KIMI_PREFILL_SUPERCHUNK
@@ -1506,6 +1536,14 @@ SchedStatus sched_v7_stage_prefill_prefix(SchedEngine* eng, uint32_t seq_id, uin
 #endif
 
 #if KIMI_PARTIAL_TIP_CACHE
+uint32_t sched_v7_has_pending_tip(const SchedEngine* eng) {
+    if (!eng) return 0;
+    for (const auto& tip : eng->prefix_cache.tips) {
+        if (tip.length && !kimi::sched::tip_evictable(eng, tip)) return 1;
+    }
+    return 0;
+}
+
 uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid) {
     return eng && sid < eng->seqs.size() && eng->seqs[sid].tip_derived;
 }

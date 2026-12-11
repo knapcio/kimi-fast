@@ -4,9 +4,8 @@
 //
 // Every rank runs its own scheduler and drafter and must take the same decisions for the same inputs, so the engine
 // compares this value at startup (StartupDigest.sched_policy_version, outside the NVMe fingerprint). The base value is
-// 8 with the wide-copy gate on and 9 with it off (sched_v7.h has the history); every switch adds its own bit above
-// bit 7 (the base uses bits 0 and 3 only), so any two settings give different versions and a build with all of them
-// off keeps 8 / 9. One table for all packages:
+// 10 with the wide-copy gate on and 11 with it off. Bits 26..28 also select the cache-policy revision.
+// Each switch occupies its own bits above the low byte.
 //   bit 8       KIMI_BATCH_SAM_SKELETON_FLOOR  batched copy drafting takes a skeleton (identifier-renaming) match only
 //                                              over the longest skeleton window (spec_boost_v7/seq_sam.hpp)
 //   bit 9       KIMI_BATCH_DRAFT_TRIM          batched steps trim weak fused draft-tree tails before verification
@@ -84,10 +83,10 @@
 #define KIMI_PACKED_PREFILL 0
 #endif
 #ifndef KIMI_REPL_HEAD_DEMOTE
-#define KIMI_REPL_HEAD_DEMOTE 0  // opt-in (docs/v151-switches.md, bit 26)
+#define KIMI_REPL_HEAD_DEMOTE 1  // docs/v151-switches.md, bit 26
 #endif
 #ifndef KIMI_PARTIAL_TIP_CACHE
-#define KIMI_PARTIAL_TIP_CACHE 0  // opt-in (docs/v151-switches.md, bit 27); default also in sched_v7/prefill_plan.h
+#define KIMI_PARTIAL_TIP_CACHE 1  // docs/v151-switches.md, bit 27; default also in sched_v7/prefill_plan.h
 #endif
 #ifndef KIMI_TREE_D2_SIBLING
 #define KIMI_TREE_D2_SIBLING 0  // default also in dspark_tree/kimi_dspark_tree.h
@@ -148,10 +147,9 @@
      ((KIMI_COALESCE_COLD_PREFIX) ? SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX : 0u) |                                  \
      ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT : 0u))
 
-// Revised cache placement, admission and overlap dispatch use base 108 / 109.
-// Keep the original base for configurations that do not execute any of these policies.
+// Cache placement, admission and overlap dispatch use base 110 / 111 when any serving switch is enabled.
 #define SCHED_V7_CACHE_POLICIES (SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE | SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX)
-#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) (((wide_copy_gate) ? 8u : 9u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + (bits))
+#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) (((wide_copy_gate) ? 10u : 11u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + (bits))
 #define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
 
 #ifdef __cplusplus

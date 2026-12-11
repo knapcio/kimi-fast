@@ -68,7 +68,7 @@ inline uint32_t sched_v7_selected_wave_bound(uint32_t active, uint32_t world, ui
 #endif
 // Concurrent slices stop at the next page boundary (default also in sched_v7/sched_policy_version.h).
 #ifndef KIMI_PARTIAL_TIP_CACHE
-#define KIMI_PARTIAL_TIP_CACHE 0
+#define KIMI_PARTIAL_TIP_CACHE 1
 #endif
 
 template <bool near_tail = KIMI_PREFILL_NEAR_TAIL_CKPT>

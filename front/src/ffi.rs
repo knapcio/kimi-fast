@@ -1171,7 +1171,7 @@ fn route_step_result(
         return fail_seq(seq, e);
     }
     if !seq.emitted_any {
-        seq.prefill_pos = res.kv_pos;
+        seq.prefill_pos = seq.prefill_pos.max(res.kv_pos);
     }
     let drafted = u64::from(res.drafted_tokens);
     let accepted_draft = u64::from(res.accepted_draft_tokens);
@@ -3391,6 +3391,15 @@ mod tests {
             active[0].prefill_pos = 128;
             admit(&mut active, &mut pending);
             assert_eq!(producer.calls, 4);
+            // A deferred ordinary batch from an older engine reports zero. The following
+            // follower slice reports the committed position. Neither advanced this producer.
+            for pos in [0, 128] {
+                let mut deferred = step(&[], 0, 0, 0);
+                deferred.kv_pos = pos;
+                assert!(!route_step_result(&mut active[0], &deferred, &vt, guard.handle, &mut Vec::new(), &[]));
+                admit(&mut active, &mut pending);
+                assert_eq!(producer.calls, 4);
+            }
             producer.published = true;
             // The final prefill step can emit its first token at the last reported position.
             let mut first = step(&[7], 0, 0, 0);

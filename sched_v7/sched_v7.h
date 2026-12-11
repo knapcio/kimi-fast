@@ -55,11 +55,12 @@ extern "C" {
 //    no longer keep later sequences on sharded head pages; a sequence whose prompt exceeds 2,048 tokens takes its head
 //    pages from the sharded pool (it runs the sharded attention path anyway), so cached long conversations do not hold
 //    replicated pages. 9: the same with the wide-copy gate off (not 7, which the gate-on build without these uses).
+// 10 / 11: agree on C=1 restore preparation before gathering and protect RAM ancestors during disk restore.
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
 // Build switches (and the run-time KV admission cap) that change proposals or scheduling decisions add one bit each
-// above bit 7, so a build with all of them off keeps 8 / 9: SCHED_V7_DECISION_POLICY_VERSION is defined in
+// above bit 7, so a build with all of them off uses 10 / 11: SCHED_V7_DECISION_POLICY_VERSION is defined in
 // sched_policy_version.h (included above, outside the C linkage block), with the one switch table of all packages.
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
@@ -332,6 +333,7 @@ uint32_t sched_v7_restore_capacity_fits(SchedEngine* eng, uint32_t pages);
 // (a failed wait, a host allocation failure while queueing the retirements) means nothing was released.
 SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
 #if KIMI_PARTIAL_TIP_CACHE
+uint32_t sched_v7_has_pending_tip(const SchedEngine* eng);
 uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid);
 // Returns the usable RAM match in tokens, its deepest full checkpoint, and a compatible disk search limit.
 uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
@@ -522,6 +524,7 @@ uint32_t    sched_v7_prefix_cache_probe_blocks(
 // Reserves owner-pinned KV pages (logical block b -> global page with gpage % world == b % world)
 // and 1 KDA checkpoint slot for restoring blocks [start_block .. end_block-1] from L2 NVMe.
 // Reserved pages/slot remain invisible to L1 lookups/eviction until committed or aborted.
+// For an NVMe suffix with RAM ancestors, use RestoreAncestors::prepare to hold those ancestors across the reservation.
 SchedStatus sched_v7_prefix_cache_prepare_restore(
     SchedEngine* eng,
     uint32_t start_block,

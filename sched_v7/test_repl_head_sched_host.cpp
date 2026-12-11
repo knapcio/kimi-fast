@@ -16,6 +16,8 @@
 //   - the single-pass eviction picks the same victims in the same order as a fresh scan before every victim.
 #include "sched_v7.h"
 #include "sched_internal.h"
+#include "restore_ancestors.h"
+#include "tip_retry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -861,6 +863,43 @@ void test_shared_page_budget(uint32_t rank, bool device) {
     CHECK(check_budget(fresh.get(), p, 4 * kPage - p.size() + 2) == SCHED_ERR_KV_CAP);
 }
 
+void test_restore_keeps_ram_ancestor(uint32_t rank, bool device) {
+    for (bool cap : {false, true}) {
+        auto e = make_engine(0, rank, 6, device, cap);
+        CHECK(e);
+        if (!e) return;
+        auto prompt = make_prompt(7 * kPage + 1, 234);
+        auto sid = run_prefill(e.get(), {prompt.begin(), prompt.begin() + kPage}, 1);
+        CHECK(sid != SCHED_INVALID_SEQ);
+        if (sid == SCHED_INVALID_SEQ) return;
+        release(e.get(), sid);
+        uint32_t pages[6], slot;
+        {
+            kimi::sched::RestoreAncestors ancestors(e.get());
+            const auto rc = ancestors.prepare(prompt.data(), 1, 7, pages, &slot);
+            CHECK(rc == SCHED_ERR_ADMISSION);
+            if (rc == SCHED_OK) sched_v7_prefix_cache_abort_restore(e.get(), 6, pages, slot);
+        }
+        CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == 1);
+        // Both rollback and successful publication release the ancestor pins.
+        for (bool commit : {false, true}) {
+            {
+                kimi::sched::RestoreAncestors ancestors(e.get());
+                const auto rc = ancestors.prepare(prompt.data(), 1, 3, pages, &slot);
+                CHECK(rc == SCHED_OK);
+                if (rc != SCHED_OK) return;
+                CHECK(e->prefix_cache.nodes.begin()->second->pin_count == 1);
+                if (commit)
+                    CHECK(sched_v7_prefix_cache_commit_restore(e.get(), prompt.data(), 1, 3, pages, slot) == SCHED_OK);
+                else
+                    sched_v7_prefix_cache_abort_restore(e.get(), 2, pages, slot);
+            }
+            for (const auto& entry : e->prefix_cache.nodes) CHECK(entry.second->pin_count == 0);
+            CHECK(sched_v7_prefix_cache_probe_blocks(e.get(), prompt.data(), prompt.size()) == (commit ? 3u : 1u));
+        }
+    }
+}
+
 void test_restore_then_refuse(uint32_t rank, bool device) {
     auto e = make_engine(0, rank, 4, device, true);
     CHECK(e);
@@ -1108,6 +1147,89 @@ void test_root_private_after_eviction(uint32_t rank, bool device, bool batch) {
     CHECK(e->prefix_cache.nodes.size() == 1 && !e->prefix_cache.tips[0].length);
 }
 
+void test_shared_tip_fence(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 18, device, false, 16, 2);
+    CHECK(e);
+    if (!e) return;
+    auto prompt = make_prompt(250, 231);
+    publish_tip(e.get(), prompt);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    prompt.push_back(1);
+    uint32_t ids[2]{};
+    for (auto& sid : ids) {
+        SchedPrefixMatch pm{};
+        CHECK(sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm) == SCHED_OK);
+        CHECK(pm.matched_tokens == 250);
+    }
+    CHECK(sched_v7_set_inplace_non_speculative(e.get(), 1) == SCHED_OK);
+    BatchedStepDescriptor batch{};
+    auto build = [&](uint32_t sid) {
+        return sched_v7_build_batch_active(e.get(), &sid, 1, nullptr, nullptr, nullptr, 1, 0.7f, &batch, 0);
+    };
+    CHECK(build(ids[0]) == SCHED_OK);
+    SchedSeqCommitReq cm{};
+    cm.seq_id = ids[0];
+    cm.accepted_count = 1;
+    cm.accepted_tokens[0] = prompt.back();
+    cm.winning_kda_slot = batch.rows[0].kda_out_slot;
+    CHECK(sched_v7_commit_batch(e.get(), &batch, &cm, 1, 0, 0) == SCHED_OK);
+    SchedMemUsage usage{};
+    sched_v7_get_mem_usage(e.get(), &usage);
+    CHECK(!usage.kda_slots_retired_pending && !usage.kv_pages_retired_pending && !usage.seqs_retired_pending);
+    unsigned attempts = 0, votes = 0, fences = 0;
+    const auto rc = kimi::sched::step_with_tip_retry(e.get(), [&] {
+        ++attempts;
+        const auto st = build(ids[1]);
+        CHECK(st == (attempts == 1 ? SCHED_ERR_ADMISSION : SCHED_OK));
+        return st == SCHED_OK ? KIMI_BATCH_OK : KIMI_BATCH_ERR_ADMISSION;
+    }, [&](uint8_t local, uint8_t& agreed) {
+        ++votes;
+        CHECK(!local);
+        agreed = local;
+        return true;
+    }, [&] {
+        ++fences;
+        sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+        return KIMI_BATCH_OK;
+    });
+    CHECK(rc == KIMI_BATCH_OK && attempts == 2 && votes == 1 && fences == 1);
+    CHECK(batch.num_rows == 1 && batch.rows[0].kda_in_slot == batch.rows[0].kda_out_slot);
+    // This rank has no remaining pending tip, but a peer requests a fence. A failed
+    // fence vote must return to the caller without making a second reservation.
+    attempts = 0;
+    fences = 0;
+    CHECK(kimi::sched::step_with_tip_retry(e.get(), [&] {
+        ++attempts;
+        return KIMI_BATCH_ERR_ADMISSION;
+    }, [](uint8_t local, uint8_t& agreed) {
+        CHECK(local == 1);
+        agreed = 0;
+        return true;
+    }, [&] {
+        ++fences;
+        return KIMI_BATCH_ERR_CUDA;
+    }) == KIMI_BATCH_ERR_CUDA);
+    CHECK(attempts == 1 && fences == 1);
+}
+
+void test_reclaim_replica_tip_budget(uint32_t rank, bool device) {
+    auto e = make_engine(1, rank, 6, device, true);
+    CHECK(e);
+    if (!e) return;
+    publish_tip(e.get(), make_prompt(13, 232));
+    CHECK(is_repl(e->prefix_cache.tips[0].page));
+    // Occupy every shard, leaving just the tip's replica available after its fence.
+    uint32_t held[kWorld];
+    for (uint32_t r = 0; r < kWorld; ++r) held[r] = e->kv_pool.alloc_page_for_owner(r, true);
+    const auto request = make_prompt(1, 233);
+    CHECK(check_budget(e.get(), request, 1) == SCHED_ERR_KV_CAP);
+    sched_v7_reclaim_retired_slots(e.get(), e->current_epoch);
+    uint32_t sid;
+    CHECK(sched_v7_seq_create(e.get(), request.data(), 1, 1, 0, 1, &sid, nullptr) == SCHED_OK);
+    CHECK(!e->prefix_cache.tips[0].length);
+    for (auto page : held) e->kv_pool.release_immediate(page);
+}
+
 void test_evictable_tip_budget(uint32_t rank, bool device) {
     auto e = make_engine(0, rank, 6, device, true);
     CHECK(e);
@@ -1318,6 +1440,8 @@ int run_admission_tests(bool device) {
 #if KIMI_PARTIAL_TIP_CACHE
         test_root_private_after_eviction(r, device, false);
         test_root_private_after_eviction(r, device, true);
+        test_shared_tip_fence(r, device);
+        test_reclaim_replica_tip_budget(r, device);
         test_evictable_tip_budget(r, device);
 #endif
 #if KIMI_PARTIAL_TIP_CACHE && KIMI_REPL_HEAD_DEMOTE
@@ -1339,6 +1463,7 @@ int run_admission_tests(bool device) {
         test_leaf_budget(r, device);
         test_context_budget(r, device);
         test_unknown_pin(r, device);
+        test_restore_keeps_ram_ancestor(r, device);
         test_restore_then_refuse(r, device);
         test_replica_fallback_budget(r, device);
     }

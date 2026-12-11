@@ -350,6 +350,9 @@ struct BatchSeqMeta {
 #endif
     std::vector<uint32_t> prompt_tokens;
     std::vector<uint32_t> all_tokens;
+    uint32_t committed_pos() const {
+        return in_decode ? uint32_t(all_tokens.size() - 1u) : prefill_pos;
+    }
     std::vector<KimiTokenLogprob> last_logprobs;
     SchedDraftHistory draft_history{176u, 12u * 16u};
     spec_boost::CopyIndex copy_index;
@@ -1965,8 +1968,10 @@ struct KimiEngine {
 #endif
     bool sync_kda_slot_to_engine(uint32_t slot, cudaStream_t st);
     bool sync_engine_to_kda_slot(uint32_t slot, cudaStream_t st);
-    bool sync_sched_pages_to_ctx_pools_sharded(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st);
-    bool sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st);
+    bool prepare_sharded_page_restore(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st,
+                                     const __nv_bfloat16** layers, uint64_t& page_stride);
+    bool sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tokens, cudaStream_t st,
+                                     bool restore_pages);
     bool sync_ctx_pools_range_to_sched(uint32_t seq_id, uint32_t start_pos, uint32_t count, cudaStream_t st);
     int32_t flush_c1_mirror_to_sched(cudaStream_t st);
     int32_t sync_ctrl_status(int32_t local_status, bool admission_recoverable = false);
