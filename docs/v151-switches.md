@@ -44,7 +44,7 @@ configuration, for A/B runs).
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0x5384fe73` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0x4fd3c73f` and NVMe fingerprint crc
 `0x80295202` (`v1.5.2`: `0x5f09149c` / `0x44986f72`; `v1.5.1` default build: wire crc `0xac174627`). The fingerprint
 differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by
 `KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so the default
@@ -145,20 +145,21 @@ thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DE
 
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
-`SCHED_V7_DECISION_POLICY_VERSION` = low byte (the revision) + one bit per switch (bits 8..31). The `v1.6.0`
-revision is 14 with the wide-copy gate on and 15 with it off; it adds 100 when any of the serving switches (bits
-26..28) is on and 2 with the run-time KV admission cap (bit 29). The low byte stays below 256, so no revision
-carries into a switch bit. The `v1.6.0` default build has `0x1c000072` (114 + bits 26..28). The host test checks
-that every single switch and every pair of switches gives a distinct version, and the revision arithmetic.
+`SCHED_V7_DECISION_POLICY_VERSION` = low byte (the revision) + one bit per switch (bits 8..31). The `v1.6.0` revision
+is 18 with the wide-copy gate on and 19 with it off (n10's last round: a successful step sends no reservation vote);
+it adds 100 when any of the serving switches (bits 26..28) is on and 2 with the run-time KV admission cap (bit 29).
+The low byte stays below 256, so no revision carries into a switch bit. The `v1.6.0` default build has `0x1c000076`
+(118 + bits 26..28). The host test checks that every single switch and every pair of switches gives a distinct
+version, and the revision arithmetic.
 
 | Revision (low byte) | Meaning |
 |---|---|
 | 8 / 9 | `v1.5.0` .. `v1.5.2` (wide-copy gate on / off) |
-| 10 / 11, 12 / 13 | intermediate `work/a151-n10-tip-cache-fixes` rounds, never released |
-| 14 / 15 | `v1.6.0` with the serving switches off |
-| 16 / 17 | `v1.6.0`, serving switches off, `--kv-admission-cap` |
-| 114 / 115 | `v1.6.0` with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` (default) |
-| 116 / 117 | the same with `--kv-admission-cap` |
+| 10 / 11, 12 / 13, 14 / 15 (16 / 17, 114..117) | intermediate `work/a151-n10-tip-cache-fixes` rounds, never released (14 / 15 had a cross-rank reservation vote after every step, about 1.2 ms per decode step) |
+| 18 / 19 | `v1.6.0` with the serving switches off |
+| 20 / 21 | `v1.6.0`, serving switches off, `--kv-admission-cap` |
+| 118 / 119 | `v1.6.0` with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` (default) |
+| 120 / 121 | the same with `--kv-admission-cap` |
 
 Of the `v1.6.0` merges only `work/a151-n10-tip-cache-fixes` changes scheduler decisions (the revision above);
 `KIMI_PREFILL_DSA_THRESH`, `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` are kernel-side and agreed

@@ -65,8 +65,9 @@ extern "C" {
 #endif
 // 12 / 13: retry refused subsets, fence partial plans, and quote reclaimable replica heads.
 // 14 / 15: reserve staged decode KV during planning, fence restores and credit matching head leaves before publication.
+// 18 / 19: use the pre-forward admission decision without a second status vote after every step.
 // Build switches (and the run-time KV admission cap) that change proposals or scheduling decisions add one bit each
-// above bit 7, so a build with all of them off uses 14 / 15: SCHED_V7_DECISION_POLICY_VERSION is defined in
+// above bit 7, so a build with all of them off uses 18 / 19: SCHED_V7_DECISION_POLICY_VERSION is defined in
 // sched_policy_version.h (included above, outside the C linkage block), with the one switch table of all packages.
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).

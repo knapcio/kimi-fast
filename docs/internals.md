@@ -619,8 +619,9 @@ when the stored KV and KDA formats are unchanged:
 | `9` | The same as `8` with the wide-copy gate off (`KIMI_WIDE_COPY_GATE=0`) |
 | `10 / 11` | Restore preparation is agreed before a sharded KV gather. Disk restores pin their RAM ancestors. |
 | `12 / 13` | Refused subsets yield to runnable peers. Partial plans can fence and retry before launch. Admission credits reclaimable replicas across the requested head pages. |
-| `14 / 15` | Decode reserves KV before launch. Restore votes cover copy completion. Admission credits matching replica leaves until publication. `v1.6.0` with the serving switches off; `16 / 17` with `--kv-admission-cap` (ordered allocation quote) |
-| `114 / 115` | `v1.6.0` default: the same with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` on (their bits `26..28` added); `116 / 117` with `--kv-admission-cap` |
+| `14 / 15` | Decode reserves KV before launch. Restore votes cover copy completion. Admission credits matching replica leaves until publication. `16 / 17` with `--kv-admission-cap` (ordered allocation quote); never released |
+| `18 / 19` | Successful steps omit the final reservation vote; refused plans still agree before retry. `v1.6.0` with the serving switches off; `20 / 21` with `--kv-admission-cap` |
+| `118 / 119` | `v1.6.0` default: the same with any of `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE`, `KIMI_COALESCE_COLD_PREFIX` on (their bits `26..28` added); `120 / 121` with `--kv-admission-cap` |
 
 ### When ranks disagree
 
