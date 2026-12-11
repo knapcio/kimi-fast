@@ -16,7 +16,7 @@ and `KIMI_COALESCE_COLD_PREFIX` default on. The run-time options `--kv-admission
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0x40dde4bb` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0x5c8addf7` and NVMe fingerprint crc
 `0x80295202`. The fingerprint differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default
 build use) by `KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so a `v1.5.2` default build uses a different
 NVMe key from `v1.5.0` and `v1.5.1`. `--turbo` keys entries of its own as before.
@@ -84,7 +84,7 @@ thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DE
 
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
-`SCHED_V7_DECISION_POLICY_VERSION` uses base 14 with the wide-copy gate on and 15 with it off, plus one bit per switch
+`SCHED_V7_DECISION_POLICY_VERSION` uses base 18 with the wide-copy gate on and 19 with it off, plus one bit per switch
 and 100 when any of bits 26..28 are set. The default build has `0x1c000072`. The host test checks that every single switch and every
 pair of switches gives a distinct version.
 

@@ -1,13 +1,12 @@
 // engine_api.cu — KimiEngine lifecycle/allocation, single-stream/batch dispatch & C ABI entrypoints
 #include "engine_state.h"
 #include "short_routed.cuh"
-#include "engine_ctrl.h"
 #include "spec_horizon.hpp"
 #include "d2_sibling.h"
 #include "dspark_passes.h"
 #include "../sched_v7/prefill_pick.h"
 #include "../sched_v7/restore_ancestors.h"
-#include "../sched_v7/tip_retry.h"
+#include "batch_step_control.h"
 #include "../sched_v7/prefill_plan.h"
 
 static_assert(SCHED_V7_PLAN_PAGE_TOKENS == SCHED_PAGE_TOKENS, "prefill_plan.h assumes the scheduler page size");
@@ -2582,29 +2581,6 @@ namespace {
 
 using namespace kimi::ctrl;
 
-// Rank zero owns the copy proposal. All ranks enter the same target path even
-// when only rank zero has a corpus match. The small no-copy packet stays fixed.
-bool broadcast_batch_step(kimi::KimiEngine& e, const uint32_t* ids, uint32_t count) {
-    struct {
-        CtrlCmd cmd;
-        uint32_t words[KIMI_BATCH_MAX_CONCURRENCY + 4u * KIMI_MAX_VERIFY_ROWS];
-    } packet;
-    packet.cmd = {CTRL_BATCH_STEP, 0, count, uint32_t(e.wide_results)};
-    std::copy_n(ids, count, packet.words);
-    size_t words = count;
-    if (e.wide_results) {
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t rows = e.copy_rows(ids[i], KIMI_MAX_VERIFY_ROWS);
-            if (!rows) continue;
-            packet.cmd.seq_id |= 1u << i;
-            packet.words[words++] = rows;
-            std::copy_n(e.batch_seqs[ids[i]].copy_tokens, rows - 1, packet.words + words);
-            words += rows - 1;
-        }
-    }
-    return kimi_comm_v5_bcast_ctrl(e.comm, &packet, sizeof(CtrlCmd) + words * sizeof(uint32_t)) != 0;
-}
-
 bool receive_batch_step(kimi::KimiEngine& e, const CtrlCmd& cmd, uint32_t* ids) {
     if (cmd.start_pos > 1 || (cmd.seq_id >> cmd.count) ||
         ((cmd.start_pos || cmd.seq_id) && cmd.count > 1) || (cmd.seq_id && !cmd.start_pos)) return false;
@@ -3443,7 +3419,7 @@ static int32_t fail_c1_post_verify(kimi::KimiEngine* eng, int32_t rc) {
             kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
         }
     }
-    return rc;
+    return rc == KIMI_BATCH_ERR_ADMISSION ? KIMI_BATCH_ERR_STATE : rc;
 }
 
 // Post-verify bookkeeping kept identical on all ranks: session history, SAM ingest/feedback and
@@ -4537,28 +4513,6 @@ int32_t exec_batch_acquire_local(
     if (out_seq_id) *out_seq_id = sid;
     if (out_prefix_hit_tokens) *out_prefix_hit_tokens = pm.matched_tokens;
     return KIMI_BATCH_OK;
-}
-
-// Non-destructive cross-rank agreement for operations that may return recoverable KIMI_BATCH_ERR_ADMISSION.
-// Uses ctrl_allreduce_and_bytes (never closes ctrl_fds on unanimous OK or unanimous ADMISSION) and
-// falls through to fatal sync_ctrl_status only on hard errors or cross-rank disagreement.
-int32_t agree_recoverable_status(kimi::KimiEngine* eng, int32_t local_rc) {
-    if (!eng || !eng->has_ctrl) return local_rc;
-    local_rc = eng->with_sched_fault(local_rc);
-    uint8_t local_b = (local_rc == KIMI_BATCH_OK) ? 1u
-                    : ((local_rc == KIMI_BATCH_ERR_ADMISSION) ? 2u : 0u);
-    uint8_t global_b = 0u;
-    if (kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_b, &global_b, 1u) == 0) {
-        return (local_rc != KIMI_BATCH_OK && local_rc != KIMI_BATCH_ERR_ADMISSION)
-                   ? local_rc : KIMI_BATCH_ERR_RDMA;
-    }
-    if (global_b == 1u) return KIMI_BATCH_OK;
-    if (global_b == 2u) return KIMI_BATCH_ERR_ADMISSION;
-    int32_t non_adm_rc = (local_rc != KIMI_BATCH_OK && local_rc != KIMI_BATCH_ERR_ADMISSION)
-                             ? local_rc : KIMI_BATCH_ERR_STATE;
-    int32_t fatal_rc = eng->sync_ctrl_status(non_adm_rc);
-    return (fatal_rc != KIMI_BATCH_OK && fatal_rc != KIMI_BATCH_ERR_ADMISSION)
-               ? fatal_rc : KIMI_BATCH_ERR_STATE;
 }
 
 #if KIMI_DSPARK_CTX_WITH_TIP
@@ -5878,12 +5832,10 @@ struct C1DecodeStep {
                 kimi::reset_synced_dsa_scr(&eng->batch_arena);
             }
             if (!det_need_ctrl_sync && eng->has_ctrl && eng->comm) {
-                // Fail-closed: poison local RDMA fault_flag and immediately close TCP ctrl sockets
-                // (allreduce_and_bytes sees ctl_has_fault and closes ctrl_fds without blocking) so
-                // healthy peers fail fast instead of hanging.
-                kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
-                uint8_t abort_b = 0u;
-                (void)kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &abort_b, &abort_b, 1u);
+                // This plan needs neither a new page nor a writable root. An unexpected
+                // refusal is a fault, never permission to enter the collective tip retry.
+                kimi::stop_control_mesh(eng, pre_rc);
+                if (pre_rc == KIMI_BATCH_ERR_ADMISSION) return KIMI_BATCH_ERR_STATE;
             }
             return pre_rc;
         }
@@ -6432,7 +6384,7 @@ int32_t exec_batch_conc_pf_v7_chunk(
     } catch (const std::bad_alloc&) {
         fst = SCHED_ERR_OOM;
     }
-    int32_t fin_rc = c1_map_sched_err(fst);
+    int32_t fin_rc = fst == SCHED_ERR_ADMISSION ? KIMI_BATCH_ERR_STATE : c1_map_sched_err(fst);
     if (eng->has_ctrl) fin_rc = eng->sync_ctrl_status(fin_rc);
     if (fin_rc != KIMI_BATCH_OK) {
         if (eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
@@ -6574,7 +6526,8 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
     int32_t rc = eng->exec_batched_forward_v8(&sid, 1, res);
     unwind.armed = false;
     // An asynchronous commit failure must never surface as accepted tokens.
-    if (!release_borrowed_arena(eng) && rc == KIMI_BATCH_OK) rc = KIMI_BATCH_ERR_CUDA;
+    if (!release_borrowed_arena(eng) && (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION))
+        rc = KIMI_BATCH_ERR_CUDA;
 #if KIMI_MLA_LOCAL_MIRROR
     ticket.finish(rc == KIMI_BATCH_OK);
 #endif
@@ -6587,26 +6540,6 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
 #endif
     return rc;
 }
-
-extern "C++" {
-// A refused reservation may yield to another candidate only after every rank has had a chance to fence.
-template<class Step>
-static int32_t run_reservation(kimi::KimiEngine* eng, Step attempt) {
-    auto step = [&] { return agree_recoverable_status(eng, attempt()); };
-#if KIMI_PARTIAL_TIP_CACHE
-    return kimi::sched::step_with_tip_retry(eng->sched, step, [&](uint8_t local, uint8_t& agreed) {
-        return !eng->has_ctrl || kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local, &agreed, 1);
-    }, [&] {
-        bool ok = eng->wait_pending_side_commit(eng->stream_main, true) &&
-                  cudaStreamSynchronize(eng->stream_main) == cudaSuccess;
-        if (ok) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
-        return eng->sync_ctrl_status(eng->with_sched_fault(ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA));
-    });
-#else
-    return step();
-#endif
-}
-}  // extern "C++"
 
 // One concurrent prefill slice. The candidate the rule chooses (sched_v7/prefill_pick.h) runs; when its reservation is
 // refused before any forward (KIMI_BATCH_ERR_ADMISSION, agreed on every rank, nothing changed), the next candidate by
@@ -7709,18 +7642,15 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
     }
     return KIMI_FAST_OK;
     } catch (const std::bad_alloc&) {
-        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
-            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        kimi::stop_control_mesh(h ? h->eng : nullptr, KIMI_BATCH_ERR_OOM);
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_run_follower\n");
         return KIMI_FAST_ERR_OOM;
     } catch (const std::exception& e) {
-        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
-            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        kimi::stop_control_mesh(h ? h->eng : nullptr, KIMI_BATCH_ERR_CUDA);
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_run_follower: %s\n", e.what());
         return KIMI_FAST_ERR_CUDA;
     } catch (...) {
-        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
-            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        kimi::stop_control_mesh(h ? h->eng : nullptr, KIMI_BATCH_ERR_CUDA);
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_run_follower\n");
         return KIMI_FAST_ERR_CUDA;
     }
@@ -7879,18 +7809,15 @@ int32_t kimi_fast_batch_step_wide(
     }
     return rc;
     } catch (const std::bad_alloc&) {
-        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
-            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        kimi::stop_control_mesh(h ? h->eng : nullptr, KIMI_BATCH_ERR_OOM);
         std::fprintf(stderr, "[kimi_fast] C++ std::bad_alloc in kimi_fast_batch_step\n");
         return KIMI_BATCH_ERR_OOM;
     } catch (const std::exception& e) {
-        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
-            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        kimi::stop_control_mesh(h ? h->eng : nullptr, KIMI_BATCH_ERR_CUDA);
         std::fprintf(stderr, "[kimi_fast] C++ exception in kimi_fast_batch_step: %s\n", e.what());
         return KIMI_BATCH_ERR_CUDA;
     } catch (...) {
-        if (h && h->eng && h->eng->has_ctrl && h->eng->comm)
-            kimi_comm_v5_inject_error(h->eng->comm, COMM_V5_ERR_STOPPED);
+        kimi::stop_control_mesh(h ? h->eng : nullptr, KIMI_BATCH_ERR_CUDA);
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_batch_step\n");
         return KIMI_BATCH_ERR_CUDA;
     }

@@ -571,6 +571,7 @@ when the stored KV and KDA formats are unchanged:
 | `10 / 11` | Restore preparation is agreed before a sharded KV gather. Disk restores pin their RAM ancestors. |
 | `12 / 13` | Refused subsets yield to runnable peers. Partial plans can fence and retry before launch. Admission credits reclaimable replicas across the requested head pages. |
 | `14 / 15` | Decode reserves KV before launch. Restore votes cover copy completion. Admission credits matching replica leaves until publication. |
+| `18 / 19` | Successful steps omit the final reservation vote. Refused plans still agree before retry. |
 
 ### When ranks disagree
 

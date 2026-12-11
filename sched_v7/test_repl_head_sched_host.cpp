@@ -18,11 +18,12 @@
 #include "sched_internal.h"
 #include "restore_ancestors.h"
 #include "prefill_pick.h"
-#include "tip_retry.h"
+#include "../src/batch_step_control.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -129,6 +130,91 @@ bool grow(SchedEngine* e, uint32_t sid, uint32_t n, uint32_t seed) {
     uint32_t slot = SCHED_INVALID_SLOT, need = 0;
     if (sched_v7_c1_prepare_step(e, sid, end, 0u, 1u, &slot, &need, 0) != SCHED_OK) return false;
     return sched_v7_c1_finalize_step(e, sid, toks.data(), n, 0u, (end % kPage == 0u) ? 1u : 0u, slot, 0) == SCHED_OK;
+}
+
+// Count point-to-point sends on the control transport. GPU work is omitted; the
+// command, reservation wrapper and scheduler prepare/finalize run as in serving.
+struct StepWire {
+    uint32_t rank;
+    unsigned sends = 0;
+    CommV5Status fault = COMM_V5_OK;
+    uint8_t peer_mask = 0xff;
+
+    friend int kimi_comm_v5_bcast_ctrl(StepWire* w, const void* data, size_t size) {
+        CHECK(w->rank == 0 && size == sizeof(kimi::ctrl::CtrlCmd) + sizeof(uint32_t));
+        CHECK(static_cast<const kimi::ctrl::CtrlCmd*>(data)->op == kimi::ctrl::CTRL_BATCH_STEP);
+        w->sends += kWorld - 1;
+        return 1;
+    }
+    friend int kimi_comm_v5_ctrl_allreduce_and_bytes(StepWire* w, const uint8_t* src, uint8_t* dst, size_t size) {
+        w->sends += w->rank ? 1 : kWorld - 1;
+        for (size_t i = 0; i < size; ++i) dst[i] = src[i] & w->peer_mask;
+        return 1;
+    }
+    friend CommV5Status kimi_comm_v5_get_error(StepWire* w) { return w->fault; }
+};
+
+struct StepControlEngine {
+    SchedEngine* sched;
+    StepWire* comm;
+    bool has_ctrl = true, wide_results = false;
+    cudaStream_t stream_main{};
+    struct { uint32_t copy_tokens[KIMI_MAX_VERIFY_ROWS]; } batch_seqs[1]{};
+    uint32_t copy_rows(uint32_t, uint32_t) { return 0; }
+    int32_t with_sched_fault(int32_t rc) { return sched_v7_fault_status(sched) == SCHED_OK ? rc : KIMI_BATCH_ERR_CUDA; }
+    bool wait_pending_side_commit(cudaStream_t, bool) { std::abort(); }
+    int32_t sync_ctrl_status(int32_t rc) { CHECK(rc != KIMI_BATCH_OK); return rc; }
+    friend void stop_control_mesh(StepControlEngine* e, int32_t) { e->comm->fault = COMM_V5_ERR_STOPPED; }
+};
+
+void test_decode_step_control_messages() {
+    for (uint32_t context : {65536u, 131072u}) {
+        unsigned sends = 0;
+        const auto prompt = make_prompt(context + 1u, 191);
+        for (uint32_t rank = 0; rank < kWorld; ++rank) {
+            auto scheduler = make_engine(64, rank);
+            CHECK(scheduler);
+            if (!scheduler) return;
+            const uint32_t sid = run_prefill(scheduler.get(), prompt);
+            CHECK(sid != SCHED_INVALID_SEQ);
+            if (sid == SCHED_INVALID_SEQ) return;
+            CHECK(grow(scheduler.get(), sid, 1, 192));  // first post-prefill decode, outside the count
+            const uint32_t pos = scheduler->seqs[sid].committed_pos;
+            StepWire wire{rank};
+            StepControlEngine e{scheduler.get(), &wire};
+            if (!rank) CHECK(kimi::ctrl::broadcast_batch_step(e, &sid, 1));
+            const int32_t rc = kimi::ctrl::run_reservation(&e, [&] {
+                uint32_t slot, need;
+                if (sched_v7_c1_prepare_step(e.sched, sid, pos + KIMI_MAX_DECODE_M, 0, 0, &slot, &need, 0) != SCHED_OK)
+                    return KIMI_BATCH_ERR_STATE;
+                const uint32_t token = 7;
+                return sched_v7_c1_finalize_step(e.sched, sid, &token, 1, 0, 0, slot, 0) == SCHED_OK
+                    ? KIMI_BATCH_OK : KIMI_BATCH_ERR_STATE;
+            });
+            CHECK(rc == KIMI_BATCH_OK && e.sched->seqs[sid].committed_pos == pos + 1);
+            sends += wire.sends;
+            const auto sent = wire.sends;
+            CHECK(kimi::ctrl::run_reservation(&e, [] { return KIMI_BATCH_ERR_ADMISSION; }) == KIMI_BATCH_ERR_ADMISSION);
+            CHECK(wire.sends > sent);
+            // A peer that stops during an agreed refusal prevents a fence or retry.
+            wire.peer_mask = 0;
+            unsigned attempts = 0;
+            CHECK(kimi::ctrl::run_reservation(&e, [&] { ++attempts; return KIMI_BATCH_ERR_ADMISSION; })
+                  == KIMI_BATCH_ERR_STATE);
+            CHECK(attempts == 1 && wire.fault == COMM_V5_ERR_STOPPED);
+            wire.peer_mask = 0xff;
+            // A sticky local error on either side of admission cannot become a retry.
+            e.sched->fault = SCHED_ERR_CUDA;
+            for (int32_t soft : {KIMI_BATCH_OK, KIMI_BATCH_ERR_ADMISSION}) {
+                wire.fault = COMM_V5_OK;
+                CHECK(kimi::ctrl::run_reservation(&e, [&] { return soft; }) == KIMI_BATCH_ERR_CUDA);
+                CHECK(wire.fault == COMM_V5_ERR_STOPPED);
+            }
+        }
+        // v1.5.2 sends CTRL_BATCH_STEP once to each follower on a warm within-page decode.
+        CHECK(sends == kWorld - 1);
+        std::printf("  C=1 decode at %u: %u control messages across %u ranks\n", context, sends, kWorld);
+    }
 }
 
 void release(SchedEngine* e, uint32_t sid) {
@@ -1864,6 +1950,7 @@ int main(int argc, char** argv) {
     CHECK(sched_v7_decision_policy_version(0u) == SCHED_V7_DECISION_POLICY_VERSION);
     CHECK(sched_v7_decision_policy_version(1u) ==
           SCHED_V7_DECISION_POLICY_VERSION + SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP + 2u);
+    test_decode_step_control_messages();
     test_short_requests_window();
     test_shared_entry_kept();
 #if KIMI_REPL_HEAD_DEMOTE
