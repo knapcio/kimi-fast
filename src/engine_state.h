@@ -12,6 +12,7 @@
 #include "kimi_pack_bridge.h"
 #include "turbo_boot.h"
 #include "z2b_boot.h"
+#include "edv_special.h"
 #include "startup_digest.h"
 #include "short_suffix.h"
 #include "remote_kv_cache.h"
@@ -1200,6 +1201,9 @@ struct KimiEngine {
     // 0 disarms it; written only together with the step state (same pinned-buffer generation).
     float*         d_edv_path_prob = nullptr;
     float*         h_pinned_edv_path_prob = nullptr;
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    std::vector<uint32_t> edv_special_ids;
+#endif
     uint32_t       edv_max_u = 0u;
     bool           edv_renorm = true;  // kimi::turbo_edv_renorm() of this build (meaningful only with edv_max_u > 0)
 #if KIMI_TURBO_BATCH_EDV
@@ -1217,7 +1221,7 @@ struct KimiEngine {
     bool           cms_bf16 = false;
     bool           edv_armed = false;
     // Set by exec_verify_local: the last verify used EDV or dynamic K, so its accepted draft rows (rows >= 1)
-    // are lossy. The C=1 batch commit then calls sched_v7_seq_disable_prefix_publish before committing n_acc > 1.
+    // may carry lossy state. The C=1 batch commit then calls sched_v7_seq_disable_prefix_publish before committing n_acc > 1.
     bool           last_verify_tree_filtered = false;
     uint32_t*      d_out_tokens = nullptr;
     uint32_t*      h_pinned_tokens = nullptr;
@@ -1479,6 +1483,12 @@ struct KimiEngine {
         if (!wait_h2d_pinned()) return false;
         last_host_state = s;
         std::memcpy(h_pinned_state, &s, sizeof(KimiStepState));
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+        if (s.active_rows >= 2u && (s.flags & 2u) &&
+            ((turbo && decode_dynk::kEnabled) || (d_edv_path_prob && edv_path_prob))) {
+            h_pinned_state->flags = edv_step_flags(edv_special_ids, s);
+        }
+#endif
         bool copied = cudaMemcpyAsync(d_state, h_pinned_state, sizeof(KimiStepState),
                                       cudaMemcpyHostToDevice, st) == cudaSuccess;
         if (copied && d_edv_path_prob != nullptr && (edv_path_prob != nullptr || (edv_armed && !edv_keep))) {

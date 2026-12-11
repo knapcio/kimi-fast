@@ -192,6 +192,9 @@ static constexpr uint32_t MOE_EDV_CTRL_KEEP_GATES = 1u << 31;
 template <uint32_t Inst = 0u>
 __device__ __forceinline__ void moe_edv_filter(
     uint32_t tid, uint32_t M, const float* __restrict__ path_prob, uint32_t max_u, bool renorm,
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    uint32_t exact_rows,
+#endif
     uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates, uint32_t& e, float& g)
 {
     __shared__ uint32_t s_first[KIMI_EXPERTS];  // lowest pick index of each expert (its owner)
@@ -220,7 +223,13 @@ __device__ __forceinline__ void moe_edv_filter(
         if (ob > best_b || (ob == best_b && ok < best_k)) { best_b = ob; best_k = ok; }
     }
     const uint32_t pin_k = (best_b != 0u) ? best_k : 0u;
-    const bool pin_pick = valid && (r == 0u || k == pin_k);
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    // Exact rows pin their union before the candidate budget and bypass gate rewriting.
+    const bool exact = r == 0u || (exact_rows & (1u << r)) != 0u;
+#else
+    const bool exact = r == 0u;
+#endif
+    const bool pin_pick = valid && (exact || k == pin_k);
 
     for (uint32_t i = tid; i < KIMI_EXPERTS; i += 256u) {
         s_first[i] = MOE_EDV_DROPPED;
@@ -274,7 +283,7 @@ __device__ __forceinline__ void moe_edv_filter(
     }
     __syncthreads();
 
-    const bool keep = valid && (r == 0u || (s_info[e] & (MOE_EDV_PINNED | MOE_EDV_KEPT)) != 0u);
+    const bool keep = valid && (exact || (s_info[e] & (MOE_EDV_PINNED | MOE_EDV_KEPT)) != 0u);
     // Per-row sanitized sums over the row's 16 lanes (one half-warp), fixed butterfly order: every lane gets the
     // same bits, and a fully kept row has kept_sum == orig_sum bit for bit.
     float orig_sum = gs;
@@ -284,7 +293,7 @@ __device__ __forceinline__ void moe_edv_filter(
         orig_sum += __shfl_xor_sync(0xFFFFFFFFu, orig_sum, off, 16);
         kept_sum += __shfl_xor_sync(0xFFFFFFFFu, kept_sum, off, 16);
     }
-    if (r == 0u || !valid) return;
+    if (exact || !valid) return;
     if (!keep) {
         e = MOE_EDV_DROPPED;
         g = 0.0f;
@@ -359,7 +368,7 @@ __device__ __forceinline__ MoeDynkPlan moe_dynk_choose(
 
 template <uint32_t Pct, bool UnionAware>
 __device__ __forceinline__ void moe_decode_dynk_filter(
-    uint32_t tid, uint32_t M, uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates,
+    uint32_t tid, uint32_t M, uint32_t exact_rows, uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates,
     uint32_t* votes, uint32_t* counts, uint32_t& e, float& g)
 {
     const uint32_t r = tid >> 4u, k = tid & 15u;
@@ -368,7 +377,8 @@ __device__ __forceinline__ void moe_decode_dynk_filter(
     const uint32_t half = (tid & 16u) ? 0xffff0000u : 0xffffu;
     const bool bad = (__ballot_sync(0xffffffffu, live && !(isfinite(g) && g >= 0.0f)) & half) != 0u;
     const float total = moe_dynk_row_sum(gv);
-    const bool filter = r != 0u && !bad && total > 0.0f && isfinite(__fmul_rn(total, 100.0f));
+    // Exact rows still contribute their full routes to every union plan.
+    const bool filter = !(exact_rows & (1u << r)) && !bad && total > 0.0f && isfinite(__fmul_rn(total, 100.0f));
     uint32_t rank = 0u;
     float ahead = 0.0f;
 #pragma unroll
@@ -504,17 +514,27 @@ void kimi_moe_group_dispatch_kernel(
             }
         }
     }
+    uint32_t exact_rows = 1u;
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    if constexpr (kFiltered) {
+        if (d_state) exact_rows |= d_state->flags >> 16;
+    }
+#endif
     if constexpr (Edv) {
         // Armed only for a tree-mode speculative verify (host writes path_prob[0] = 1.0f) with >= 2 rows.
         if (M >= 2u && d_state != nullptr && (d_state->flags & 2u) != 0u && edv_path_prob[0] == 1.0f) {
             moe_edv_filter(tid, M, edv_path_prob, edv_ctrl & ~MOE_EDV_CTRL_KEEP_GATES,
-                           (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u, const_cast<uint32_t*>(topk_ids),
+                           (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u,
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+                           exact_rows,
+#endif
+                           const_cast<uint32_t*>(topk_ids),
                            const_cast<float*>(topk_gates), e, g);
         }
     }
     if constexpr (DynPct != 0u) {
         if (apply_dynk) {
-            moe_decode_dynk_filter<DynPct, UnionAware>(tid, M, const_cast<uint32_t*>(topk_ids),
+            moe_decode_dynk_filter<DynPct, UnionAware>(tid, M, exact_rows, const_cast<uint32_t*>(topk_ids),
                                                        const_cast<float*>(topk_gates), scratch.votes, sm_cnt, e, g);
         }
     }
@@ -528,14 +548,15 @@ void kimi_moe_group_dispatch_kernel(
     if constexpr (DynPct != 0u) {
         // Union of the filtered launch (block-uniform condition): experts with at least one surviving pick.
         if (dynk_counts != nullptr && apply_dynk) {
-            const uint32_t picks = __syncthreads_count(tid >= 16u && tid < total_picks && e < KIMI_EXPERTS);
+            const uint32_t eligible = ((1u << M) - 1u) & ~exact_rows;
+            const uint32_t picks = __syncthreads_count((eligible & (1u << (tid >> 4u))) && e < KIMI_EXPERTS);
             uint32_t u = 0u;
             for (uint32_t i = 0u; i < (KIMI_EXPERTS + 255u) / 256u; i++) {
                 const uint32_t ee = i * 256u + tid;
                 u += uint32_t(__syncthreads_count(ee < KIMI_EXPERTS && sm_cnt[ee] != 0u));
             }
             if (tid == 0u) {
-                atomicAdd(dynk_counts + decode_dynk::kCountRows, (unsigned long long)(M - 1u));
+                atomicAdd(dynk_counts + decode_dynk::kCountRows, (unsigned long long)__popc(eligible));
                 atomicAdd(dynk_counts + decode_dynk::kCountPicks, (unsigned long long)picks);
                 atomicAdd(dynk_counts + decode_dynk::kCountUnion, (unsigned long long)u);
                 atomicAdd(dynk_counts + decode_dynk::kCountLaunches, 1ull);
@@ -557,7 +578,11 @@ void kimi_moe_group_dispatch_kernel(
         // Armed only for a tree-mode speculative verify (host writes path_prob[0] = 1.0f) with >= 2 rows.
         if (M >= 2u && d_state != nullptr && (d_state->flags & 2u) != 0u && edv_path_prob[0] == 1.0f) {
             moe_edv_filter(tid, M, edv_path_prob, edv_ctrl & ~MOE_EDV_CTRL_KEEP_GATES,
-                           (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u, const_cast<uint32_t*>(topk_ids),
+                           (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u,
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+                           d_state->flags >> 16,
+#endif
+                           const_cast<uint32_t*>(topk_ids),
                            const_cast<float*>(topk_gates), e, g);
         }
         if (tid < total_picks && e < KIMI_EXPERTS) {
@@ -842,7 +867,11 @@ void kimi_moe_edv_filter_segments_kernel(uint32_t* __restrict__ topk_ids, float*
         g = gates[tid];
     }
     moe_edv_filter<1u>(tid, m, segs->path_prob + r0, edv_ctrl & ~MOE_EDV_CTRL_KEEP_GATES,
-                       (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u, ids, gates, e, g);
+                       (edv_ctrl & MOE_EDV_CTRL_KEEP_GATES) == 0u,
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+                       segs->exact_rows[s],
+#endif
+                       ids, gates, e, g);
 }
 
 void launch_moe_edv_filter_segments(

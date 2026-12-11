@@ -65,6 +65,13 @@ int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
     return 0;
 }
 
+int kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t cap,
+                               const uint32_t* ids, uint32_t count, void** out) {
+    const uint32_t expected[] = {0, 1, 2, 3, 14};
+    if (count != 5 || memcmp(ids, expected, sizeof(expected)) || cap != 1) return -1;
+    return kimi_fast_init(cfg, out);
+}
+
 int kimi_fast_prefill_chunk(void* handle, uint32_t seq_id, const uint32_t* tokens,
                             uint32_t num_tokens, uint32_t start_pos, uint32_t* out_next_token) {
     (void)seq_id;
@@ -135,8 +142,8 @@ fn build_mock_lib(dir: &Path) -> PathBuf {
     lib_path
 }
 
-fn mock_tokenizer() -> KimiTokenizer {
-    let tok_json = json!({
+fn mock_tokenizer_json() -> Value {
+    json!({
         "version": "1.0",
         "truncation": null,
         "padding": null,
@@ -167,8 +174,35 @@ fn mock_tokenizer() -> KimiTokenizer {
                 "Hi": 15
             }
         }
-    });
-    KimiTokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap()).unwrap()
+    })
+}
+
+fn mock_tokenizer() -> KimiTokenizer {
+    KimiTokenizer::from_bytes(&serde_json::to_vec(&mock_tokenizer_json()).unwrap()).unwrap()
+}
+
+#[test]
+fn guarded_turbo_init_receives_tokenizer_ids_on_every_rank() {
+    let dir = std::env::temp_dir().join(format!("kimi_edv_init_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib_path = build_mock_lib(&dir);
+    let mut tok = mock_tokenizer_json();
+    let added = tok["added_tokens"].as_array_mut().unwrap();
+    let mut extra = added[3].clone();
+    extra["id"] = json!(14);
+    extra["content"] = json!("!");
+    added.insert(0, extra);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+    for rank in 0..6 {
+        let params = InitParams {
+            rank, world_size: 6, max_context: 2048, max_batch_rows: 16,
+            enable_ec_mxfp8: false, enable_dspark: false, enable_l2_prefetch: false,
+            pack_path: &dir, rdma_devs: "", peers: "", spec_len: 1, tree_budget: None,
+        };
+        let lib = KimiFastLib::load(Some(&lib_path)).unwrap();
+        FastEngine::open_with_options(lib, &params, true, true).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 async fn read_body(resp: http::Response<kimi_serve::http::RespBody>) -> (StatusCode, String) {

@@ -41,6 +41,7 @@
 #endif
 #include "mla_local_mirror.h"
 #include "startup_digest.h"
+#include "edv_special.h"
 #include "decode_pipeline_layout.h"
 #include "../prefill_v7/moe_down_plan.h"
 #include "profile_schedule.h"
@@ -687,6 +688,23 @@ void expect_startup_only_diff(const char* what, const StartupDigest& other, cons
           "%s: changes the NVMe fingerprint", what);
 }
 
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+void test_edv_special() {
+    const std::vector<uint32_t> ids{7, 42, 900};
+    auto d = turbo_build_digest(false);
+    d.switch_flags |= kimi::startup_decode_dynk_flags(true);
+    auto key = default_cache_key();
+    const auto base = kimi::startup_digest_fingerprint_input(d, key);
+    d.switch_flags |= kimi::kStartupSwitchEdvSpecial;
+    key.edv_special_hash = kimi::edv_special_hash(ids);
+    const auto a = kimi::startup_digest_fingerprint_input(d, key);
+    key.edv_special_hash = kimi::edv_special_hash({7, 43, 900});
+    const auto b = kimi::startup_digest_fingerprint_input(d, key);
+    CHECK(a.spec_dyn_m8_bits != b.spec_dyn_m8_bits && a.mla_mirror_window ==
+          (base.mla_mirror_window | kimi::kStartupSwitchEdvSpecial), "guarded turbo cache keys");
+}
+#endif
+
 // Every package switch outside config_flags has its own switch_flags bit, the all-off build keeps the pinned bytes,
 // the wire-only switches leave the NVMe fingerprint alone and every arithmetic switch moves it to a value of its own
 // (also together with the others and with the Q14.17 config_flags switch).
@@ -731,6 +749,7 @@ void test_switch_flags_bits() {
         const StartupDigest got = kimi::startup_digest_fingerprint_input(d, default_cache_key());
         StartupDigest want = kimi::startup_digest_fingerprint_input(def, default_cache_key());
         want.mla_mirror_window |= b;
+        if (b == kimi::kStartupSwitchEdvSpecial) want.spec_dyn_m8_bits = default_cache_key().edv_special_hash;
         if (b == kimi::kStartupSwitchShortSuffixDecode) {
             // The short-suffix build also hashes the effective per-layer WHT masks (startup_digest_fingerprint_bytes).
             std::memcpy(want.moe_wht_in_layers, d.moe_wht_in_layers, sizeof(want.moe_wht_in_layers));
@@ -1371,6 +1390,9 @@ int main() {
     test_switch_bit_table();
     test_p151_turbo_switch_sets();
     test_switch_flags_bits();
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    test_edv_special();
+#endif
     test_router_row_modes();
     test_irls_variants();
     test_mismatch_report();

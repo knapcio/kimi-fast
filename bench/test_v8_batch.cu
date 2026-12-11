@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "short_suffix_mesh.cuh"
+#include "test_edv_special.cuh"
 
 static const char* get_model_dir() {
     const char* d = std::getenv("KIMI_FAST_MODEL");
@@ -3091,6 +3092,22 @@ static int test_profile_steps() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--dynk-special-guard") == 0) {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD && KIMI_TURBO_DECODE_DYNK
+        return edv_special_test::run(get_model_dir(), true);
+#else
+        std::fputs("Rebuild with the special guard and decode dynamic K enabled\n", stderr);
+        return 77;
+#endif
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--edv-special-guard") == 0) {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+        return edv_special_test::run(get_model_dir());
+#else
+        std::fputs("Rebuild with -DKIMI_TURBO_EDV_SPECIAL_GUARD=1\n", stderr);
+        return 1;
+#endif
+    }
     if (argc == 2 && std::strcmp(argv[1], "--d2-sibling") == 0) {
 #if KIMI_TREE_D2_SIBLING
         return test_d2_sibling();

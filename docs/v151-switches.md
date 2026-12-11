@@ -57,7 +57,8 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 16 | `KIMI_TURBO_DECODE_DYNK` | compiled | no |
 | | 17..18 | decode dynamic K policy (3 for union-aware draft rows, 0 when inactive) | effective | yes |
 | | 19..25 | `KIMI_TURBO_DECODE_DYNK_PCT` (integer percent, 0 when inactive) | effective | yes |
-| | 26..31 | free | | |
+| | 26 | `KIMI_TURBO_EDV_SPECIAL_GUARD` | effective for EDV or decode dynamic K | yes (also hashes tokenizer IDs) |
+| | 27..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` 8192–16384 window.
@@ -122,9 +123,13 @@ Build with `-DKIMI_TURBO_DECODE_DYNK=1` and run with `--turbo` to enable policy 
 on layers 9..84. Row 0 stays exact. Draft rows reuse experts after EDV and retain at least
 `KIMI_TURBO_DECODE_DYNK_PCT` percent of each row's surviving gate mass before renormalization. The threshold
 defaults to 85. Use `-DKIMI_TURBO_DECODE_DYNK_PCT=75`, `=80`, or `=85` for the threshold sweep.
-Only builds with `-DKIMI_TURBO_DECODE_DYNK_STATS=1` collect and report the mean kept picks per draft row
+Add `-DKIMI_TURBO_EDV_SPECIAL_GUARD=1` to keep full top-16 IDs and gates for rows consuming a tokenizer
+control token and their direct children, including with EDV disabled. Each rank agrees on the tokenizer ID bitmap.
+Only builds with `-DKIMI_TURBO_DECODE_DYNK_STATS=1` collect and report the mean kept picks per eligible draft row
 and mean union per filtered launch on rank 0 at release and shutdown.
-Tests are `build/host/test_decode_dynk` and `build/test_decode_dynk`.
+Host checks are `build/host/test_decode_dynk` and `build/test_startup_digest_host`. On one GPU,
+`build/test_decode_dynk` checks the MoE outputs and `build/test_v8_batch --dynk-special-guard`
+compares the guarded child’s logits byte-for-byte against full routing with EDV disarmed.
 
 KDA WY prefill (`prefill_v7/kda_wy_v7.cu`): `KIMI_PREFILL_KDA_L2` and `KIMI_PREFILL_KDA_SMEM_OPT` both apply;
 `KIMI_PREFILL_KDA_L2` and `KIMI_TURBO_KDA_FP16` both apply (the FP16 kernels run per L2 slab); with `--turbo` the FP16

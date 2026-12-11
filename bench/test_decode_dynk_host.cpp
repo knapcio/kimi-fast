@@ -1,6 +1,7 @@
 // Host checks for the same threshold comparisons and expert priorities used by the dispatch.
 #include "kimi_decode_dynk.h"
 #include "decode_dynk_reference.h"
+#include "../src/edv_special.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -79,7 +80,34 @@ void test_mass_and_union() {
     }
 }
 
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+void test_special_rows() {
+    // Noncontiguous children of node 1, an ordinary grandchild, and a marker at the last slot.
+    KimiStepState tree{};
+    const std::vector<uint32_t> ids{7, 42, 900};
+    std::fill_n(tree.tree_parent, KIMI_MAX_DECODE_M, 0);
+    tree.tree_parent[0] = -1;
+    tree.tokens[1] = 900;
+    tree.flags = 3;
+    tree.tree_parent[3] = tree.tree_parent[6] = 1;
+    tree.tree_parent[4] = 3;
+    tree.tokens[15] = 42;
+    auto mask = [&](uint32_t rows) {
+        return kimi::edv_exact_rows(ids, tree.tokens, tree.tree_parent, rows);
+    };
+    assert(mask(16) == 0x804bu && mask(4) == 0xbu);
+    tree.active_rows = 4;
+    assert(kimi::edv_step_flags(ids, tree) == ((0xbu << 16) | tree.flags));
+    tree.tokens[0] = 7;
+    assert(mask(16) == 0xffefu);
+    assert(kimi::edv_exact_rows({}, tree.tokens, tree.tree_parent, 16) == 1u);
+}
+#endif
+
 int main() {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    test_special_rows();
+#endif
     using namespace kimi::decode_dynk;
     for (uint32_t pct : {1u, 75u, 80u, 85u, 100u, kPct}) {
         const float total = 100.0f, edge = float(pct);

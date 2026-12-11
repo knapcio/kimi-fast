@@ -274,6 +274,8 @@ constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyShift = 17u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyMask  = 3u << kStartupSwitchTurboDecodeDynkPolicyShift;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPctShift  = 19u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPctMask   = 0x7Fu << kStartupSwitchTurboDecodeDynkPctShift;
+// Bit 26 is effective for either guarded EDV or guarded decode dynamic K.
+constexpr uint32_t kStartupSwitchEdvSpecial = 1u << 26;
 constexpr uint32_t startup_decode_dynk_bits(bool compiled, uint32_t pct, bool turbo) {
     if (!compiled) return 0u;
     const uint32_t pct_bits = (pct << kStartupSwitchTurboDecodeDynkPctShift) & kStartupSwitchTurboDecodeDynkPctMask;
@@ -284,7 +286,7 @@ constexpr uint32_t startup_decode_dynk_flags(bool turbo) {
 }
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
-                                                       kStartupSwitchNearTailCkpt |
+                                                       kStartupSwitchNearTailCkpt | kStartupSwitchEdvSpecial |
                                                        kStartupSwitchTurboDecodeDynkPolicyMask |
                                                        kStartupSwitchTurboDecodeDynkPctMask;
 
@@ -301,7 +303,7 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
     kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
-    kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchTurboDecodeDynk};
+    kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchTurboDecodeDynk, kStartupSwitchEdvSpecial};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 // Multi-bit switch_flags fields (each a value, not a set of switches).
@@ -381,6 +383,7 @@ struct StartupDigestCacheKey {
     uint32_t spec_depth_D;    // KIMI_FAST_SPEC_DEPTH value (default 5), not the live depth
     uint32_t max_decode_m;    // KIMI_MAX_DECODE_M
     uint32_t kda_slab_slots;  // historical default slot count; 0 keeps the digest value (explicit KIMI_FAST_KDA_SLOTS)
+    uint32_t edv_special_hash = 0u;  // tokenizer membership agreed separately on the control mesh
 };
 
 // Canonical NVMe fingerprint input, hashed up to startup_digest_fingerprint_bytes(d). Masks off
@@ -418,7 +421,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.spec_budget_B  = k.spec_budget_B;
     fp.spec_depth_D   = k.spec_depth_D;
     fp.spec_beam_passes = startup_digest_spec_passes(1u, 0u, 1000u);
-    fp.spec_dyn_m8_bits = 0x3f800000u;
+    fp.spec_dyn_m8_bits = (d.switch_flags & kStartupSwitchEdvSpecial) ? k.edv_special_hash : 0x3f800000u;
     fp.batch_spec_cfg = (fp.batch_spec_cfg & ~0xFFFFu) | (k.max_decode_m << 8u) | 6u;
     fp.spec_dyn_m     &= 1u;
     fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only

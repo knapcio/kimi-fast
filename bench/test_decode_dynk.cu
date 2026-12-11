@@ -23,6 +23,7 @@ int main() {
 
 #include "../src/kernels_moe_trellis.cu"
 #include "decode_dynk_reference.h"
+#include "../src/edv_special.h"
 
 using namespace kimi;
 
@@ -147,6 +148,7 @@ struct Launch {
     bool edv;
     Rule rule;
     uint32_t bound;
+    uint32_t exact_rows = 0u;
 };
 
 struct Result : Routing {
@@ -183,7 +185,7 @@ Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch&
     CK(cudaMemcpyAsync(b.gates, R.g.data(), NP * 4u, cudaMemcpyHostToDevice, b.st));
     KimiStepState s{};
     s.active_rows = L.M;
-    s.flags = L.tree ? 2u : 0u;
+    s.flags = (L.tree ? 2u : 0u) | (L.exact_rows << 16);
     CK(cudaMemcpyAsync(b.state, &s, sizeof(s), cudaMemcpyHostToDevice, b.st));
     float pp[MAXM] = {};
     if (L.edv) {
@@ -243,7 +245,7 @@ Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch&
     return r;
 }
 
-#if KIMI_TURBO_DECODE_DYNK_STATS
+#if KIMI_TURBO_DECODE_DYNK_STATS || KIMI_TURBO_EDV_SPECIAL_GUARD
 uint32_t row_live(const std::vector<uint32_t>& ids, uint32_t r) {
     uint32_t n = 0u;
     for (uint32_t k = 0; k < K; k++) n += ids[r * K + k] < E ? 1u : 0u;
@@ -363,6 +365,41 @@ void check_edv_cap(const Bufs& b, const MoeDecodeWht* w) {
     }
 }
 
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+void check_special_rows(const Bufs& b, const MoeDecodeWht* w) {
+    // The marker and its child have disjoint expert sets, exceeding the EDV cap
+    // together with the root. The sibling's mass is concentrated in four slots.
+    constexpr uint32_t rows = 4;
+    const uint32_t tokens[rows] = {23, 42, 24, 25};
+    const int32_t parents[rows] = {-1, 0, 0, 1};
+    const uint32_t mask = edv_exact_rows({42}, tokens, parents, rows);
+    Routing input = dynk_test::top_four_routes(rows);
+    for (uint32_t i = 0; i < rows * K; ++i) input.ids[i] = i;
+    Launch L{rows, true, false, Rule::Off, MAXM};
+    const Result full = run<80>(b, w, input, L);
+    L.rule = Rule::Union;
+    const Result unguarded = run<80>(b, w, input, L);
+    EXPECT(row_live(unguarded.ids, 3) < K, "unguarded dyn-K must truncate the child");
+    L.exact_rows = mask;
+    for (bool edv : {false, true}) {
+        L.edv = edv;
+        const Result got = run<80>(b, w, input, L);
+        for (uint32_t r : {0u, 1u, 3u}) {
+            EXPECT(rows_equal(full.out, got.out, r) &&
+                   !std::memcmp(full.ids.data() + r * K, got.ids.data() + r * K, K * sizeof(uint32_t)) &&
+                   !std::memcmp(full.g.data() + r * K, got.g.data() + r * K, K * sizeof(float)),
+                   "special tree row %u differs from full routing, EDV=%d", r, edv);
+        }
+        const uint32_t sibling_picks = row_live(got.ids, 2);
+        EXPECT(sibling_picks > 0 && sibling_picks < K, "ordinary sibling must still truncate");
+#if KIMI_TURBO_DECODE_DYNK_STATS
+        EXPECT(got.c[decode_dynk::kCountRows] == 1 && got.c[decode_dynk::kCountPicks] == sibling_picks &&
+               got.c[decode_dynk::kCountUnion] == 3 * K + sibling_picks, "guarded row/union counters");
+#endif
+    }
+}
+#endif
+
 void check_group_fallback(const Bufs& b, const MoeDecodeWht* w) {
     const Routing input = dynk_test::top_four_routes(9u);
     Launch L{9u, true, true, Rule::Off, 9u};
@@ -379,6 +416,9 @@ void check_group_fallback(const Bufs& b, const MoeDecodeWht* w) {
 
 template <uint32_t Pct>
 void exactness(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    check_special_rows(b, w);
+#endif
     check_edv_cap<Pct>(b, w);
     check_group_fallback(b, w);
     if constexpr (Pct != 75u) {
