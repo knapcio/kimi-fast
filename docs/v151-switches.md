@@ -1,6 +1,7 @@
-# v1.5.1 switches: startup agreement and decision policy
+# v1.5.1 / v1.5.2 switches: startup agreement and decision policy
 
-Every build switch of the `v1.5.1` packages is in the tree. The ones in the release configuration default to 1
+Every build switch of the `v1.5.1` and `v1.5.2` packages is in the tree (one table for both releases; bits are
+never reused). The ones in the release configuration default to 1
 (`KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk`, described in [internals.md](internals.md#default-build-switches));
 every other one defaults to 0, including the measured but opt-in `KIMI_WIDE_DECODE_FAST`. `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds with all of them off, which is the `v1.5.0` configuration.
 This file lists where each switch is agreed between the six ranks.
@@ -9,7 +10,7 @@ This file lists where each switch is agreed between the six ranks.
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0xac174627`; its fingerprint is the `v1.5.0`
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0x9efb2534` (`v1.5.1`: `0xac174627`); its fingerprint is the `v1.5.0`
 one, `0x06a76a15`, the same as a build with every switch off (the opt-in `KIMI_WIDE_DECODE_FAST`, `use_prefill_v7`
 bit 4, and `--turbo` give other fingerprints). Columns: **compiled** bits are set whenever the switch is built in;
 **effective** bits only when it acts (for example with `--turbo`); **NVMe** says whether the bit changes the
@@ -47,8 +48,10 @@ fingerprint (yes = stored KV / KDA state differs).
 | | 15..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
-The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the default 8192–16384 window.
-For a custom window, bits 0..17 hold the first length in tokens and bits 18..31 hold capacity in 256-token pages.
+The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` 8192–16384 window.
+For any other window, bits 0..17 hold the first length in tokens and bits 18..31 hold capacity in 256-token pages.
+The default window is 2304–16384 (`0x01000900`, 432 MiB/rank); `-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` also
+mirrors 16K–32K contexts for another 432 MiB/rank and stays a build option.
 The NVMe fingerprint copy replaces this word with `switch_flags & kStartupSwitchFingerprintMask`.
 
 Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
@@ -60,7 +63,7 @@ Readiness vote (one byte, AND over ranks, `src/engine_api.cu`): bit 0 ready; 1 /
 (+ `_CHECK`); 3 / 4 `KIMI_LONGCTX_CTRL_SLIM` (+ `_CHECK`); 5 / 6 / 7 `KIMI_DSA_PERSIST_BOUNDS` pool (+ `_CHECK`,
 + `KIMI_DSA_ADAPTIVE_STAGE2`). A failed reservation clears the whole byte.
 
-A custom MLA mirror window requests a RAM-plan vote through the second rail’s unused self-QP in the bootstrap
+A window other than 8192–16384 (so also the default one) requests a RAM-plan vote through the second rail’s unused self-QP in the bootstrap
 hello. All ranks must support that vote and pass it before scheduler allocation and digest exchange. On these
 boots the final readiness vote includes a second byte for outstanding prefill workspace headroom. A shortfall on
 any rank clears both bytes.

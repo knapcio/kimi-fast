@@ -30,8 +30,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        [longctx-check] cumulative mismatches after the first pass, every 64 passes and on sequence release
 #        when all ranks can reserve the reference rows within the RAM ceiling.
 #   make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0   (default 1; C=1 sharded MLA, 432 MiB/rank per 16K rows at 24 layers)
-#        -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=16384 (16384..131072, multiples of 256)
-#        -DKIMI_MLA_MIRROR_FIRST_TOKENS=8192 (2049 or multiples of 256 from 2304 through capacity)
+#        -DKIMI_MLA_MIRROR_CAPACITY_TOKENS=16384 (default; 16384..131072, multiples of 256; 32768 also mirrors
+#             16K..32K contexts for +432 MiB/rank)
+#        -DKIMI_MLA_MIRROR_FIRST_TOKENS=2304 (default; 2049 or multiples of 256 from 2304 through capacity;
+#             8192 is the v1.5.1 window)
 #        Both inclusive bounds enter startup agreement. The mirror preserves cached state and attention arithmetic.
 #        Add -DKIMI_MLA_LOCAL_MIRROR_CHECK=1 to check descriptors, selections and accepted rows against canonical owners.
 #   make EXTRA_CXXFLAGS=-DKIMI_MLA_RANK_PARTIAL_LSE=1 (TP6 sharded C=1, 1..16-row long-context decode: each rank attends

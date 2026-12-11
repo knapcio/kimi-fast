@@ -14,12 +14,14 @@ static_assert(KIMI_MLA_LOCAL_MIRROR == 0 || KIMI_MLA_LOCAL_MIRROR == 1);
 static_assert(KIMI_MLA_LOCAL_MIRROR_CHECK == 0 ||
               (KIMI_MLA_LOCAL_MIRROR_CHECK == 1 && KIMI_MLA_LOCAL_MIRROR == 1));
 
-// Inclusive committed-length bounds for the local mirror, in tokens.
+// Inclusive committed-length bounds for the local mirror, in tokens. Default window 2304..16384 (v1.5.2; v1.5.1 used
+// 8192..16384): the reservation depends only on the capacity (432 MiB/rank at 16384 over 24 layers). A capacity of
+// 32768 (+432 MiB/rank) also mirrors 16K..32K contexts; it stays a build option.
 #ifndef KIMI_MLA_MIRROR_CAPACITY_TOKENS
 #define KIMI_MLA_MIRROR_CAPACITY_TOKENS 16384
 #endif
 #ifndef KIMI_MLA_MIRROR_FIRST_TOKENS
-#define KIMI_MLA_MIRROR_FIRST_TOKENS 8192
+#define KIMI_MLA_MIRROR_FIRST_TOKENS 2304
 #endif
 namespace kimi::mla_mirror {
 constexpr uint32_t first_length = KIMI_MLA_MIRROR_FIRST_TOKENS;

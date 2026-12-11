@@ -26,7 +26,7 @@
 //      fingerprint, and every decision-policy switch has its own bit, so any two settings give different versions.
 //   7. v1.5.1 default build (the switches of kimi_switches.mk KIMI_DEFAULT_ON_SWITCHES at their header default 1): its
 //      wire bytes, NVMe fingerprint input and short-prompt prior record are pinned; it differs from the all-off build
-//      in exactly config_flags, dspark_irls_variant and switch_flags; in default mode its NVMe fingerprint equals the
+//      in exactly mla_mirror_window, config_flags, dspark_irls_variant and switch_flags; in default mode its NVMe fingerprint equals the
 //      all-off (v1.5.0) one, so it reads entries written by v1.5.0, while the opt-in KIMI_WIDE_DECODE_FAST
 //      (use_prefill_v7 bit 4) and --turbo key entries of their own.
 //
@@ -144,6 +144,7 @@ StartupDigest all_off_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild:
 StartupDigest default_build_digest() {
     StartupDigest d = all_off_build_digest();
     d.switch_flags |= kimi::kStartupSwitchMlaMirror;                // KIMI_MLA_LOCAL_MIRROR (wire only)
+    d.mla_mirror_window = kimi::startup_digest_mirror_window(2304u, 16384u);  // its default window (wire only)
     d.config_flags |= (1u << kimi::kStartupConfigTurboPrefillFp8Shift) |  // compiled --turbo switches (startup only)
                       kimi::kStartupConfigTurboKdaFp16 | kimi::kStartupConfigTurboMlaTc | kimi::kStartupConfigTurboDsaTc;
     d.dspark_irls_variant = kimi::startup_digest_irls_variant(24u, 1u);  // KIMI_IRLS_FIRST_REFIT=24, KIMI_IRLS_SHORT_PRIOR=1
@@ -195,7 +196,7 @@ constexpr uint32_t kAllOffFingerprintWords[34] = {
 constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint input, 136 B, 0x517CC1B7)
 // v1.5.1 default build (default_build_digest): crc32c of all 240 wire bytes and of its 40-byte short-prompt prior
 // record. Its NVMe fingerprint input is the all-off one above (kAllOffFingerprintWords, kAllOffFingerprintCrc).
-constexpr uint32_t kDefaultWireCrc = 0xac174627u;
+constexpr uint32_t kDefaultWireCrc = 0x9efb2534u;
 constexpr uint32_t kDefaultShortPriorCrc = 0x55ac4362u;
 // crc32c of all 240 wire bytes of the all-off build above (KIMIV819 layout; switch_flags and profile_every 0).
 constexpr uint32_t kAllOffWireCrc = 0x2b5ab2c8u;
@@ -277,11 +278,13 @@ void test_mirror_window() {
     const auto off = all_off_build_digest();
 #ifdef TEST_DEFAULT_MIRROR_WINDOW
     namespace mirror = kimi::mla_mirror;
-    static_assert(mirror::first_length == 8192u && mirror::capacity == 16384u, "legacy mirror window");
-    static_assert(kimi::startup_digest_mirror_window(mirror::first_length, mirror::capacity) == 0u,
-                  "legacy mirror handshake");
+    static_assert(mirror::first_length == 2304u && mirror::capacity == 16384u, "default mirror window");
+    static_assert(kimi::startup_digest_mirror_window(mirror::first_length, mirror::capacity) ==
+                      (2304u | (64u << 18u)),
+                  "default mirror handshake");
+    static_assert(kimi::startup_digest_mirror_window(8192u, 16384u) == 0u, "v1.5.1 mirror handshake");
 #if !KIMI_MLA_LOCAL_MIRROR_CHECK
-    static_assert(mirror::bytes(24u) == (432ull << 20), "legacy mirror reservation");
+    static_assert(mirror::bytes(24u) == (432ull << 20), "default mirror reservation");
 #endif
 #endif
     for (uint32_t cap = 16384; cap <= 131072; cap += 256) {
@@ -1105,11 +1108,11 @@ void test_v151_default_build() {
     CHECK(sp_crc == kDefaultShortPriorCrc, "default short-prior record crc 0x%08x, pinned 0x%08x", sp_crc,
           kDefaultShortPriorCrc);
 
-    // Against the all-off build: exactly three fields differ, so the two refuse to start together.
+    // Against the all-off build: exactly four fields differ, so the two refuse to start together.
     uint32_t n = 0u;
     const std::string out = capture_diff(def, off, n);
-    CHECK(n == 3u, "default vs all-off: %u differing fields, want 3:\n%s", n, out.c_str());
-    for (const char* f : {"config_flags", "dspark_irls_variant", "switch_flags"}) {
+    CHECK(n == 4u, "default vs all-off: %u differing fields, want 4:\n%s", n, out.c_str());
+    for (const char* f : {"mla_mirror_window", "config_flags", "dspark_irls_variant", "switch_flags"}) {
         CHECK(out.find(std::string("[t]  ") + f + ":") != std::string::npos, "default vs all-off: %s not named:\n%s",
               f, out.c_str());
     }
