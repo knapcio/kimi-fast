@@ -23,6 +23,11 @@ const KIMI_BATCH_ERR_PREFIX_WAIT: i32 = -14;
 /// The request's lifetime KV budget cannot be guaranteed (engine run with the KV admission cap); the
 /// request is refused on every rank before any state is created.
 pub const KIMI_BATCH_ERR_KV_CAP: i32 = -15;
+#[cfg(feature = "KIMI_VISION")]
+const KIMI_BATCH_ERR_VISION_WORKSPACE: i32 = -16;
+#[cfg(feature = "KIMI_VISION")]
+pub(crate) const VISION_WORKSPACE_REJECTED: &str =
+    "engine could not allocate the vision workspace; retry later";
 pub const KV_CAP_REJECTED: &str = "insufficient KV capacity for this prompt and output budget";
 /// Error text for a request rejected with `KIMI_BATCH_ERR_HOST_OOM` (HTTP 503).
 pub const HOST_OOM_REJECTED: &str =
@@ -1488,6 +1493,10 @@ fn install_single_images<'a>(
             descriptors.len() as u32,
         )
     };
+    drop(images);
+    if rc == KIMI_BATCH_ERR_VISION_WORKSPACE {
+        return Err(VISION_WORKSPACE_REJECTED.into());
+    }
     if rc != 0 {
         if rc <= -2 {
             healthy.store(false, Ordering::Release);
@@ -1604,6 +1613,12 @@ fn admit_pending(
         let mut prefix_hit: u32 = 0;
         let rc = acquire_request(guard, vtable, &req, &mut seq_id, &mut prefix_hit);
 
+        #[cfg(feature = "KIMI_VISION")]
+        if rc == KIMI_BATCH_ERR_VISION_WORKSPACE {
+            let _ = req.tx.try_send(BatchEvent::Error(VISION_WORKSPACE_REJECTED.into()));
+            continue;
+        }
+
         // A probe that loses capacity to an incumbent waits for progress within its health deadline.
         let rc = if rc == KIMI_BATCH_ERR_KV_CAP && req.priority && !active.is_empty() {
             KIMI_BATCH_ERR_ADMISSION
@@ -1614,6 +1629,9 @@ fn admit_pending(
             pending[head].bypassed += 1;
         }
         if rc == 0 {
+            // Native acquire has finished reading the host patches into the projection slab.
+            #[cfg(feature = "KIMI_VISION")]
+            drop(std::mem::take(&mut req.images));
             let prompt_len_u32 = req.params.prompt.len() as u32;
             // Not page aligned in general: with KIMI_PARTIAL_TIP_CACHE a hit ends inside the cached partial page
             // of a finished sequence (full pages + tip length).
@@ -2548,7 +2566,8 @@ impl FastEngine {
         F: FnMut(&[u32], &[TokenLogprob]) -> bool,
         C: Fn() -> bool,
     {
-        self.generate_chat(prompt, #[cfg(feature = "KIMI_VISION")] Vec::new(), max_tokens, stop_ids, top_logprobs, forced_tokens,
+        self.generate_chat(prompt, #[cfg(feature = "KIMI_VISION")] Vec::new(), #[cfg(feature = "KIMI_VISION")] || {},
+                           max_tokens, stop_ids, top_logprobs, forced_tokens,
                            is_cancelled, on_spec_step, on_step)
     }
 
@@ -2557,6 +2576,7 @@ impl FastEngine {
         prompt: &[u32],
         #[cfg(feature = "KIMI_VISION")]
         images: Vec<crate::vision::Image>,
+        #[cfg(feature = "KIMI_VISION")] on_image_setup: impl FnOnce(),
         max_tokens: usize,
         stop_ids: &[u32],
         top_logprobs: Option<usize>,
@@ -2592,7 +2612,11 @@ impl FastEngine {
         eng.ensure_greedy_sampling(&self.healthy)?;
 
         #[cfg(feature = "KIMI_VISION")]
-        let _image_guard = install_single_images(&eng, &self.healthy, prompt, images)?;
+        let _image_guard = {
+            let guard = install_single_images(&eng, &self.healthy, prompt, images)?;
+            on_image_setup();
+            guard
+        };
         let lp_vt = eng.single_logprobs(top_logprobs)?;
         let lp_guard = LogprobResetGuard {
             eng: &mut *eng,

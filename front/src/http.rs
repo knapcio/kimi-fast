@@ -1,5 +1,7 @@
 use crate::chat::encoding::PromptError;
 use crate::chat::{ChatMessage, RenderOptions, render_kimi_k3};
+#[cfg(feature = "KIMI_VISION")]
+use crate::{ffi::VISION_WORKSPACE_REJECTED, vision::PrepareError};
 use crate::ffi::{
     BatchEvent, BatchGenParams, CAPACITY_REJECTED, FastEngine, HOST_OOM_REJECTED, KV_CAP_REJECTED, SpecStats,
     TokenLogprob,
@@ -417,6 +419,15 @@ impl Stream for ChannelStream {
             Poll::Pending => Poll::Pending,
         }
     }
+}
+
+fn sse_response(rx: mpsc::Receiver<Bytes>) -> Response<RespBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(StreamBody::new(ChannelStream { rx }).boxed())
+        .unwrap()
 }
 
 #[derive(Deserialize)]
@@ -877,6 +888,10 @@ fn error_type_for_status(status: StatusCode) -> &'static str {
 
 /// A request the engine rejected without harming its state is retryable (503); anything else is 500.
 fn engine_error_status(err: &str) -> StatusCode {
+    #[cfg(feature = "KIMI_VISION")]
+    if err == VISION_WORKSPACE_REJECTED {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     if matches!(err, HOST_OOM_REJECTED | CAPACITY_REJECTED | KV_CAP_REJECTED) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -1592,6 +1607,25 @@ fn model_description(state: &AppState) -> Value {
     model
 }
 
+#[cfg(feature = "KIMI_VISION")]
+async fn prepare_chat_images(
+    state: &AppState,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<Vec<crate::vision::Image>, Response<RespBody>> {
+    if state.engine.vision != Some(true) || !crate::vision::has_images(messages) {
+        return Ok(Vec::new());
+    }
+    match crate::vision::prepare_request(std::mem::take(messages)).await {
+        Ok((prepared, images)) => {
+            *messages = prepared;
+            Ok(images)
+        }
+        Err(PrepareError::Invalid(e)) => Err(err_resp(StatusCode::BAD_REQUEST, e)),
+        Err(PrepareError::Busy(e)) => Err(err_resp(StatusCode::TOO_MANY_REQUESTS, e)),
+        Err(PrepareError::Worker(e)) => Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
 async fn handle_chat(
     body: &[u8],
     state: Arc<AppState>,
@@ -1648,13 +1682,10 @@ async fn handle_chat(
         .or(req.chat_template_kwargs.thinking_effort.as_deref());
     let render_started = Instant::now();
     #[cfg(feature = "KIMI_VISION")]
-    let images = if state.engine.vision == Some(true) && crate::vision::has_images(&req.messages) {
-        match crate::vision::prepare_request(std::mem::take(&mut req.messages)).await {
-            Ok(Ok((messages, images))) => { req.messages = messages; images }
-            Ok(Err(e)) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
-            Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-        }
-    } else { Vec::new() };
+    let images = match prepare_chat_images(&state, &mut req.messages).await {
+        Ok(images) => images,
+        Err(resp) => return rejected(&log, resp),
+    };
     let (rendered, prompt_ids) = match state.tokenizer.chat_prompt(
         &req.messages,
         RenderOptions {
@@ -1705,6 +1736,14 @@ async fn handle_chat(
     if req.stream {
         let include_usage = req.stream_options.include_usage;
         let (tx, rx) = mpsc::channel::<Bytes>(SSE_CHANNEL_CAPACITY);
+        // Delay image response headers until the engine can accept the workspace.
+        #[cfg(feature = "KIMI_VISION")]
+        let (image_setup, image_setup_wait) = if images.is_empty() {
+            (None, None)
+        } else {
+            let (setup, wait) = tokio::sync::oneshot::channel();
+            (Some(setup), Some((wait, log.clone())))
+        };
         let st = state.clone();
         if st.engine.supports_batching() {
             tokio::spawn(async move {
@@ -1724,6 +1763,8 @@ async fn handle_chat(
                     prompt_ids,
                     #[cfg(feature = "KIMI_VISION")]
                     images,
+                    #[cfg(feature = "KIMI_VISION")]
+                    image_setup,
                     rendered.starts_thinking,
                     max_tokens,
                     stops,
@@ -1756,6 +1797,8 @@ async fn handle_chat(
                         prompt_ids,
                         #[cfg(feature = "KIMI_VISION")]
                         images,
+                        #[cfg(feature = "KIMI_VISION")]
+                        image_setup,
                         rendered.starts_thinking,
                         max_tokens,
                         stops,
@@ -1768,13 +1811,13 @@ async fn handle_chat(
                 .await;
             });
         }
-        let stream = StreamBody::new(ChannelStream { rx });
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .body(stream.boxed())
-            .unwrap();
+        #[cfg(feature = "KIMI_VISION")]
+        if let Some((wait, log)) = image_setup_wait
+            && wait.await.is_ok()
+        {
+            return rejected(&log, err_resp(StatusCode::SERVICE_UNAVAILABLE, VISION_WORKSPACE_REJECTED));
+        }
+        return sse_response(rx);
     }
 
     let Ok(permit) = state.infer_permits.clone().acquire_owned().await else {
@@ -2319,6 +2362,7 @@ fn run_chat_stream(
     prompt_ids: Vec<u32>,
     #[cfg(feature = "KIMI_VISION")]
     images: Vec<crate::vision::Image>,
+    #[cfg(feature = "KIMI_VISION")] mut image_setup: Option<tokio::sync::oneshot::Sender<()>>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: Vec<String>,
@@ -2357,6 +2401,8 @@ fn run_chat_stream(
         &prompt_ids,
         #[cfg(feature = "KIMI_VISION")]
         images,
+        #[cfg(feature = "KIMI_VISION")]
+        || drop(image_setup.take()),
         max_tokens,
         state.tokenizer.stop_ids(),
         top_logprobs,
@@ -2390,6 +2436,14 @@ fn run_chat_stream(
     );
     // Release the engine admission permit before flushing trailing SSE frames.
     drop(permit);
+
+    #[cfg(feature = "KIMI_VISION")]
+    if matches!(&result, Err(e) if e == VISION_WORKSPACE_REJECTED)
+        && let Some(setup) = image_setup.take()
+    {
+        let _ = setup.send(());
+        return;
+    }
 
     if sse_aborted || tx.is_closed() {
         return;
@@ -2471,6 +2525,7 @@ async fn run_chat_stream_batched(
     prompt_ids: Vec<u32>,
     #[cfg(feature = "KIMI_VISION")]
     images: Vec<crate::vision::Image>,
+    #[cfg(feature = "KIMI_VISION")] mut image_setup: Option<tokio::sync::oneshot::Sender<()>>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: Vec<String>,
@@ -2557,6 +2612,8 @@ async fn run_chat_stream_batched(
         log.observe(&ev);
         match ev {
             BatchEvent::Admitted { prefix_hit_tokens, .. } => {
+                #[cfg(feature = "KIMI_VISION")]
+                drop(image_setup.take());
                 cached_tokens = prefix_hit_tokens as usize;
             }
             BatchEvent::Tokens {
@@ -2605,6 +2662,13 @@ async fn run_chat_stream_batched(
                 break;
             }
             BatchEvent::Error(e) => {
+                #[cfg(feature = "KIMI_VISION")]
+                if e == VISION_WORKSPACE_REJECTED
+                    && let Some(setup) = image_setup.take()
+                {
+                    let _ = setup.send(());
+                    return;
+                }
                 final_res = Err(e);
                 break;
             }
@@ -2865,6 +2929,8 @@ fn run_chat_sync(
         prompt_ids,
         #[cfg(feature = "KIMI_VISION")]
         images,
+        #[cfg(feature = "KIMI_VISION")]
+        || {},
         max_tokens,
         state.tokenizer.stop_ids(),
         top_logprobs,
@@ -3302,13 +3368,7 @@ async fn handle_completion(
                 .await;
             });
         }
-        let stream = StreamBody::new(ChannelStream { rx });
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .body(stream.boxed())
-            .unwrap();
+        return sse_response(rx);
     }
 
     let Ok(permit) = state.infer_permits.clone().acquire_owned().await else {
@@ -3912,6 +3972,8 @@ mod tests {
     #[tokio::test]
     async fn err_resp_classifies_http_error_types() {
         assert_eq!(engine_error_status(KV_CAP_REJECTED), StatusCode::SERVICE_UNAVAILABLE);
+        #[cfg(feature = "KIMI_VISION")]
+        assert_eq!(engine_error_status(VISION_WORKSPACE_REJECTED), StatusCode::SERVICE_UNAVAILABLE);
         for (status, expected_type) in [
             (StatusCode::BAD_REQUEST, "invalid_request_error"),
             (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),

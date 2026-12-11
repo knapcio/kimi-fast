@@ -226,6 +226,9 @@ KimiEngine::~KimiEngine() {
     if (comm) kimi_comm_v5_inject_error(comm, COMM_V5_ERR_STOPPED);
     if (stream_main) cudaStreamSynchronize(stream_main);
     if (stream_side) cudaStreamSynchronize(stream_side);
+#if KIMI_VISION
+    vision.release();
+#endif
 #if KIMI_W6A8_REG80 && KIMI_W6A8_REG80_CHECK
     if (stream_main) w6_check_report(true);
 #endif
@@ -744,7 +747,7 @@ struct EngineInit {
             : kimi_comm_v5_bcast_ctrl(eng->comm, &vision_bytes, sizeof(vision_bytes)));
     }
 
-    // The tower is resident (total, fixed, transport) and allocated after the replica vote (ram_plan_lazy).
+    // Charge weights and the full lazy workspace before sizing the KV pool.
     void reserve_vision(kimi::mla_mirror::PrefillBudget prefill, uint64_t ceiling, uint64_t min_kv_bytes,
                         uint64_t& total, uint64_t& fixed, uint64_t& transport) {
         vision_prefill = prefill;
@@ -808,6 +811,8 @@ struct EngineInit {
             std::fprintf(stderr, "[kimi_fast] vision: %s preferred_rank=%d tower_rank=%s (rank-0 patch input)\n",
                          tower.enabled ? "on" : "off", tower.preferred_rank == UINT32_MAX ? -1 : int(tower.preferred_rank),
                          tower.enabled ? "0" : "none");
+        if (!cfg->rank && tower.enabled)
+            std::fprintf(stderr, "[vision] workspace is lazy (%.1f MiB)\n", double(tower.workspace_bytes()) / (1u << 20));
         return KIMI_FAST_OK;
     }
 #endif
@@ -7712,7 +7717,10 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     for (auto& m : eng->batch_seqs) m.cold_producers &= ~(uint64_t{1} << seq_id);
 #endif
 #if KIMI_VISION
-    eng->vision.lease.release(seq_id);
+    if (!eng->cfg.rank && eng->batch_seqs[seq_id].cache_images)
+        eng->vision.finish_batch_image(seq_id);
+    else
+        eng->vision.lease.release(seq_id);
 #endif
     eng->batch_seqs[seq_id].cache_images.reset();
     eng->charge_sequence_buffers();
@@ -7811,6 +7819,9 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     for (uint32_t i = 0u; i < host_state->active_rows && !verify_drafts(eng, host_state, true, ss_spec_cap); i++) {
         if (eng->graphs_captured && host_state->positions[i] >= eng->kv_cap) return KIMI_FAST_ERR_INVALID_ARG;
     }
+#if KIMI_VISION
+    auto workspace_lock = eng->vision.lock_for_forward();
+#endif
     auto t0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (eng->cfg.rank == 0 && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_VERIFY, host_state->seq_id, host_state->active_rows, host_state->kv_len};
@@ -7888,6 +7899,9 @@ KimiFastStatus kimi_fast_prefill_chunk_remaining(KimiFastHandle* h, uint32_t seq
         (eng->graphs_captured && uint64_t(start_pos) + uint64_t(num_tokens) > uint64_t(eng->kv_cap))) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
+#if KIMI_VISION
+    auto workspace_lock = eng->vision.lock_for_forward();
+#endif
     if (eng->cfg.rank == 0 && eng->has_ctrl) {
         CtrlCmd cmd{CTRL_PREFILL, seq_id, num_tokens, start_pos};
 #if KIMI_TURBO_PREFILL_DYNK
@@ -8328,9 +8342,11 @@ int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* tokens, uint3
     auto& e = *h->eng;
     auto& v = e.vision;
     if (e.cfg.rank || !v.enabled || e.active_seq_count() || n > e.kv_cap) return KIMI_BATCH_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(v.workspace_mutex);
     const auto rows = v.validate(images, count);
     if (count) {
         if (!v.bind(tokens, n, rows)) return KIMI_BATCH_ERR_INVALID_ARG;
+        if (!v.ensure_workspace(e.stream_main)) return KIMI_BATCH_ERR_VISION_WORKSPACE;
         e.pending_vision_inject = v.descriptor(rows);
         bool ok = false;
         try { ok = v.project(images, count, e.stream_main); }
@@ -8342,7 +8358,7 @@ int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* tokens, uint3
     } else {
         e.clear_prefill_vision_inject();
     }
-    v.single_active = rows != 0;
+    v.set_single_active(rows != 0);
     CtrlCmd cmd{CTRL_SINGLE_VISION, 0, rows, 0};
     if (e.has_ctrl && (!kimi_comm_v5_bcast_ctrl(e.comm, &cmd, sizeof(cmd)) ||
         (rows && !kimi_comm_v5_bcast_ctrl(e.comm, v.positions, size_t(rows) * sizeof(uint32_t)))))
@@ -8362,19 +8378,25 @@ int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* t
                                      const KimiVisionImage* images, uint32_t count, const uint64_t (*hashes)[2]) {
     if (!h || !h->eng || !sid || !hit || !tokens) return KIMI_BATCH_ERR_INVALID_ARG;
     auto& e = *h->eng;
-    if (e.cfg.rank || !e.vision.enabled || n > e.max_context_tokens || (!e.sharded_kv && n > e.kv_cap)) return KIMI_BATCH_ERR_INVALID_ARG;
-    if (e.vision.lease.owner != UINT32_MAX) {
-        *sid = e.vision.lease.owner;
+    auto& v = e.vision;
+    if (e.cfg.rank || !v.enabled || n > e.max_context_tokens || (!e.sharded_kv && n > e.kv_cap)) return KIMI_BATCH_ERR_INVALID_ARG;
+    std::unique_lock<std::mutex> lock(v.workspace_mutex);
+    if (v.lease.owner != UINT32_MAX) {
+        *sid = v.lease.owner;
         return KIMI_BATCH_ERR_PREFIX_WAIT;  // front retries on this sequence's next progress or release
     }
-    const auto rows = e.vision.validate(images, count);
-    if (!e.vision.bind(tokens, n, rows) || !e.vision.bind_cache_images(images, count, hashes))
+    const auto rows = v.validate(images, count);
+    if (!v.bind(tokens, n, rows) || !v.bind_cache_images(images, count, hashes))
         return KIMI_BATCH_ERR_INVALID_ARG;
+    if (!v.ensure_workspace(e.stream_main)) return KIMI_BATCH_ERR_VISION_WORKSPACE;
     int32_t rc = acquire_batch(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit, rows);
-    if (rc != KIMI_BATCH_OK || e.vision.lease.owner != *sid) return rc;
+    if (rc != KIMI_BATCH_OK) return rc;
+    ++v.active_images;
+    if (v.lease.owner != *sid) return KIMI_BATCH_OK;
     try {
-        if (e.vision.project(images, count, e.stream_main, *hit)) return KIMI_BATCH_OK;
+        if (v.project(images, count, e.stream_main, *hit)) return KIMI_BATCH_OK;
     } catch (const std::exception&) { (void)cudaStreamSynchronize(e.stream_main); }
+    lock.unlock();
     rc = kimi_fast_seq_release(h, *sid);
     return rc == KIMI_BATCH_OK ? KIMI_BATCH_ERR_CUDA : rc;
 }
@@ -8422,6 +8444,9 @@ int32_t kimi_fast_batch_step_wide(
         }
         seen_seq[sid] = 1u;
     }
+#if KIMI_VISION
+    auto workspace_lock = eng->vision.lock_for_forward();
+#endif
     // Wide copies (B=17..64) run only at C=1. C=2..8 then stay at B <= 16 on the graphed
     // decode path (a C=4 copy step spilled past 16 rows onto the slower ungraphed path).
     eng->wide_results = tail && n_active == 1u &&

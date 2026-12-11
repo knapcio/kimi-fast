@@ -109,9 +109,12 @@ public:
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
     bool init(const char* pack_path, cudaStream_t stream = nullptr, std::string* err_out = nullptr);
+    // Load the resident pack. reserve() creates the handle and working buffers on demand.
+    bool load_weights(const char* pack_path, cudaStream_t stream, std::string* err_out);
     // Attach externally-owned weights (e.g. synthetic unit tests). Does not free `w` on destruction.
     bool init_with_weights(const VisionWeights& w, std::string* err_out = nullptr);
     void release();
+    void release_workspace();
     static size_t workspace_bytes(VisionGrid grid);
     bool reserve(VisionGrid grid, cudaStream_t stream, std::string* err_out);
 
@@ -150,6 +153,7 @@ public:
 
 private:
     struct Impl;
+    bool ensure_impl(std::string* err_out);
     Impl*         impl_         = nullptr;
     VisionWeights weights_{};
     bool          owns_weights_ = false;

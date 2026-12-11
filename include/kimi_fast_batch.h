@@ -52,6 +52,7 @@ extern "C" {
 #define KIMI_BATCH_ERR_PREFIX_WAIT  (-14)  // Retry acquire after producer progress or release
 #define KIMI_BATCH_ERR_KV_CAP       (-15)  // Lifetime KV budget refused at acquire (per-request overload);
                                            // equals SCHED_ERR_KV_CAP, which acquire passes through.
+#define KIMI_BATCH_ERR_VISION_WORKSPACE (-16)  // Retryable image setup failure before mesh admission.
 
 // Opaque native engine handle (matches include/kimi_fast.h)
 typedef struct KimiFastHandle KimiFastHandle;

@@ -736,11 +736,19 @@ VisionEncoder::VisionEncoder() = default;
 VisionEncoder::~VisionEncoder() { release(); }
 
 bool VisionEncoder::init(const char* pack_path, cudaStream_t stream, std::string* err_out) {
+    if (!load_weights(pack_path, stream, err_out)) return false;
+    if (ensure_impl(err_out)) return true;
+    release();
+    return false;
+}
+
+bool VisionEncoder::load_weights(const char* pack_path, cudaStream_t stream, std::string* err_out) {
     release();
     VisionWeights w{};
     auto cleanup = [](VisionWeights* weights) { free_vision_weights(*weights); };
     std::unique_ptr<VisionWeights, decltype(cleanup)> owner(&w, cleanup);
-    if (!load_vision_pack_cuda(pack_path, w, stream, err_out) || !init_with_weights(w, err_out)) return false;
+    if (!load_vision_pack_cuda(pack_path, w, stream, err_out)) return false;
+    weights_ = w;
     owner.release();
     owns_weights_ = true;
     return true;
@@ -749,29 +757,33 @@ bool VisionEncoder::init(const char* pack_path, cudaStream_t stream, std::string
 bool VisionEncoder::init_with_weights(const VisionWeights& w, std::string* err_out) {
     release();
     if (!w.valid()) return fail_msg(err_out, "invalid VisionWeights");
-    impl_ = new Impl();
-    const cublasStatus_t cst = cublasCreate(&impl_->cublas);
-    if (cst != CUBLAS_STATUS_SUCCESS) {
-        delete impl_;
-        impl_ = nullptr;
-        return fail_msg(err_out, "cublasCreate failed: " + std::to_string(int(cst)));
-    }
-    const cudaError_t eev = cudaEventCreateWithFlags(&impl_->done_event, cudaEventDisableTiming);
-    if (eev != cudaSuccess) {
-        delete impl_;
-        impl_ = nullptr;
-        return fail_msg(err_out, std::string("cudaEventCreateWithFlags failed: ") + cudaGetErrorString(eev));
-    }
+    if (!ensure_impl(err_out)) return false;
     weights_ = w;
-    owns_weights_ = false;
     return true;
 }
 
-void VisionEncoder::release() {
-    if (impl_) {
-        delete impl_;
-        impl_ = nullptr;
+bool VisionEncoder::ensure_impl(std::string* err_out) {
+    if (impl_) return true;
+    auto impl = std::make_unique<Impl>();
+    const cublasStatus_t cst = cublasCreate(&impl->cublas);
+    if (cst != CUBLAS_STATUS_SUCCESS) {
+        return fail_msg(err_out, "cublasCreate failed: " + std::to_string(int(cst)));
     }
+    const cudaError_t eev = cudaEventCreateWithFlags(&impl->done_event, cudaEventDisableTiming);
+    if (eev != cudaSuccess) {
+        return fail_msg(err_out, std::string("cudaEventCreateWithFlags failed: ") + cudaGetErrorString(eev));
+    }
+    impl_ = impl.release();
+    return true;
+}
+
+void VisionEncoder::release_workspace() {
+    delete impl_;
+    impl_ = nullptr;
+}
+
+void VisionEncoder::release() {
+    release_workspace();
     if (owns_weights_) free_vision_weights(weights_);
     else weights_ = VisionWeights{};
     owns_weights_ = false;
@@ -782,7 +794,8 @@ size_t VisionEncoder::workspace_bytes(VisionGrid grid) {
 }
 
 bool VisionEncoder::reserve(VisionGrid grid, cudaStream_t stream, std::string* err_out) {
-    if (!impl_ || !grid.valid() || !impl_->ensure_workspace(detail::vision_ws_bytes_for(grid), stream, err_out))
+    if (!weights_.valid() || !grid.valid() || !ensure_impl(err_out) ||
+        !impl_->ensure_workspace(detail::vision_ws_bytes_for(grid), stream, err_out))
         return false;
     if (!impl_->gemm_workspace && cudaMalloc(&impl_->gemm_workspace, Impl::gemm_bytes) != cudaSuccess)
         return fail_msg(err_out, "cannot reserve cuBLAS workspace");

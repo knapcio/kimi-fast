@@ -9,39 +9,60 @@ const MAX_IMAGES: usize = 8;
 const MAX_IMAGE_BYTES: usize = 8 << 20;
 const MAX_SIDE: usize = 32768;
 const MAX_ASPECT_RATIO: usize = 1024;
+const DECODED_IMAGE_BUDGET_BYTES: usize = 512 << 20;
+const PATCH_BYTES_PER_TOKEN: usize = 4 * 588 * size_of::<f32>();
 const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 // Decode at most one source raster at a time. A patch permit covers one merged
 // token (4 * 588 floats) and travels with its storage through engine admission.
 static DECODE: Semaphore = Semaphore::const_new(1);
 static PATCHES: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(2 * MAX_TOKENS)));
+    LazyLock::new(|| Arc::new(Semaphore::new(DECODED_IMAGE_BUDGET_BYTES / PATCH_BYTES_PER_TOKEN)));
+
+#[derive(Debug)]
+pub(crate) enum PrepareError {
+    Invalid(String),
+    Busy(&'static str),
+    Worker(tokio::task::JoinError),
+}
+
+async fn reserve_patches(
+    budget: &Arc<Semaphore>,
+    tokens: usize,
+    deadline: tokio::time::Instant,
+) -> Result<OwnedSemaphorePermit, PrepareError> {
+    match tokio::time::timeout_at(deadline, budget.clone().acquire_many_owned(tokens as u32)).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(PrepareError::Busy("decoded image memory budget exhausted; retry later")),
+    }
+}
 
 pub(crate) async fn prepare_request(
+    messages: Vec<ChatMessage>,
+) -> Result<(Vec<ChatMessage>, Vec<Image>), PrepareError> {
+    prepare_with_budget(messages, &PATCHES).await
+}
+
+async fn prepare_with_budget(
     mut messages: Vec<ChatMessage>,
-) -> Result<Result<(Vec<ChatMessage>, Vec<Image>), String>, tokio::task::JoinError> {
+    budget: &Arc<Semaphore>,
+) -> Result<(Vec<ChatMessage>, Vec<Image>), PrepareError> {
     let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
     let Ok(Ok(header_slot)) = tokio::time::timeout_at(deadline, DECODE.acquire()).await else {
-        return Ok(Err("image validation queue is full".into()));
+        return Err(PrepareError::Busy("image validation queue is full"));
     };
-    let validated = tokio::task::spawn_blocking(move || {
+    let (messages, sources) = tokio::task::spawn_blocking(move || {
         let _slot = header_slot;
         let sources = validate(&mut messages)?;
         Ok((messages, sources))
     })
-    .await?;
-    let (messages, sources) = match validated {
-        Ok(request) => request,
-        Err(err) => return Ok(Err(err)),
-    };
+    .await
+    .map_err(PrepareError::Worker)?
+    .map_err(PrepareError::Invalid)?;
     let tokens = sources.iter().map(|src| src.plan.tokens()).sum::<usize>();
-    let Ok(Ok(mut patches)) =
-        tokio::time::timeout_at(deadline, PATCHES.clone().acquire_many_owned(tokens as u32)).await
-    else {
-        return Ok(Err("image patch storage is busy".into()));
-    };
+    let mut patches = reserve_patches(budget, tokens, deadline).await?;
     let Ok(Ok(decode)) = tokio::time::timeout_at(deadline, DECODE.acquire()).await else {
-        return Ok(Err("image decode queue is full".into()));
+        return Err(PrepareError::Busy("image decode queue is full"));
     };
     tokio::task::spawn_blocking(move || {
         let _decode = decode;
@@ -58,6 +79,8 @@ pub(crate) async fn prepare_request(
         Ok((messages, images))
     })
     .await
+    .map_err(PrepareError::Worker)?
+    .map_err(PrepareError::Invalid)
 }
 
 #[derive(Debug)]
@@ -507,44 +530,34 @@ mod tests {
     use crate::chat::{RenderOptions, render_kimi_k3};
     use serde_json::json;
 
+    const SMALL_PNG: &[u8] = include_bytes!("../tests/fixtures/vision/single-frame-apng.png");
+
+    fn messages(urls: &[String]) -> Vec<ChatMessage> {
+        let parts: Vec<_> = urls.iter().map(|url| {
+            json!({"type":"image_url","image_url":{"url":url}})
+        }).collect();
+        serde_json::from_value(json!([{"role":"user","content":parts}])).unwrap()
+    }
+
+    fn png_url(bytes: &[u8]) -> String {
+        format!("data:image/png;base64,{}", base64::encode(bytes))
+    }
+
     #[tokio::test]
-    async fn admission_holds_patches_until_drop() {
-        let messages = |url: String| {
-            serde_json::from_value(json!([{"role":"user","content":[
-                {"type":"image_url","image_url":{"url":url}}
-            ]}]))
-            .unwrap()
-        };
-        let data = include_bytes!("../tests/fixtures/vision/single-frame-apng.png");
-        let held = DECODE.acquire().await.unwrap();
-        let request = prepare_request(messages(format!(
-            "data:image/png;base64,{}",
-            base64::encode(data)
-        )));
-        tokio::pin!(request);
-        assert!(futures_util::poll!(&mut request).is_pending());
-        assert_eq!(PATCHES.available_permits(), 2 * MAX_TOKENS);
-        drop(held);
-        let (_, images) = request.await.unwrap().unwrap();
-        assert_eq!(DECODE.available_permits(), 1);
-        assert_eq!(PATCHES.available_permits(), 2 * MAX_TOKENS - 1);
-        drop(images);
+    async fn patch_budget_rejects_after_bounded_wait() {
+        let budget = Arc::new(Semaphore::new(2 * MAX_TOKENS));
         // Two queued maximum-size image requests still own their patch storage.
-        let full = format!(
-            "data:image/png;base64,{}",
-            base64::encode(include_bytes!(
-                "../tests/fixtures/vision/full-patch-budget.png"
-            ))
-        );
-        let first = prepare_request(messages(full.clone()))
+        let full = [png_url(include_bytes!("../tests/fixtures/vision/full-patch-budget.png"))];
+        let first = prepare_with_budget(messages(&full), &budget).await.unwrap();
+        let second = prepare_with_budget(messages(&full), &budget)
             .await
-            .unwrap()
             .unwrap();
-        let second = prepare_request(messages(full)).await.unwrap().unwrap();
         assert_eq!(first.1[0].tokens(), MAX_TOKENS);
-        assert_eq!(PATCHES.available_permits(), 0);
-        let valid = format!("data:image/png;base64,{}", base64::encode(data));
-        let waiting = tokio::spawn(prepare_request(messages(valid)));
+        assert_eq!(budget.available_permits(), 0);
+        let waiting = tokio::spawn({
+            let budget = budget.clone();
+            async move { prepare_with_budget(messages(&[png_url(SMALL_PNG)]), &budget).await }
+        });
         for (invalid, expected) in [
             ("data:image/png;base64,????", "invalid base64"),
             ("https://invalid.example/photo.png", "data URL"),
@@ -552,23 +565,62 @@ mod tests {
         ] {
             let err = tokio::time::timeout(
                 ADMISSION_WAIT / 2,
-                prepare_request(messages(invalid.into())),
+                prepare_with_budget(messages(&[invalid.into()]), &budget),
             )
             .await
             .expect("validation waited for patch storage")
-            .unwrap()
             .unwrap_err();
-            assert!(err.contains(expected), "{err}");
+            assert!(matches!(err, PrepareError::Invalid(e) if e.contains(expected)));
         }
         let err = tokio::time::timeout(2 * ADMISSION_WAIT, waiting)
             .await
             .expect("unbounded admission wait")
             .unwrap()
-            .unwrap()
             .unwrap_err();
-        assert!(err.contains("patch storage"), "{err}");
+        assert!(matches!(err, PrepareError::Busy(e) if e.contains("decoded image memory budget")));
         drop((first, second));
-        assert_eq!(PATCHES.available_permits(), 2 * MAX_TOKENS);
+        assert_eq!(budget.available_permits(), 2 * MAX_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn patch_budget_waits_and_readmits_after_cancel() {
+        let budget = Arc::new(Semaphore::new(1));
+        let (ready, admitted) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                let request = prepare_with_budget(messages(&[png_url(SMALL_PNG)]), &budget)
+                    .await
+                    .unwrap();
+                ready.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(request);
+            }
+        });
+        admitted.await.unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+        let waiting = reserve_patches(&budget, 1, deadline);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let admitted = waiting.await.unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        drop(admitted);
+        assert_eq!(budget.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn patch_budget_released_on_decode_error() {
+        let budget = Arc::new(Semaphore::new(2));
+        let idat = SMALL_PNG.windows(4).position(|w| w == b"IDAT").unwrap();
+        let truncated = &SMALL_PNG[..idat + 4];
+        assert!(kimi_png::dimensions(truncated, MAX_SIDE as u32).is_ok());
+        let request =
+            prepare_with_budget(messages(&[png_url(SMALL_PNG), png_url(truncated)]), &budget).await;
+        assert!(matches!(request, Err(PrepareError::Invalid(e)) if e == "invalid PNG"));
+        assert_eq!(budget.available_permits(), 2);
     }
 
     #[test]
