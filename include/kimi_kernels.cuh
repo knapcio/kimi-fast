@@ -8,6 +8,7 @@
 #include "kimi_fast.h"
 #include "kimi_moe_layout.cuh"
 #include "kimi_turbo_tc.h"
+#include "kimi_decode_dynk.h"
 
 // Short single-sequence FP32 decode can stage its top-16 fold before the routed all-reduce.
 #ifndef KIMI_C1_SHORT_UNFUSED
@@ -655,6 +656,11 @@ __host__ __device__ __forceinline__ float moe_edv_renorm_gate(float g, float kep
 // picks become id 0xFFFFFFFF / gate 0 and kept draft-row gates are sanitized (moe_edv_sanitize_gate) and, with
 // edv_renorm, renormalized (moe_edv_renorm_gate); without it they keep their sanitized router value (the dropped
 // mass is simply lost). Row 0 stays bit-identical to full top-16. edv_max_u must stay below 2^31.
+// KIMI_TURBO_DECODE_DYNK builds (kimi_decode_dynk.h): dynk_mode 1 / 2 (the caller passes decode_dynk::launch_mode)
+// then cuts each filtered row to 4 / 8 / 16 experts by its gate mass, AFTER the EDV filter, on the picks EDV kept
+// (so the union read is at most EDV's), rewriting topk_ids / topk_gates the same way; dynk_counts (device
+// [decode_dynk::kCounters], may be null) accumulates the kept-count histogram and the union size. dynk_mode 0 launches
+// the default (or EDV) kernel of a build without the switch.
 void launch_moe_group_dispatch(
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]
@@ -667,7 +673,12 @@ void launch_moe_group_dispatch(
     const __nv_bfloat16* x_latent = nullptr,   // [M, 3584], required when moe_dec_prewht_on(wht)
     const float* edv_path_prob = nullptr,      // opt-in --turbo Foveated-EDV: device [16] path_prob
     uint32_t edv_max_u = 0u,                   // ... unique-expert cap; 0 / nullptr = default dispatch
-    bool edv_renorm = true);                   // ... rescale kept draft-row gates to the original row sum
+    bool edv_renorm = true                     // ... rescale kept draft-row gates to the original row sum
+#if KIMI_TURBO_DECODE_DYNK
+    , uint32_t dynk_mode = 0u                  // --turbo decode dynamic K: 0 off, 1 draft rows, 2 all rows
+    , unsigned long long* dynk_counts = nullptr
+#endif
+    );
 
 // Extract the MoeDecodeWht magnitude record of all 896 experts of one layer (block b0 of gate_su,
 // up_su and down_sv). Meaningful only for the sides whose sign verification passed.

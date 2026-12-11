@@ -95,6 +95,27 @@ bool KimiEngine::l2_check_report(bool release, bool launched) {
 }
 #endif
 
+#if KIMI_TURBO_DECODE_DYNK
+// --turbo decode dynamic K counters (rank-invariant, so rank 0's are the cluster's): row-layers that took the rule
+// by kept experts, their mean, and the mean expert union of the filtered MoE launches. Rank 0 only, no collective.
+void KimiEngine::decode_dynk_report(const char* when) {
+    if (cfg.rank != 0u || !d_dynk_counts) return;
+    unsigned long long c[decode_dynk::kCounters]{};
+    if (cudaStreamSynchronize(stream_main) != cudaSuccess ||
+        cudaMemcpy(c, d_dynk_counts, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::fprintf(stderr, "[turbo r0] decode dynamic K counters unreadable (%s)\n", when);
+        return;
+    }
+    const unsigned long long k4 = c[decode_dynk::kCountKeep4], k8 = c[decode_dynk::kCountKeep8];
+    const unsigned long long k16 = c[decode_dynk::kCountKeep16], rows = k4 + k8 + k16;
+    const unsigned long long launches = c[decode_dynk::kCountLaunches];
+    std::fprintf(stderr, "[turbo r0] decode dynamic K (%s): row-layers k4=%llu k8=%llu k16=%llu mean_kept=%.2f "
+                 "launches=%llu mean_union=%.1f\n", when, k4, k8, k16,
+                 rows ? double(4ull * k4 + 8ull * k8 + 16ull * k16) / double(rows) : 0.0, launches,
+                 launches ? double(c[decode_dynk::kCountUnion]) / double(launches) : 0.0);
+}
+#endif
+
 #if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
 KimiFastStatus KimiEngine::shortlist_check_report(bool release) {
     if (!release) {
@@ -209,6 +230,9 @@ KimiEngine::~KimiEngine() {
     if (d_edv_path_prob) cudaFree(d_edv_path_prob);
 #if KIMI_TURBO_BATCH_EDV
     if (d_edv_segs) cudaFree(d_edv_segs);
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+    if (d_dynk_counts) cudaFree(d_dynk_counts);
 #endif
 #if KIMI_C1_RESIDUAL_FUSED_CHECK
     if (h_residual_mismatches) cudaFreeHost(h_residual_mismatches);
@@ -1004,8 +1028,35 @@ struct EngineInit {
                          "FP32 routed c_ms grid\n", COMM_V5_MS_BF16W_MAX_ROWS);
         }
 #endif
+#if KIMI_TURBO_DECODE_DYNK
+        if (!enable_decode_dynk()) return KIMI_FAST_ERR_OOM;
+#endif
         return KIMI_FAST_OK;
     }
+
+#if KIMI_TURBO_DECODE_DYNK
+    // --turbo decode dynamic K: the counters the C=1 MoE dispatch accumulates (decode_dynk::kCounters, zeroed).
+    bool enable_decode_dynk() {
+        const size_t bytes = kimi::decode_dynk::kCounters * sizeof(unsigned long long);
+        if (cudaMalloc(&eng->d_dynk_counts, bytes) != cudaSuccess || cudaMemset(eng->d_dynk_counts, 0, bytes) != cudaSuccess) {
+            std::fprintf(stderr, "[kimi_fast r%u] --turbo decode dynamic-K counter allocation failed\n", cfg->rank);
+            delete eng;
+            return false;
+        }
+        if (cfg->rank == 0u) {
+            if (kimi::decode_dynk::kMode == 1u) {
+                std::fprintf(stderr, "[turbo r0] decode dynamic K ON (KIMI_TURBO_DECODE_DYNK=1, mode 1, lossy draft rows): "
+                             "C=1 tree-verify draft rows keep 4 / 8 experts carrying >= %u%% of the top-16 gate mass on "
+                             "layers 9..84, after Foveated-EDV; row 0 exact\n", kimi::decode_dynk::kPct);
+            } else {
+                std::fprintf(stderr, "[turbo r0] decode dynamic K ON (KIMI_TURBO_DECODE_DYNK=1, mode 2, lossy): every C=1 "
+                             "decode / verify row keeps 4 / 8 experts carrying >= 7/8 of the top-16 gate mass on layers "
+                             "9..84, after Foveated-EDV\n");
+            }
+        }
+        return true;
+    }
+#endif
 
     // Lossless Z2B-MXFP8 for the large-N dense decode tensors (0 ULP vs MXFP8, fewer bytes per decode step). Only
     // with pack_v6, where the MXFP8 slabs can be released; any tensor that cannot be compressed and verified stays
@@ -1688,6 +1739,10 @@ struct EngineInit {
 #endif
 #if KIMI_TURBO_PREFILL_DYNK
         local_d.config_flags |= kimi::startup_prefill_dynk_flag(eng->turbo != nullptr);
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+        // Compiled bit always; mode and threshold only with --turbo (NVMe fingerprint).
+        local_d.switch_flags |= kimi::startup_decode_dynk_flags(eng->turbo != nullptr);
 #endif
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
         if (eng->l2_counts) local_d.switch_flags |= kimi::kStartupSwitchL2PrefetchCheck;
@@ -7081,6 +7136,9 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_TURBO_DECODE_DYNK
+    eng->decode_dynk_report("release");
+#endif
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
     if (!eng->l2_check_report(true)) return KIMI_BATCH_ERR_CUDA;
 #endif
@@ -8032,6 +8090,9 @@ void kimi_fast_free(KimiFastHandle* h) {
                              (unsigned long long)eng->pf_forced_redos, (unsigned long long)eng->pf_merged_passes,
                              int(KIMI_PREFILL_ONE_PASS_FORCE_REDO));
             }
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+            eng->decode_dynk_report("shutdown");
 #endif
             if (eng->cfg.rank == 0 && eng->has_ctrl) {
                 CtrlCmd bye{CTRL_SHUTDOWN, 0u, 0u, 0u};

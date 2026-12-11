@@ -842,6 +842,10 @@ static_assert(KIMI_PREFILL_ONE_PASS_FORCE_REDO >= 0 && KIMI_PREFILL_ONE_PASS_FOR
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO && !KIMI_PREFILL_ONE_PASS
 #error "KIMI_PREFILL_ONE_PASS_FORCE_REDO needs KIMI_PREFILL_ONE_PASS=1"
 #endif
+// Mode 2 filters every row of a C=1 decode pass; a short-suffix pass runs prompt rows through it.
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_MODE == 2 && KIMI_SHORT_SUFFIX_DECODE_PASS
+#error "KIMI_TURBO_DECODE_DYNK_MODE=2 cannot be combined with KIMI_SHORT_SUFFIX_DECODE_PASS (prompt rows stay exact)"
+#endif
 
 #ifdef KIMI_HAS_PREFILL_V7
 struct KimiEngine;
@@ -1206,6 +1210,11 @@ struct KimiEngine {
     // --turbo batched Foveated-EDV (null without --turbo or with KIMI_TURBO_EDV_MAX_U=0): the armed streams of the
     // current batched step, uploaded with its step metadata; every MoE layer of the step filters them.
     MoeEdvSegments* d_edv_segs = nullptr;
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+    // --turbo decode dynamic K (null without --turbo): device [decode_dynk::kCounters], cumulative since boot.
+    unsigned long long* d_dynk_counts = nullptr;
+    void decode_dynk_report(const char* when);  // rank 0 logs the counters (stream sync + copy)
 #endif
     // --turbo only: the routed c_ms AllReduce (COMM_V5_SLOT_MOE_SHARED_AR) sends BF16 instead of FP32
     // (kimi_comm_v5_ar_bf16w_routed_norm_quant_fused); false keeps the default FP32 wire and kernels.

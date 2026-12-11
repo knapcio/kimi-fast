@@ -39,7 +39,11 @@ void launch_moe_group_dispatch(
     ActiveExpertGroup* groups, uint32_t* d_num_groups,
     const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
     MoeFc1Mode mode, const __nv_bfloat16* x_latent,
-    const float* edv_path_prob = nullptr, uint32_t edv_max_u = 0u, bool edv_renorm = true);
+    const float* edv_path_prob = nullptr, uint32_t edv_max_u = 0u, bool edv_renorm = true
+#if KIMI_TURBO_DECODE_DYNK
+    , uint32_t dynk_mode = 0u, unsigned long long* dynk_counts = nullptr
+#endif
+    );
 
 void launch_moe_tp6_k1p5_fc1_fused(
     const __nv_bfloat16* x_latent, const uint8_t* moe_blobs,

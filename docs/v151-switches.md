@@ -54,7 +54,10 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
-| | 16..31 | free | | |
+| | 16 | `KIMI_TURBO_DECODE_DYNK` | compiled | no |
+| | 17..18 | `KIMI_TURBO_DECODE_DYNK_MODE` (1 draft rows, 2 all rows; 0 without `--turbo`) | effective | yes |
+| | 19..25 | `KIMI_TURBO_DECODE_DYNK_PCT` (mode 1; 0 in mode 2, whose 7/8 rule the mode names) | effective | yes |
+| | 26..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` 8192–16384 window.
@@ -113,7 +116,16 @@ Batch error codes: -10 admission, -11 not found, -12 state, -13 host OOM, -14 pr
 (`SCHED_ERR_KV_CAP` = `KIMI_BATCH_ERR_KV_CAP`).
 
 Refused combinations (compile error): `KIMI_TURBO_PREFILL_FP8` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`,
-`KIMI_PREFILL_TILE_REUSE` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`, `KIMI_C1_SHORT_UNFUSED_CHECK` + `KIMI_MOE_DOWN_PIPELINED`.
+`KIMI_PREFILL_TILE_REUSE` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`, `KIMI_C1_SHORT_UNFUSED_CHECK` + `KIMI_MOE_DOWN_PIPELINED`,
+`KIMI_TURBO_DECODE_DYNK_MODE=2` + `KIMI_SHORT_SUFFIX_DECODE_PASS` (a suffix pass runs prompt rows as decode rows).
+
+`KIMI_TURBO_DECODE_DYNK` (opt-in, `--turbo` only, lossy; `include/kimi_decode_dynk.h`): the `C=1` decode / verify MoE
+dispatch (`kimi_moe_group_dispatch_kernel`, one instantiation per mode) cuts rows on layers 9..84 to 4 or 8 experts when
+those carry at least the threshold of the row's top-16 gate mass, renormalized to the row sum; mode 1 (default) only
+the draft rows of a tree verify at `KIMI_TURBO_DECODE_DYNK_PCT` (default 85, compared as `mass * 100 >= total * PCT`),
+mode 2 every row at the prefill 7/8 rule. It runs after Foveated-EDV, on the picks EDV kept, so the expert union is at
+most EDV's. Batched steps are unchanged. Rank 0 logs the kept-count histogram and mean union at sequence release and
+shutdown (`[turbo r0] decode dynamic K`). Tests: `build/host/test_decode_dynk`, `build/test_decode_dynk`.
 
 KDA WY prefill (`prefill_v7/kda_wy_v7.cu`): `KIMI_PREFILL_KDA_L2` and `KIMI_PREFILL_KDA_SMEM_OPT` both apply;
 `KIMI_PREFILL_KDA_L2` and `KIMI_TURBO_KDA_FP16` both apply (the FP16 kernels run per L2 slab); with `--turbo` the FP16
