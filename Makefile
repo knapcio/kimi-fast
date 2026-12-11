@@ -314,13 +314,13 @@ P151_PREFILL_ARITH_FLAGS := -DKIMI_SHORT_SUFFIX_DECODE_PASS=1 -DKIMI_PREFILL_ALP
 # SCHED_V7_DECISION_POLICY_VERSION (sched_v7/sched_policy_version.h), so builds that differ in any of them refuse to
 # start together.
 # The three build switches and the two run-time options default off.
-#   make EXTRA_CXXFLAGS=-DKIMI_REPL_HEAD_DEMOTE=1   (demote cached long heads at release, owner-aware admission;
+#   make EXTRA_CXXFLAGS=-DKIMI_REPL_HEAD_DEMOTE=1   (demote cached long heads at release, charge strict head owners at admission;
 #        default 0, see docs/v151-switches.md; policy bit 26)
 #   make EXTRA_CXXFLAGS=-DKIMI_PARTIAL_TIP_CACHE=1  (reuse released partial KV pages and KDA roots, four tips;
 #        default 0, see docs/v151-switches.md; policy bit 27; StartupDigest switch_flags bit 12, in the NVMe fingerprint)
-#   make EXTRA_CXXFLAGS=-DKIMI_COALESCE_COLD_PREFIX=1 (capture shared KDA boundaries and queue cold followers through
-#        producer release; default 0: a follower waits for the producer's whole decode, docs/v151-switches.md;
-#        policy bit 28; sched_v7/cold_prefix.h)
+#   make EXTRA_CXXFLAGS=-DKIMI_COALESCE_COLD_PREFIX=1 (capture shared KDA boundaries and retry cold followers when
+#        producer prefill completes; overlapping followers keep their serial passes; default 0, docs/v151-switches.md;
+#        policy bit 28; enabling any of bits 26..28 also selects cache policy revision +100)
 #   kimi-serve --kv-admission-cap (run time, every rank; KimiFastInitOptions.kv_admission_cap): acquire refuses a
 #        request whose lifetime KV budget cannot be guaranteed (HTTP 503); default off; policy bit 29
 #   kimi-serve --incremental-tokenize off|on|check (run time, front only): chat follow-ups reuse the rendered text and

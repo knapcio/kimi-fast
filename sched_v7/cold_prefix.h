@@ -27,7 +27,7 @@ inline uint32_t shared_boundary(const uint32_t* follower, uint32_t count,
 }
 
 // A deeper existing checkpoint (including a restored NVMe tip) independently satisfies this
-// request. Only the matched producer's outstanding boundary or newly published state needs isolation.
+// request. Keep the matched producer's remaining prefill on its original execution path.
 inline bool needs_serial_release(uint32_t shared, uint32_t warm, uint32_t requested,
                                  uint32_t prefill_done, uint32_t initial_hit) {
     return shared && warm <= shared &&

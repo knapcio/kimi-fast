@@ -808,8 +808,8 @@ struct PendingBatchReq {
     hold: Option<SubmitHold>,
     /// Set while the request waits for capacity after a rejected admission.
     gate: Option<AdmissionGate>,
-    /// Producer slot, prefill position and release count at the last prefix wait.
-    prefix_wait: Option<(u32, u32, u64)>,
+    /// Producer slot, prefill position (None after its first token), and release count at the last wait.
+    prefix_wait: Option<(u32, Option<u32>, u64)>,
     /// Later requests admitted ahead of this one while it waited for capacity.
     bypassed: u32,
 }
@@ -885,6 +885,12 @@ struct ActiveBatchSeq {
     undelivered_done: Option<BatchEvent>,
     /// Released after `seq_release` when the sequence leaves the active set.
     _hold: Option<SubmitHold>,
+}
+
+impl ActiveBatchSeq {
+    fn prefix_wait_position(&self) -> Option<u32> {
+        (!self.emitted_any).then_some(self.prefill_pos)
+    }
 }
 
 /// Terminal event (`Done` or `Error`) of a released sequence, retried on later scheduler
@@ -1308,7 +1314,7 @@ fn admit_pending(
     while active.len() + zombie_releases.len() < max_concurrency {
         let eligible = pending.iter().enumerate().filter(|(_, req)| {
             req.prefix_wait.is_none_or(|(sid, pos, at_release)| {
-                released != at_release || !active.iter().any(|s| s.seq_id == sid && s.prefill_pos == pos)
+                released != at_release || !active.iter().any(|s| s.seq_id == sid && s.prefix_wait_position() == pos)
             })
         });
         let Some(head_pos) = pick_admission(eligible.clone().map(|(_, r)| r.priority), *consecutive_priority)
@@ -1427,7 +1433,7 @@ fn admit_pending(
         } else if rc == KIMI_BATCH_ERR_PREFIX_WAIT
             && let Some(producer) = active.iter().find(|seq| seq.seq_id == seq_id)
         {
-            req.prefix_wait = Some((seq_id, producer.prefill_pos, released));
+            req.prefix_wait = Some((seq_id, producer.prefix_wait_position(), released));
             req.gate = None;
             pending.insert(idx, req);
         } else if rc == KIMI_BATCH_ERR_KV_CAP {
@@ -3386,7 +3392,11 @@ mod tests {
             admit(&mut active, &mut pending);
             assert_eq!(producer.calls, 4);
             producer.published = true;
-            active[0].prefill_pos = 256;
+            // The final prefill step can emit its first token at the last reported position.
+            let mut first = step(&[7], 0, 0, 0);
+            first.kv_pos = active[0].prefill_pos;
+            active[0].max_tokens = 2;
+            assert!(!route_step_result(&mut active[0], &first, &vt, guard.handle, &mut Vec::new(), &[]));
             admit(&mut active, &mut pending);
             assert_eq!((producer.calls, active.len(), pending.len()), (5, 3, 0));
             assert!(matches!(clients[1].try_recv(), Ok(BatchEvent::Admitted { prefix_hit_tokens: 256, .. })));

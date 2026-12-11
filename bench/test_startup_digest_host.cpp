@@ -1286,7 +1286,13 @@ static void test_switch_bits() {
         ((KIMI_PREFILL_SUPERCHUNK) ? (1u << 24) : 0u) | ((KIMI_PACKED_PREFILL) ? (1u << 25) : 0u) |
         ((KIMI_REPL_HEAD_DEMOTE) ? (1u << 26) : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? (1u << 27) : 0u) |
         ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u) | ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? (1u << 30) : 0u);
-    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + expect_bits;
+    for (uint32_t mask = 1; mask < 8; ++mask) {
+        const uint32_t bits = mask << 26;
+        CHECK(SCHED_V7_POLICY_VERSION(1, bits) == bits + 108u &&
+              SCHED_V7_POLICY_VERSION(0, bits) == bits + 109u, "cache policy revision for mask %u", mask);
+    }
+    const uint32_t revision = (expect_bits & (7u << 26)) ? 100u : 0u;
+    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 8u : 9u) + revision + expect_bits;
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }

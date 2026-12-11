@@ -506,6 +506,8 @@ uint32_t    sched_v7_prefix_cache_num_blocks(const SchedEngine* eng);
 
 #if KIMI_COALESCE_COLD_PREFIX
 // Called after rank-agreed restore. A waiter requests a snapshot on the matching producer.
+// Also identifies live decoders whose published boundary releases this follower.
+uint32_t sched_v7_cold_prefix_overlap(SchedEngine* eng, const uint32_t* prompt, uint32_t count, uint64_t* decoding);
 uint32_t sched_v7_cold_boundary(const SchedEngine* eng, uint32_t sid);
 uint32_t sched_v7_cold_prefix_producer(SchedEngine* eng, const uint32_t* prompt, uint32_t count);
 #endif

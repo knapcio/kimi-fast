@@ -666,16 +666,22 @@ SchedStatus build_batch_impl(
         // Prefill chunk uses 0 new KDA slots when in-place non-speculative KDA is safe,
         // else 1 ephemeral KDA slot (updated sequentially along the chunk!).
         // PLUS check if we need a new KV page for `seq.prefill_done`!
+        uint32_t lp = seq.prefill_done >> SCHED_PAGE_SHIFT;
+        uint32_t need_kv = (lp >= seq.kv_pages.size()) ? 1u : 0u;
+#if KIMI_PARTIAL_TIP_CACHE
+        const uint32_t root = eng->inplace_non_speculative ? seq.kda_root_slot : SCHED_INVALID_SLOT;
+        if (!eng->ensure_admission(need_kv, 1u, kimi::sched::repl_head_pages(seq, lp, need_kv), root)) continue;
+        const bool can_inplace_pf_kda = eng->private_root(root);
+#else
         const bool can_inplace_pf_kda =
             (eng->inplace_non_speculative != 0u) &&
             (seq.kda_root_slot != SCHED_INVALID_SLOT) &&
             (seq.kda_root_slot < eng->kda_pool.total_slots) &&
             (eng->kda_pool.refcount[seq.kda_root_slot] == 1u) &&
             (eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u);
-        uint32_t lp = seq.prefill_done >> SCHED_PAGE_SHIFT;
-        uint32_t need_kv = (lp >= seq.kv_pages.size()) ? 1u : 0u;
         uint32_t need_kda = can_inplace_pf_kda ? 0u : 1u;
         if (!eng->ensure_admission(need_kv, need_kda, kimi::sched::repl_head_pages(seq, lp, need_kv))) continue;
+#endif
 
         if (need_kv) {
             uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, static_cast<uint32_t>(seq.kv_pages.size()));
@@ -1098,12 +1104,21 @@ static SchedStatus prepare_writable_root(SchedEngine* eng, uint32_t seq_id, uint
         seq.kda_root_slot >= eng->kda_pool.total_slots) {
         return SCHED_ERR_STATE;
     }
-    if (eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u &&
-        eng->kda_pool.refcount[seq.kda_root_slot] == 1u) {
+    if (eng->private_root(seq.kda_root_slot)) {
         *out_writable_slot = seq.kda_root_slot;
         return SCHED_OK;
     }
-    if (!eng->ensure_admission(0u, 1u)) return SCHED_ERR_ADMISSION;
+#if KIMI_PARTIAL_TIP_CACHE
+    const bool room = eng->ensure_admission(0u, 1u, 0u, seq.kda_root_slot);
+    if (eng->fault != SCHED_OK) return eng->fault;
+    if (eng->private_root(seq.kda_root_slot)) {
+        *out_writable_slot = seq.kda_root_slot;
+        return SCHED_OK;
+    }
+#else
+    const bool room = eng->ensure_admission(0u, 1u);
+#endif
+    if (!room) return SCHED_ERR_ADMISSION;
     uint64_t ng = 0ull;
     uint32_t ns = eng->kda_pool.alloc_slot(&ng);
     if (ns == SCHED_INVALID_SLOT) return SCHED_ERR_ADMISSION;

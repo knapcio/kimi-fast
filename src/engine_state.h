@@ -331,6 +331,7 @@ struct BatchSeqMeta {
 #endif
     uint32_t              prefill_pos = 0u;
 #if KIMI_COALESCE_COLD_PREFIX
+    uint64_t              cold_producers = 0u;  // Live slots whose decode overlaps this follower.
     uint64_t              c1_prefill_rows = 0u;  // rows dispatched, including any redone pass
 #endif
     // Concurrent prefill slices granted to other sequences since this sequence's last prefill slice (identical on
@@ -357,7 +358,7 @@ struct BatchSeqMeta {
     // Proposal and gate verdict at copy_history_len (rank 0; the step log prints it). Derived from all_tokens like
     // copy_count, so nothing here needs carrying across the C=1 / batched paths.
     spec_boost::CopyBet copy_bet{};
-#if KIMI_LONE_DECODER_FAST_PATH
+#if KIMI_LONE_DECODER_FAST_PATH || KIMI_COALESCE_COLD_PREFIX
     uint32_t lone_writeback_pos = UINT32_MAX;  // Position with a private root after a multi-resident C=1 commit.
 #endif
     bool resume_c1 = false;
@@ -904,6 +905,9 @@ struct KimiEngine {
     static constexpr uint32_t conc_pf_min_rem = 128u;
     static constexpr uint32_t conc_pf_dec_burst = 4u;
     uint32_t conc_pf_dec_budget   = 0u;     // Lockstep decode-burst counter across all ranks
+#if KIMI_COALESCE_COLD_PREFIX
+    uint32_t cold_slice_cursor = 0u;
+#endif
     uint32_t conc_pf_short_rr     = 0u;     // Lockstep round-robin cursor for short-tail peers
     // A C=1 prefill returns to the caller after every page-aligned chunk. Between two such calls the engine-owned
     // single-sequence working state (KDA/conv scratch, ctx_pools, the C=1 DSpark context and SAM session, pending

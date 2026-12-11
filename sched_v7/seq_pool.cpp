@@ -180,7 +180,11 @@ bool SchedEngine::admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots
     return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
 }
 
-bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand) {
+bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand
+#if KIMI_PARTIAL_TIP_CACHE
+                                   , uint32_t writable_root
+#endif
+) {
 #if KIMI_REPL_HEAD_DEMOTE
     const uint32_t head_pages = demand.replicas;
 #else
@@ -203,7 +207,12 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
             kimi::sched::prefix_cache_evict_repl_leaves(this, head_pages);
         }
     };
-    auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, demand); };
+    auto fits = [&]() {
+#if KIMI_PARTIAL_TIP_CACHE
+        if (private_root(writable_root)) return admission_fits(need_kv_pages, 0u, demand);
+#endif
+        return admission_fits(need_kv_pages, need_kda_slots, demand);
+    };
 
     top_up_replicas();
     if (fits()) return true;

@@ -148,8 +148,10 @@
      ((KIMI_COALESCE_COLD_PREFIX) ? SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX : 0u) |                                  \
      ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT : 0u))
 
-// Version of an explicit setting: the base value plus the switch bits (all above bit 7).
-#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) (((wide_copy_gate) ? 8u : 9u) + (bits))
+// Revised cache placement, admission and overlap dispatch use base 108 / 109.
+// Keep the original base for configurations that do not execute any of these policies.
+#define SCHED_V7_CACHE_POLICIES (SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE | SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX)
+#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) (((wide_copy_gate) ? 8u : 9u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + (bits))
 #define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
 
 #ifdef __cplusplus
