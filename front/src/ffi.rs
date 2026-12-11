@@ -431,30 +431,7 @@ unsafe extern "C" {
     fn dlerror() -> *const c_char;
 }
 
-pub(crate) struct DlHandle(*mut c_void);
-
-#[cfg(feature = "KIMI_VISION")]
-impl DlHandle {
-    pub(crate) fn open_optional(name: &CStr) -> Option<Self> {
-        #[cfg(unix)]
-        {
-            let ptr = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-            return (!ptr.is_null()).then_some(Self(ptr));
-        }
-        #[cfg(not(unix))]
-        None
-    }
-
-    pub(crate) fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
-        #[cfg(unix)]
-        {
-            let ptr = unsafe { dlsym(self.0, name.as_ptr()) };
-            return (!ptr.is_null()).then_some(ptr);
-        }
-        #[cfg(not(unix))]
-        None
-    }
-}
+struct DlHandle(*mut c_void);
 
 // Safety: dynamic library handle is immutable and released once on drop.
 unsafe impl Send for DlHandle {}

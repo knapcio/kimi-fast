@@ -115,12 +115,12 @@ test_kv_admission_cpu: test_repl_head_sched_host.cpp seq_pool.cpp prefix_cache.c
 
 test_host: test_kv_admission_cpu
 
-# The partial-tip prefix-cache limit under --turbo dynamic experts, on the same stubs with KIMI_TURBO_PREFILL_DYNK=1.
+# Exercise partial-tip restore, image prefix identity and mixed image/text scheduling on the same stubs.
 test_dynk_tip_cpu: test_onepass_sched_host.cpp seq_pool.cpp prefix_cache.cpp batch_sched.cpp prefill_plan.h \
-                   ../include/kimi_prefill_dynk.h test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h \
+                   ../include/kimi_vision_inject.h ../include/kimi_prefill_dynk.h test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h \
                    cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
-	$(HOST_CXX) $(filter-out -DKIMI_TURBO_PREFILL_DYNK% -DKIMI_PARTIAL_TIP_CACHE%,$(HOST_CXXFLAGS)) \
-	    -DKIMI_TURBO_PREFILL_DYNK=1 -DKIMI_PARTIAL_TIP_CACHE=1 \
+	$(HOST_CXX) $(filter-out -DKIMI_TURBO_PREFILL_DYNK% -DKIMI_PARTIAL_TIP_CACHE% -DKIMI_VISION%,$(HOST_CXXFLAGS)) \
+	    -DKIMI_TURBO_PREFILL_DYNK=1 -DKIMI_PARTIAL_TIP_CACHE=1 -DKIMI_VISION=1 \
 	    -I../spec_boost_v7/host_stubs -D__host__= -D__device__= -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@
 
 test_dynk_tip_cpu test_kv_admission_cpu: ../include/kimi_prefix_images.h
@@ -136,6 +136,7 @@ ifeq ($(HOST_STUBS),1)
 	./test_kv_admission_cpu --kv-admission
 	./test_dynk_tip_cpu --dynk-tip
 	./test_dynk_tip_cpu --image-prefix
+	./test_dynk_tip_cpu --image-concurrency
 endif
 
 
