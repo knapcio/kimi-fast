@@ -19,7 +19,7 @@ all: lib test_vision_parity
 vision_loader.o: vision_loader.cpp kimi_vision.h ../pack_v6/kimi_pack_v6.h
 	$(CXX) $(CXXFLAGS) -I$(CUDA_HOME)/include -c $< -o $@
 
-vision_kernels.o: vision_kernels.cu kimi_vision.h ../include/kimi_ptx.cuh
+vision_kernels.o: vision_kernels.cu kimi_vision.h vision_clip_forward.cuh ../include/kimi_ptx.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 libkimi_vision.a: vision_loader.o vision_kernels.o
@@ -27,15 +27,19 @@ libkimi_vision.a: vision_loader.o vision_kernels.o
 
 lib: libkimi_vision.a
 
-test_vision_parity: test_vision_parity.cu libkimi_vision.a kimi_vision.h
+test_vision_parity: test_vision_parity.cu libkimi_vision.a kimi_vision.h vision_clip_forward.cuh test_vision_metrics.h
 	$(NVCC) $(NVCCFLAGS) test_vision_parity.cu libkimi_vision.a $(LDFLAGS) -o $@
 
 test_vision_pack_host: test_vision_pack_host.cpp vision_loader.cpp kimi_vision.h ../pack_v6/kimi_pack_v6.h
 	$(CXX) $(HOST_CXXFLAGS) test_vision_pack_host.cpp vision_loader.cpp -o $@
 
-test_host: test_vision_pack_host
+test_vision_metrics_host: test_vision_metrics_host.cpp test_vision_metrics.h
+	$(CXX) $(HOST_CXXFLAGS) $< -o $@
+
+test_host: test_vision_pack_host test_vision_metrics_host
+	./test_vision_metrics_host
 	./test_vision_pack_host
 	python3 ../scripts/fetch_and_pack_vision.py --self-test
 
 clean:
-	rm -f *.o libkimi_vision.a test_vision_parity test_vision_pack_host
+	rm -f *.o libkimi_vision.a test_vision_parity test_vision_pack_host test_vision_metrics_host
