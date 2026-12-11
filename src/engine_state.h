@@ -321,6 +321,7 @@ struct BatchStepGpuMeta {
 
 // Per-sequence serving metadata tracked alongside sched_v7
 struct BatchSeqMeta {
+    std::shared_ptr<const prefix::Images> cache_images;
     bool                  active = false;
     uint32_t              seq_id = SCHED_INVALID_SEQ;
     float                 temp = 0.0f;

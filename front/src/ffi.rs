@@ -363,6 +363,22 @@ type FnAcquireImages = unsafe extern "C" fn(
     u32,
 ) -> i32;
 
+#[cfg(feature = "KIMI_VISION")]
+type FnAcquireImagesHashed = unsafe extern "C" fn(
+    *mut KimiFastHandle,
+    *const u32,
+    u32,
+    u64,
+    f32,
+    f32,
+    u32,
+    *mut u32,
+    *mut u32,
+    *const VisionImage,
+    u32,
+    *const [u64; 2],
+) -> i32;
+
 type FnBatchStep =
     unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *mut KimiBatchSeqResult) -> i32;
 const BATCH_TAIL_TOKENS: usize = 48;
@@ -389,6 +405,8 @@ struct SingleLogprobsVtable {
 struct BatchVtable {
     #[cfg(feature = "KIMI_VISION")]
     acquire_images: Option<FnAcquireImages>,
+    #[cfg(feature = "KIMI_VISION")]
+    acquire_images_hashed: Option<FnAcquireImagesHashed>,
     seq_acquire: FnSeqAcquire,
     batch_step: FnBatchStep,
     batch_step_wide: Option<FnBatchStepWide>,
@@ -612,6 +630,10 @@ impl KimiFastLib {
                         opt_sym("kimi_fast_seq_release"),
                     ) {
                         (Some(acq), Some(step), Some(rel)) => Some(BatchVtable {
+                            #[cfg(feature = "KIMI_VISION")]
+                            acquire_images_hashed: opt_sym("kimi_fast_seq_acquire_images_hashed").map(|p| unsafe {
+                                std::mem::transmute::<*mut c_void, FnAcquireImagesHashed>(p)
+                            }),
                             #[cfg(feature = "KIMI_VISION")]
                             acquire_images: opt_sym("kimi_fast_seq_acquire_images").map(|p| unsafe {
                                 std::mem::transmute::<*mut c_void, FnAcquireImages>(p)
@@ -1466,6 +1488,11 @@ fn acquire_request(
                 return -1;
             };
             let images = image_descriptors(&req.images);
+            if let Some(acquire_hashed) = vt.acquire_images_hashed {
+                let hashes: Vec<_> = req.images.iter().map(|im| im.hash).collect();
+                return acquire_hashed(guard.handle, p.prompt.as_ptr(), n, p.seed, p.temperature, p.top_p,
+                                      max, sid, hit, images.as_ptr(), images.len() as u32, hashes.as_ptr());
+            }
             return acquire(
                 guard.handle,
                 p.prompt.as_ptr(),
@@ -2073,6 +2100,10 @@ enum EngineMode {
 pub struct FastEngine {
     #[cfg(feature = "KIMI_VISION")]
     pub vision: Option<bool>,
+    #[cfg(feature = "KIMI_VISION")]
+    pub vision_preferred_rank: Option<u64>,
+    #[cfg(feature = "KIMI_VISION")]
+    pub vision_tower_rank: Option<u64>,
     mode: EngineMode,
     healthy: Arc<AtomicBool>,
     prefix_counters: Arc<PrefixCacheCounters>,
@@ -2249,6 +2280,11 @@ impl FastEngine {
         Ok(Self {
             #[cfg(feature = "KIMI_VISION")]
             vision,
+            #[cfg(feature = "KIMI_VISION")]
+            vision_preferred_rank: has_valid_caps.then(|| raw_caps.reserved[1].checked_sub(1)).flatten(),
+            #[cfg(feature = "KIMI_VISION")]
+            // Older vision libraries exclusively load on rank zero and leave reserved[2] zero.
+            vision_tower_rank: vision.filter(|on| *on).map(|_| raw_caps.reserved[2].saturating_sub(1)),
             mode,
             healthy,
             prefix_counters,
@@ -3140,6 +3176,8 @@ mod tests {
                 batch: Some(BatchVtable {
                     #[cfg(feature = "KIMI_VISION")]
                     acquire_images: None,
+                    #[cfg(feature = "KIMI_VISION")]
+                    acquire_images_hashed: None,
                     seq_acquire,
                     batch_step,
                     batch_step_wide: None,

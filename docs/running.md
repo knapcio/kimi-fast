@@ -698,6 +698,17 @@ settings are clamped by the engine's unified-RAM guard.
 
 ---
 
+### Image tower placement
+
+With `KIMI_VISION`, each rank samples its available memory before the scheduler reserves its pools.
+The boot log and `/v1/models` report the rank with the most headroom (lowest rank on a tie) and the
+rank that loaded the tower. In the API these are `vision_preferred_rank` and `vision_tower_rank`.
+The current transport accepts patches and loads `vision.kimi` on rank 0. If rank 0 cannot fit the pack
+and workspace, boot logs the refusal and the model reports `vision: false` and `vision_tower_rank: null`.
+
+Remote placement requires making the pack available on the selected rank, forwarding uncached patch tensors
+from rank 0 to that rank, and using it as the source of the projected-row broadcast.
+
 ## 9. Security
 
 **HTTP API (`kimi-serve`)**

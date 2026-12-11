@@ -636,18 +636,18 @@ struct EngineInit {
 #if KIMI_VISION
     std::string vision_pack;
     uint64_t vision_bytes{};
+    uint64_t vision_available{};
     kimi::mla_mirror::PrefillBudget vision_prefill{};
 
     // Only rank zero sees the optional pack. Share its resident cost before any
     // scheduler clips its pool; StartupDigest then verifies the actual capacity.
     bool discover_vision() {
+        if (host_mem_available_bytes(vision_available) != cudaSuccess) vision_available = 0;
         if (!cfg->rank && eng->use_prefill_v7 && (cfg->world_size == 1 || eng->has_ctrl)) {
             try {
                 vision_pack = vision_pack.empty() ? std::string(cfg->pack_path) + "/vision.kimi"
                     : vision_pack.substr(0, vision_pack.rfind('/') + 1) + "vision.kimi";
-                uint64_t available = 0;
-                if (host_mem_available_bytes(available) == cudaSuccess)
-                    vision_bytes = eng->vision.reservation(vision_pack, available);
+                vision_bytes = eng->vision.reservation(vision_pack, vision_available);
             } catch (const std::exception&) { vision_bytes = 0; }
         }
         return !eng->has_ctrl || (cfg->rank
@@ -656,13 +656,31 @@ struct EngineInit {
     }
 
     void reserve_vision(uint64_t ceiling, uint64_t min_kv_bytes, uint64_t& total, uint64_t& fixed) {
+        const auto requested = vision_bytes;
         vision_bytes = kimi::vision::fit_reservation(vision_bytes, ceiling, total, fixed, min_kv_bytes,
                                                     env_pool_toks == 0);
+        if (requested && !vision_bytes && !cfg->rank)
+            std::fprintf(stderr, "[vision] refused: rank 0 memory plan cannot fit the tower and KV floor\n");
         fixed += vision_bytes;
         total += vision_bytes;
     }
 
+    // Gather the pre-planner samples after StartupDigest has checked the protocol version.
+    // The rank-0 pack and control transport are still required for actual image service.
+    bool agree_vision_rank() {
+        uint64_t available[KIMI_TP_RANKS];
+        std::fill_n(available, cfg->world_size, UINT64_MAX);
+        available[cfg->rank] = vision_available;
+        auto* bytes = reinterpret_cast<uint8_t*>(available);
+        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, bytes, bytes,
+                                                                    cfg->world_size * sizeof(uint64_t))) return false;
+        if (eng->has_ctrl || cfg->world_size == 1)
+            eng->vision.preferred_rank = kimi::vision::preferred_rank(available, cfg->world_size);
+        return true;
+    }
+
     KimiFastStatus init_vision() {
+        if (!agree_vision_rank()) return KIMI_FAST_ERR_RDMA;
         auto& tower = eng->vision;
         uint8_t ready = vision_bytes && eng->graphs_captured && eng->use_prefill_v7 && eng->sched &&
                         (cfg->world_size == 1 || (eng->has_ctrl && eng->rdma_enabled && !eng->comm_mem.loopback_mode));
@@ -672,8 +690,9 @@ struct EngineInit {
                 constexpr uint64_t runtime_margin = 256ull << 20;
                 const uint64_t keep = runtime_margin +
                     vision_prefill.outstanding(eng->pf_v7_ws.initialized, legacy_prefill_ready());
-                ready = ram_plan_ok && host_mem_available_bytes(avail) == cudaSuccess && avail > keep &&
-                        tower.load(vision_pack, vision_bytes, avail - keep, eng->stream_main);
+                ready = ram_plan_ok && host_mem_available_bytes(avail) == cudaSuccess && avail > keep;
+                if (!ready) std::fprintf(stderr, "[vision] refused: insufficient rank 0 runtime headroom\n");
+                if (ready) ready = tower.load(vision_pack, vision_bytes, avail - keep, eng->stream_main);
             } catch (const std::exception&) { ready = 0; }
         }
         if (ready) {
@@ -691,7 +710,10 @@ struct EngineInit {
             return KIMI_FAST_ERR_RDMA;
         tower.enabled = agreed != 0;
         if (!tower.enabled) tower.release();
-        if (!cfg->rank) std::fprintf(stderr, "[kimi_fast] vision: %s\n", tower.enabled ? "on" : "off");
+        if (!cfg->rank)
+            std::fprintf(stderr, "[kimi_fast] vision: %s preferred_rank=%d tower_rank=%s (rank-0 patch input)\n",
+                         tower.enabled ? "on" : "off", tower.preferred_rank == UINT32_MAX ? -1 : int(tower.preferred_rank),
+                         tower.enabled ? "0" : "none");
         return KIMI_FAST_OK;
     }
 #endif
@@ -4212,7 +4234,8 @@ void spill_prefill_blocks_to_nvme(
     NvmeBlockKey parent{0ull, 0ull};
     for (uint32_t b = 0u; b < new_blocks; b++) {
         const uint32_t* tok = m.prompt_tokens.data() + size_t(b) * SCHED_PAGE_TOKENS;
-        NvmeBlockKey key = nvme_cache_chain_key(parent, tok, eng->nvme_env_fingerprint, 0ull);
+        NvmeBlockKey key = nvme_cache_image_chain_key(parent, tok, eng->nvme_env_fingerprint, 0ull,
+                                                    m.cache_images.get(), b * SCHED_PAGE_TOKENS);
         if (b >= m.nvme_spilled_blocks) {
             const uint32_t gpage = host_pages[b];
             if (gpage == SCHED_INVALID_SLOT || sched_page_owner(gpage, b, world) != (b % world)) break;
@@ -4315,6 +4338,23 @@ static kimi::BatchSeqMeta& reset_batch_seq(kimi::KimiEngine* eng, uint32_t sid, 
     return m;
 }
 
+// All probes and restore use the same metadata until creation transfers a reference to the sequence.
+struct AcquireImageScope {
+    SchedEngine* sched;
+    std::shared_ptr<const kimi::prefix::Images> images;
+    void bind(kimi::KimiEngine* eng) {
+#if KIMI_VISION
+        if (eng->pending_vision_inject.num_embeds) {
+            images = std::make_shared<const kimi::prefix::Images>(eng->vision.cache_images);
+            sched_v7_set_acquire_images(sched, images);
+        }
+#else
+        (void)eng;
+#endif
+    }
+    ~AcquireImageScope() { if (images) sched_v7_set_acquire_images(sched, nullptr); }
+};
+
 int32_t exec_batch_acquire_local(
     kimi::KimiEngine* eng,
     const uint32_t* prompt_tokens, uint32_t n_prompt,
@@ -4322,12 +4362,8 @@ int32_t exec_batch_acquire_local(
     uint32_t* out_seq_id, uint32_t* out_prefix_hit_tokens)
 {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
-#if KIMI_VISION
-    const uint32_t cache_prompt = eng->pending_vision_inject.num_embeds == 0;
-#else
-    constexpr uint32_t cache_prompt = 1;
-#endif
-    const bool nvme_probe = cache_prompt && eng->nvme_cache && n_prompt >= eng->nvme_min_prompt_toks;
+    AcquireImageScope acquire{eng->sched, {}};
+    const bool nvme_probe = eng->nvme_cache && n_prompt >= eng->nvme_min_prompt_toks;
     uint32_t probe_len = n_prompt;
 #if KIMI_TURBO_PREFILL_DYNK
     // Both probes leave one token beyond their deepest candidate checkpoint.
@@ -4348,6 +4384,7 @@ int32_t exec_batch_acquire_local(
         ~SpareRelease() { e->seq_sams.release_spare(); }
     } spare_release{eng};
     try {
+        acquire.bind(eng);
         prompt_copy.assign(prompt_tokens, prompt_tokens + n_prompt);
         all_copy.reserve(size_t(eng->seq_token_bound(n_prompt)) + 1u);  // commits never reallocate
         all_copy = prompt_copy;
@@ -4386,9 +4423,9 @@ int32_t exec_batch_acquire_local(
 #endif
         if (max_blks > min_disk_blocks) {
             uint32_t local_tot = 0u;
-            nvme_cache_probe_prefix(
+            nvme_cache_probe_image_prefix(
                 eng->nvme_cache, prompt_tokens, probe_len, 0ull,
-                &local_tot, has_kda.data(), max_blks);
+                &local_tot, has_kda.data(), max_blks, acquire.images.get());
             for (uint32_t b = min_disk_blocks; b < local_tot && b < max_blks; b++) {
                 if (has_kda[b]) local_bm[b >> 3u] |= uint8_t(1u << (b & 7u));
             }
@@ -4440,7 +4477,8 @@ int32_t exec_batch_acquire_local(
                 NvmeBlockKey parent{0ull, 0ull};
                 for (uint32_t b = 0u; b < agreed_end && local_ok; b++) {
                     const uint32_t* tok = prompt_tokens + size_t(b) * SCHED_PAGE_TOKENS;
-                    NvmeBlockKey key = nvme_cache_chain_key(parent, tok, eng->nvme_env_fingerprint, 0ull);
+                    NvmeBlockKey key = nvme_cache_image_chain_key(parent, tok, eng->nvme_env_fingerprint, 0ull,
+                                                                acquire.images.get(), b * SCHED_PAGE_TOKENS);
                     parent = key;
                     if (b < l1_blks) continue;
                     const uint32_t page = pages[b - l1_blks];
@@ -4528,10 +4566,7 @@ int32_t exec_batch_acquire_local(
 #endif
     {
         SchedStatus st = sched_v7_seq_create(
-            eng->sched, prompt_tokens, n_prompt, max_tokens, seed, cache_prompt, &sid, &pm);
-#if KIMI_VISION
-        if (st == SCHED_OK && !cache_prompt) st = sched_v7_seq_disable_prefix_publish(eng->sched, sid);
-#endif
+            eng->sched, prompt_tokens, n_prompt, max_tokens, seed, 1, &sid, &pm);
         local_rc = (st == SCHED_OK) ? KIMI_BATCH_OK
                  : ((st == SCHED_ERR_ADMISSION) ? KIMI_BATCH_ERR_ADMISSION : int32_t(st));
     }
@@ -4586,6 +4621,7 @@ int32_t exec_batch_acquire_local(
     if (local_rc != KIMI_BATCH_OK) return local_rc;
 
     auto& m = reset_batch_seq(eng, sid, n_prompt);
+    m.cache_images = acquire.images;
     m.active            = true;
     m.seq_id            = sid;
     m.temp              = temp;
@@ -7312,6 +7348,7 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     eng->vision.occupied = false;
     eng->clear_prefill_vision_inject();
 #endif
+    eng->batch_seqs[seq_id].cache_images.reset();
     eng->batch_seqs[seq_id].active = false;
     eng->batch_seqs[seq_id].top_logprobs = 0u;
     eng->batch_seqs[seq_id].last_logprobs.clear();
@@ -7716,6 +7753,10 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
                 return KIMI_FAST_ERR_RDMA;
             }
 #if KIMI_VISION
+            if (cmd.start_pos && !kimi_comm_v5_recv_ctrl(eng->comm, &eng->vision.cache_images,
+                                                          sizeof(eng->vision.cache_images))) return KIMI_FAST_ERR_RDMA;
+            if (cmd.start_pos && eng->vision.cache_images.count > kimi::prefix::Images::capacity)
+                return KIMI_FAST_ERR_INVALID_ARG;
             if (cmd.start_pos && !eng->vision.bind(tok_buf.data(), hdr.n_prompt, cmd.start_pos,
                                                    eng->pending_vision_inject)) return KIMI_FAST_ERR_INVALID_ARG;
 #endif
@@ -7824,6 +7865,8 @@ int32_t kimi_fast_query_caps(KimiFastHandle* h, KimiFastCaps* out_caps) {
     out_caps->kv_precision          = 0u;  // Exact BF16
 #if KIMI_VISION
     out_caps->reserved[0] = eng->vision.enabled;
+    if (eng->vision.preferred_rank != UINT32_MAX) out_caps->reserved[1] = eng->vision.preferred_rank + 1u;
+    out_caps->reserved[2] = eng->vision.enabled ? 1u : 0u; // actual rank 0, plus one
 #endif
     out_caps->supports_logprobs     = 1u;
     out_caps->kv_pool_tokens        = eng->sched ? uint64_t(eng->kv_pool_tokens) : uint64_t(eng->kv_cap);
@@ -7880,12 +7923,23 @@ int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* tokens, uint3
 int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* tokens, uint32_t n, uint64_t seed,
                                      float temp, float top_p, uint32_t max_tokens, uint32_t* sid, uint32_t* hit,
                                      const KimiVisionImage* images, uint32_t count) {
+    return kimi_fast_seq_acquire_images_hashed(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit,
+                                               images, count, nullptr);
+}
+
+int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* tokens, uint32_t n, uint64_t seed,
+                                     float temp, float top_p, uint32_t max_tokens, uint32_t* sid, uint32_t* hit,
+                                     const KimiVisionImage* images, uint32_t count, const uint64_t (*hashes)[2]) {
     if (!h || !h->eng || !sid || !hit || !tokens) return KIMI_BATCH_ERR_INVALID_ARG;
     auto& e = *h->eng;
     if (e.cfg.rank || !e.vision.enabled || n > e.max_context_tokens || (!e.sharded_kv && n > e.kv_cap)) return KIMI_BATCH_ERR_INVALID_ARG;
     if (e.active_seq_count()) return KIMI_BATCH_ERR_ADMISSION;
     const auto rows = e.vision.validate(images, count);
     if (!e.vision.bind(tokens, n, rows, e.pending_vision_inject)) return KIMI_BATCH_ERR_INVALID_ARG;
+    if (!e.vision.bind_cache_images(images, count, hashes)) {
+        e.clear_prefill_vision_inject();
+        return KIMI_BATCH_ERR_INVALID_ARG;
+    }
     int32_t rc = kimi_fast_seq_acquire(h, tokens, n, seed, temp, top_p, max_tokens, sid, hit);
     if (rc != KIMI_BATCH_OK) {
         e.clear_prefill_vision_inject();
@@ -7893,7 +7947,7 @@ int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* tokens, 
     }
     e.vision.occupied = true;
     try {
-        if (e.vision.project(images, count, e.stream_main)) return KIMI_BATCH_OK;
+        if (e.vision.project(images, count, e.stream_main, *hit)) return KIMI_BATCH_OK;
     } catch (const std::exception&) { (void)cudaStreamSynchronize(e.stream_main); }
     rc = kimi_fast_seq_release(h, *sid);
     return rc == KIMI_BATCH_OK ? KIMI_BATCH_ERR_CUDA : rc;
@@ -7935,6 +7989,10 @@ int32_t kimi_fast_seq_acquire(
             kimi_comm_v5_bcast_ctrl(eng->comm, prompt_tokens, uint64_t(n_prompt) * sizeof(uint32_t)) == 0) {
             return KIMI_BATCH_ERR_RDMA;
         }
+#if KIMI_VISION
+        if (cmd.start_pos && !kimi_comm_v5_bcast_ctrl(eng->comm, &eng->vision.cache_images,
+                                                     sizeof(eng->vision.cache_images))) return KIMI_BATCH_ERR_RDMA;
+#endif
     }
     return exec_batch_acquire_local(eng, prompt_tokens, n_prompt, seed, temp, top_p, max_tokens,
                                     out_seq_id, out_prefix_hit_tokens);

@@ -46,7 +46,7 @@ lib: libkimi_sched_v7.a
 libkimi_sched_v7.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-SCHED_HDRS := sched_internal.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h ../include/kimi_dspark_tip.h
+SCHED_HDRS := ../include/kimi_prefix_images.h sched_internal.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h ../include/kimi_dspark_tip.h
 
 seq_pool.o: seq_pool.cpp $(SCHED_HDRS) $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -119,8 +119,11 @@ test_host: test_kv_admission_cpu
 test_dynk_tip_cpu: test_onepass_sched_host.cpp seq_pool.cpp prefix_cache.cpp batch_sched.cpp prefill_plan.h \
                    ../include/kimi_prefill_dynk.h test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h \
                    cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
-	$(HOST_CXX) $(filter-out -DKIMI_TURBO_PREFILL_DYNK%,$(HOST_CXXFLAGS)) -DKIMI_TURBO_PREFILL_DYNK=1 \
+	$(HOST_CXX) $(filter-out -DKIMI_TURBO_PREFILL_DYNK% -DKIMI_PARTIAL_TIP_CACHE%,$(HOST_CXXFLAGS)) \
+	    -DKIMI_TURBO_PREFILL_DYNK=1 -DKIMI_PARTIAL_TIP_CACHE=1 \
 	    -I../spec_boost_v7/host_stubs -D__host__= -D__device__= -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@
+
+test_dynk_tip_cpu test_kv_admission_cpu: ../include/kimi_prefix_images.h
 
 test_host: test_dynk_tip_cpu
 endif
@@ -132,6 +135,7 @@ test_host: test_prefill_pick_host test_prefill_plan_host test_prefill_plan_near_
 ifeq ($(HOST_STUBS),1)
 	./test_kv_admission_cpu --kv-admission
 	./test_dynk_tip_cpu --dynk-tip
+	./test_dynk_tip_cpu --image-prefix
 endif
 
 

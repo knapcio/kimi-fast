@@ -725,6 +725,8 @@ int32_t kimi_fast_query_caps(KimiFastHandle* handle, KimiFastCaps* out_caps) {
     out_caps->kv_precision          = 0u;
 #if KIMI_VISION
     out_caps->reserved[0] = 1;
+    out_caps->reserved[1] = 4;
+    out_caps->reserved[2] = 1;
     if (MOCK_SINGLE_IMAGE) out_caps->supports_batching = 0;
 #endif
     out_caps->supports_logprobs     = 1u;
@@ -818,6 +820,13 @@ int32_t kimi_fast_seq_acquire_images(KimiFastHandle* h, const uint32_t* ids, uin
     int32_t rc = kimi_fast_seq_acquire(h, ids, n, seed, temp, top_p, max, sid, hit);
     ((MockBatchHandle*)h)->cached_prefix_len = 0;
     return rc;
+}
+
+int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle* h, const uint32_t* ids, uint32_t n, uint64_t seed,
+                                            float temp, float top_p, uint32_t max, uint32_t* sid, uint32_t* hit,
+                                            const KimiVisionImage* images, uint32_t count, const uint64_t (*hashes)[2]) {
+    if (!hashes || count != 2 || !hashes[0][0] || hashes[0][0] == hashes[1][0]) return -1;
+    return kimi_fast_seq_acquire_images(h, ids, n, seed, temp, top_p, max, sid, hit, images, count);
 }
 
 int32_t kimi_fast_single_images(KimiFastHandle* h, const uint32_t* ids, uint32_t n,
@@ -2333,6 +2342,8 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
             model["data"][0]["vision"].as_bool(),
             accepts_images.then_some(true)
         );
+        assert_eq!(model["data"][0]["vision_preferred_rank"].as_u64(), accepts_images.then_some(3));
+        assert_eq!(model["data"][0]["vision_tower_rank"].as_u64(), accepts_images.then_some(0));
         for stream in [false, true] {
             let req = json!({
                 "messages": [{"role":"user","content":images}], "enable_thinking": false,

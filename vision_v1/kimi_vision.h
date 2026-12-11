@@ -66,6 +66,7 @@ struct VisionBlockWeights {
 struct VisionWeights {
     void*    d_slab       = nullptr;  // Contiguous GPU allocation backing the entire SEC_VISION payload
     size_t   slab_bytes   = 0u;
+    uint64_t pack_checksum = 0;
     uint64_t section_xxh  = 0ull;
 
     const __nv_bfloat16* patch_proj = nullptr;  // [1024, 588] (logical [1024, 3, 14, 14])
@@ -89,6 +90,8 @@ struct PackVisionSummary {
 // Validates a pack_v6 file's header, manifest, SEC_VISION section XXH64, and all 168 tensor descriptors & checksums.
 bool verify_vision_pack_host(const char* pack_path, PackVisionSummary* out_summary, std::string* err_out = nullptr);
 
+// Same grid-seeded XXH64 pair as the front. Used by ABI callers without a prepared digest.
+void image_content_hash(const float* patches, size_t count, uint32_t gh, uint32_t gw, uint64_t out[2]);
 // Verify the standalone serving pack before reserving RAM. Returns zero on failure.
 uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out);
 

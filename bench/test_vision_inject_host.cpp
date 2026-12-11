@@ -2,6 +2,12 @@
 #include "../include/kimi_vision_inject.h"
 #include "../src/vision_memory.h"
 
+constexpr uint64_t mixed_free[] = {57, 65, 71, 68, 71, 60};
+constexpr uint64_t missing_free[] = {0, 0};
+static_assert(kimi::vision::preferred_rank(mixed_free, 6) == 2);
+static_assert(kimi::vision::preferred_rank(mixed_free, 1) == 0);
+static_assert(kimi::vision::preferred_rank(missing_free, 2) == UINT32_MAX);
+
 static_assert(kimi::vision::fit_reservation(5, 116, 121, 106, 5, true) == 5);
 static_assert(kimi::vision::fit_reservation(6, 116, 121, 106, 5, true) == 0);
 static_assert(kimi::vision::fit_reservation(5, 116, 121, 106, 5, false) == 0);

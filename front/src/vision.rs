@@ -62,6 +62,7 @@ pub(crate) async fn prepare_request(
 
 #[derive(Debug)]
 pub struct Image {
+    pub(crate) hash: [u64; 2],
     pub(crate) patches: Vec<f32>,
     pub(crate) gh: u32,
     pub(crate) gw: u32,
@@ -460,6 +461,16 @@ fn resize(
     src
 }
 
+fn image_hash(patches: &[f32], gh: u32, gw: u32) -> [u64; 2] {
+    use xxhash_rust::xxh64::xxh64;
+    let shape = (u64::from(gh) << 32) | u64::from(gw);
+    // The CUDA ABI uses little-endian IEEE FP32. Every byte of this slice is initialized.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(patches.as_ptr().cast::<u8>(), std::mem::size_of_val(patches))
+    };
+    [xxh64(bytes, shape), xxh64(bytes, !shape)]
+}
+
 fn patchify(src: &[[u8; 4]], w: usize, h: usize, gh: usize, gw: usize) -> Image {
     let mut patches = vec![-1.0; gh * gw * 588];
     for y in 0..h {
@@ -479,6 +490,7 @@ fn patchify(src: &[[u8; 4]], w: usize, h: usize, gh: usize, gw: usize) -> Image 
         }
     }
     Image {
+        hash: image_hash(&patches, gh as u32, gw as u32),
         memory: None,
         patches,
         gh: gh as u32,
@@ -557,9 +569,19 @@ mod tests {
     }
 
     #[test]
+    fn normalized_tensor_and_shape_identify_an_image() {
+        let patches = [0.25, -0.5];
+        let hash = image_hash(&patches, 2, 4);
+        assert_eq!(hash, [0xf9e0_e9f5_1cfb_4b87, 0xcd04_3cdf_d4ca_1021]);
+        assert_ne!(hash, image_hash(&patches, 4, 2));
+        assert_ne!(hash, image_hash(&[0.25, -0.4], 2, 4));
+    }
+
+    #[test]
     fn encoded_media_spans_match_each_grid() {
         let images = [Image {
             memory: None,
+            hash: [0; 2],
             patches: Vec::new(),
             gh: 2,
             gw: 4,

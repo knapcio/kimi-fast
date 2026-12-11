@@ -266,8 +266,9 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
-// Image request control protocol. Bit 18 identified the injection-only protocol. Cached text state is identical.
-constexpr uint32_t kStartupSwitchVision              = 1u << 19;
+// Image control protocol: bit 19 predates cache spans, bit 20 predates the placement vote.
+// Text-only NVMe fingerprints exclude this startup flag.
+constexpr uint32_t kStartupSwitchVision              = 1u << 21;
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
                                                        kStartupSwitchNearTailCkpt;

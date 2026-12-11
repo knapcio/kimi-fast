@@ -252,44 +252,90 @@ void vision_tokens(Request& req, bool inject) {
     }
 }
 
-bool acquire_images(KimiFastHandle* h, Request& req, const KimiVisionImage (&images)[2]) {
+bool acquire_images(KimiFastHandle* h, Request& req, const KimiVisionImage (&images)[2], uint32_t expected = 0) {
+    req.first = UINT32_MAX;
     uint32_t hit = ~0u;
     if (kimi_fast_seq_acquire_images(h, req.prompt.data(), req.prompt.size(), req.seed, 0, 1, 128,
                                      &req.sid, &hit, images, 2) != KIMI_BATCH_OK) return false;
     SchedSeqInfo info{};
-    return sched_v7_seq_info(h->eng->sched, req.sid, &info) == SCHED_OK && hit == 0 &&
-           info.prefill_done == 0 && info.prefix_cached_tokens == 0 &&
-           !sched_v7_seq_prefix_publish_allowed(h->eng->sched, req.sid);
+    return sched_v7_seq_info(h->eng->sched, req.sid, &info) == SCHED_OK && hit == expected &&
+           info.prefill_done == hit && info.prefix_cached_tokens == hit &&
+           sched_v7_seq_prefix_publish_allowed(h->eng->sched, req.sid);
 }
 
-// Seed only the shared text page. Exercise each lookup tier with identical token IDs.
-bool vision_cache_trial(KimiFastHandle* h, Request& req, const KimiVisionImage (&images)[2]) {
+bool read_vision_state(const kimi::KimiEngine& e, std::vector<uint8_t>& out) {
+    constexpr size_t state_bytes = SCHED_KDA_STATE_FLOATS * sizeof(float);
+    constexpr size_t conv_bytes = SCHED_KDA_CONV_ELEMS * sizeof(__nv_bfloat16);
+    out.resize(e.kda_states.size() * (state_bytes + conv_bytes));
+    for (size_t k = 0; k < e.kda_states.size(); ++k) {
+        auto* layer = out.data() + k * (state_bytes + conv_bytes);
+        if (cudaMemcpy(layer, e.kda_states[k], state_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(layer + state_bytes, e.conv_hist[k], conv_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+    }
+    return true;
+}
+
+// Compare a generated token stream as well as recurrent-state bytes. Batch steps may return multiple tokens.
+bool read_vision_reply(KimiFastHandle* h, uint32_t sid, std::vector<uint32_t>& tokens, std::vector<uint8_t>& state) {
+    tokens.clear();
+    for (unsigned step = 0; step < 512; ++step) {
+        KimiBatchSeqResult r{};
+        if (kimi_fast_batch_step(h, &sid, 1, &r) || r.status || r.seq_id != sid ||
+            r.num_tokens > KIMI_BATCH_MAX_STEP_TOKENS) return false;
+        if (tokens.empty() && r.num_tokens && !read_vision_state(*h->eng, state)) return false;
+        const auto count = std::min<size_t>(r.num_tokens, 8 - tokens.size());
+        tokens.insert(tokens.end(), r.tokens, r.tokens + count);
+        if (tokens.size() >= 8 || (r.flags & KIMI_BATCH_RES_FINISHED)) {
+            return !tokens.empty();
+        }
+    }
+    return false;
+}
+
+bool vision_cache_trial(KimiFastHandle* h, Request turn1, const KimiVisionImage (&images)[2]) {
     auto& e = *h->eng;
     if (!e.nvme_cache) return false;
     e.nvme_min_prompt_toks = SCHED_PAGE_TOKENS;
-    Request seed = req;
-    seed.prompt.resize(SCHED_PAGE_TOKENS);
-    if (!seed.acquire(h) || !first_tokens(h, &seed, 1) || kimi_fast_seq_release(h, seed.sid)) return false;
+    // Give each image a distinct resumable boundary. The first still crosses page 2.
+    turn1.prompt.insert(turn1.prompt.begin() + second_pad - 5, SCHED_PAGE_TOKENS, 1400);
+    turn1.prompt.resize(4 * SCHED_PAGE_TOKENS, 1400);
+    Request turn2 = turn1;
+    turn2.prompt.insert(turn2.prompt.end(), 64, 1500);
+    std::vector<uint8_t> cold, warm;
+    std::vector<uint32_t> expected, reply;
+    // Compute the extended prompt independently, before the first turn can seed either tier.
+    if (!acquire_images(h, turn2, images) || sched_v7_seq_disable_prefix_publish(e.sched, turn2.sid) != SCHED_OK ||
+        !read_vision_reply(h, turn2.sid, expected, cold) || kimi_fast_seq_release(h, turn2.sid)) return false;
+
+    // Cancel after acquire, before prefill. The retry still owns a clean projection slab and cache.
+    if (!acquire_images(h, turn1, images) || kimi_fast_seq_release(h, turn1.sid)) return false;
+    if (!acquire_images(h, turn1, images) || !first_tokens(h, &turn1, 1) || kimi_fast_seq_release(h, turn1.sid))
+        return false;
     nvme_cache_flush(e.nvme_cache);
-    req.prefix = SCHED_PAGE_TOKENS;
     for (bool disk : {false, true}) {
-        auto evict_ram = [&] {
+        if (disk) {
             sched_v7_prefix_cache_evict_lru(e.sched, UINT64_MAX);
-            return sched_v7_prefix_cache_probe_blocks(e.sched, req.prompt.data(), req.prompt.size()) == 0;
-        };
-        if (disk && !evict_ram()) return false;
-        NvmeCacheStats before{}, text{}, image{};
+            if (sched_v7_prefix_cache_num_blocks(e.sched) != 0) return false;
+        }
+        NvmeCacheStats before{}, after{};
         nvme_cache_get_stats(e.nvme_cache, &before);
-        if (!req.acquire(h) || kimi_fast_seq_release(h, req.sid)) return false;
-        nvme_cache_get_stats(e.nvme_cache, &text);
-        if ((text.hits > before.hits) != disk || (disk && !evict_ram())) return false;
-        if (!acquire_images(h, req, images) || kimi_fast_seq_release(h, req.sid)) return false;
-        nvme_cache_get_stats(e.nvme_cache, &image);
-        if (image.hits != text.hits) return false;
+        const auto projections = e.vision.projected_images;
+        if (!acquire_images(h, turn2, images, turn1.prompt.size()) ||
+            e.vision.projected_images != projections ||
+            sched_v7_seq_disable_prefix_publish(e.sched, turn2.sid) != SCHED_OK ||
+            !read_vision_reply(h, turn2.sid, reply, warm) || reply != expected || warm != cold ||
+            kimi_fast_seq_release(h, turn2.sid)) return false;
+        nvme_cache_get_stats(e.nvme_cache, &after);
+        if ((after.hits > before.hits) != disk) return false;
     }
-    req.prefix = 0;
-    ++req.prompt[0];  // Both timed paths start cold.
-    return true;
+    KimiVisionImage changed[] = {images[0], images[1]};
+    std::vector<float> patches(images[1].patches, images[1].patches + images[1].num_floats);
+    patches[0] += 0.125f;
+    changed[1].patches = patches.data();
+    const auto projections = e.vision.projected_images;
+    return acquire_images(h, turn2, changed, 3 * SCHED_PAGE_TOKENS) &&
+           e.vision.projected_images == projections + 1 && kimi_fast_seq_release(h, turn2.sid) == KIMI_BATCH_OK;
 }
 
 // The same 900x300 RGB bands as the PNG processor fixture, right/bottom padded to 924x308.
@@ -323,12 +369,11 @@ bool vision_trial(KimiFastHandle* h) {
     }
     vision_tokens(req, true);
     if (!vision_cache_trial(h, req, images)) {
-        std::fprintf(stderr, "vision cache control or bypass failed (requires a fresh writable NVMe cache)\n");
+        std::fprintf(stderr, "vision cached turn parity failed (requires a fresh writable NVMe cache)\n");
         return false;
     }
-    constexpr size_t state_bytes = SCHED_KDA_STATE_FLOATS * sizeof(float);
-    constexpr size_t conv_bytes = SCHED_KDA_CONV_ELEMS * sizeof(__nv_bfloat16);
-    std::vector<uint8_t> reference(e.kda_states.size() * (state_bytes + conv_bytes)), result(reference.size());
+    ++req.prompt[0]; // Independent cold projection-vs-lookup parity and timing trials.
+    std::vector<uint8_t> reference, result;
     std::array<double, 15> samples[2]{};
     uint32_t expected_token = 0;
     for (int run = -3; run < 15; ++run) {
@@ -337,7 +382,6 @@ bool vision_trial(KimiFastHandle* h) {
             if (inject && run == -3 &&
                 cudaMemset(e.vision.embeddings, 0xa5, actual.size() * sizeof(uint16_t)) != cudaSuccess) return false;
             auto start = std::chrono::steady_clock::now();
-            uint32_t hit = ~0u;
             req.first = UINT32_MAX;
             if (inject) {
                 if (!acquire_images(h, req, images)) return false;
@@ -347,18 +391,14 @@ bool vision_trial(KimiFastHandle* h) {
                     return false;
                 }
             } else {
-                if (!req.acquire(h) || sched_v7_seq_disable_prefix_publish(e.sched, req.sid) != SCHED_OK) return false;
+                if (!req.acquire(h)) return false;
             }
-            if (!first_tokens(h, &req, 1)) return false;
+            if (sched_v7_seq_disable_prefix_publish(e.sched, req.sid) != SCHED_OK ||
+                !first_tokens(h, &req, 1)) return false;
             if (run >= 0) samples[inject][run] =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             auto& out = inject ? result : reference;
-            for (size_t k = 0; k < e.kda_states.size(); ++k) {
-                auto* layer = out.data() + k * (state_bytes + conv_bytes);
-                if (cudaMemcpy(layer, e.kda_states[k], state_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                    cudaMemcpy(layer + state_bytes, e.conv_hist[k], conv_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-                    return false;
-            }
+            if (!read_vision_state(e, out)) return false;
             if (!inject) expected_token = req.first;
             if (inject && (expected_token != req.first || result != reference)) {
                 size_t different = 0;
@@ -371,7 +411,7 @@ bool vision_trial(KimiFastHandle* h) {
         }
     }
     for (auto& sample : samples) std::sort(sample.begin(), sample.end());
-    printf("vision PASS grids=22x66+10x18 rows=%u chunk=256 ram_hit=256 nvme_hit=256 image_hit=0 layers=4 state_diff_bytes=0 lookup_ms=%.3f image_ms=%.3f\n",
+    printf("vision PASS grids=22x66+10x18 rows=%u chunk=256 ram_hit=1024 nvme_hit=1024 cached_projections=0 layers=4 state_diff_bytes=0 lookup_ms=%.3f image_ms=%.3f\n",
            image_rows, samples[0][7], samples[1][7]);
     return true;
 }

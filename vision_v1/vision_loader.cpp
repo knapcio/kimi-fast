@@ -135,6 +135,7 @@ static std::vector<ExpectedTensor> make_expected_tensors() {
 
 struct ParsedVisionPack {
     uint64_t file_bytes = 0;
+    uint64_t pack_checksum = 0;
     kimi_v6::PackV6SectionDesc sec{};
     std::vector<uint8_t>       payload;
     std::unordered_map<std::string, uint64_t> offsets;
@@ -261,11 +262,18 @@ static bool read_and_verify_pack(const char* pack_path, ParsedVisionPack& out, s
         if (got_xxh != td.xxh64) return fail(err_out, "tensor XXH64 mismatch for " + exp.name);
         out.offsets.emplace(exp.name, td.offset_in_section);
     }
+    out.pack_checksum = hdr.header_xxh64;
     out.file_bytes = fsize;
     return true;
 }
 
 }  // namespace
+
+void image_content_hash(const float* patches, size_t count, uint32_t gh, uint32_t gw, uint64_t out[2]) {
+    const uint64_t shape = (uint64_t(gh) << 32) | gw;
+    out[0] = xxh64_local(patches, count * sizeof(float), shape);
+    out[1] = xxh64_local(patches, count * sizeof(float), ~shape);
+}
 
 uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out) {
     ParsedVisionPack parsed{};
@@ -306,6 +314,7 @@ bool load_vision_pack_cuda(const char* pack_path, VisionWeights& out, cudaStream
     };
     VisionWeights weights{};
     weights.slab_bytes  = parsed.payload.size();
+    weights.pack_checksum = parsed.pack_checksum;
     weights.section_xxh = parsed.sec.xxh64;
     weights.patch_proj  = ptr("vision_tower.patch_embed.proj.weight");
     weights.pos_emb     = ptr("vision_tower.patch_embed.pos_emb.weight");

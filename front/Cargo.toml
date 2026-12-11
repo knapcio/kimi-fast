@@ -18,9 +18,10 @@ name = "kimi_serve"
 path = "src/lib.rs"
 
 [features]
-KIMI_VISION = ["dep:base64", "dep:kimi-png"]
+KIMI_VISION = ["dep:base64", "dep:kimi-png", "dep:xxhash-rust"]
 
 [dependencies]
+xxhash-rust = { version = "0.8", features = ["xxh64"], optional = true }
 base64 = { version = "0.13", optional = true }
 kimi-png = { path = "png", optional = true }
 bytes = "1"

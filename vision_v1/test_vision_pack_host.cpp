@@ -166,6 +166,11 @@ void test_loader_rejects_malformed_packs() {
 
 int main(int argc, char** argv) {
     std::printf("[TEST] vision_v1 pack_v6 SEC_VISION host test\n");
+    // Same digest as the Rust front for the legacy native acquire entry point.
+    const float patches[] = {0.25f, -0.5f};
+    uint64_t hash[2];
+    kimi_vision::image_content_hash(patches, 2, 2, 4, hash);
+    CHECK(hash[0] == 0xf9e0e9f51cfb4b87ull && hash[1] == 0xcd043cdfd4ca1021ull, "front/native patch hash");
     test_config_and_layout();
     test_loader_rejects_malformed_packs();
     if (argc >= 2) {

@@ -1584,7 +1584,11 @@ fn model_description(state: &AppState) -> Value {
         "owned_by": "kimi-fast", "max_model_len": state.max_model_len,
     });
     #[cfg(feature = "KIMI_VISION")]
-    if let Some(on) = state.engine.vision { model["vision"] = json!(on); }
+    if let Some(on) = state.engine.vision {
+        model["vision"] = json!(on);
+        model["vision_preferred_rank"] = json!(state.engine.vision_preferred_rank);
+        model["vision_tower_rank"] = json!(state.engine.vision_tower_rank);
+    }
     model
 }
 

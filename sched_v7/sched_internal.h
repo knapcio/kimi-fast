@@ -49,6 +49,7 @@ using PrefixLinks = std::vector<uint64_t>;
 #endif
 
 struct PrefixNode {
+    std::shared_ptr<const kimi::prefix::Images> images;
     uint64_t node_id = 0;
     uint64_t parent_id = 0;
     PrefixBlockKey key{};
@@ -96,6 +97,7 @@ struct KdaReclaimScan {
 
 #if KIMI_PARTIAL_TIP_CACHE
 struct PartialTip {
+    std::shared_ptr<const kimi::prefix::Images> images;
     uint64_t parent = 0;
     uint64_t ready_epoch = 0;
     uint64_t tick = 0;
@@ -452,6 +454,7 @@ struct KdaSlabPool {
 // Per-Sequence State (Strict Domain B Ownership)
 // ============================================================================
 struct SequenceState {
+    std::shared_ptr<const kimi::prefix::Images> images;
     uint32_t          seq_id = SCHED_INVALID_SEQ;
     SchedSeqLifecycle state = SCHED_SEQ_FREE;
 
@@ -635,6 +638,7 @@ uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free);
 // Top-Level SchedEngine Struct
 // ============================================================================
 struct SchedEngine {
+    std::shared_ptr<const kimi::prefix::Images> acquire_images;
     SchedConfig       cfg{};
     SchedPhysicalPlan physical_plan{};
     uint64_t          kv_page_bytes = 0;
