@@ -633,7 +633,7 @@ void launch_moe_group_dispatch(
 void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cudaStream_t stream,
                                     MoeLayout layout = MoeLayout::Full);
 
-// Lossless wide-decode acceleration (compile time, opt-in, default 0; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=1).
+// Lossless wide-decode acceleration (compile time, default 1 since v1.5.2; make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0).
 // For 17..64-row decode/verify steps:
 //   1. Fused single-launch wide dispatch + Pre-WHT (CTA 0 dispatches groups while CTAs 1..N run moe_dec_prewht_warp
 //      in parallel) + factored Pre-WHT FC1 / Post-WHT Down / Post-WHT routed c_ms (matches narrow <= 16-row bits).
@@ -642,7 +642,7 @@ void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cuda
 // Changes wide-step MoE arithmetic to match narrow factored MoE, so it sets StartupDigest use_prefill_v7 bit 4,
 // which the NVMe fingerprint keeps.
 #ifndef KIMI_WIDE_DECODE_FAST
-#define KIMI_WIDE_DECODE_FAST 0
+#define KIMI_WIDE_DECODE_FAST 1
 #endif
 #if !(KIMI_WIDE_DECODE_FAST == 0 || KIMI_WIDE_DECODE_FAST == 1)
 #error "KIMI_WIDE_DECODE_FAST must be 0 or 1"

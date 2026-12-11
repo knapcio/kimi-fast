@@ -84,10 +84,10 @@
 #define KIMI_PACKED_PREFILL 0
 #endif
 #ifndef KIMI_REPL_HEAD_DEMOTE
-#define KIMI_REPL_HEAD_DEMOTE 0
+#define KIMI_REPL_HEAD_DEMOTE 1  // default 1 since v1.5.2
 #endif
 #ifndef KIMI_PARTIAL_TIP_CACHE
-#define KIMI_PARTIAL_TIP_CACHE 0
+#define KIMI_PARTIAL_TIP_CACHE 1  // default 1 since v1.5.2; default also in sched_v7/prefill_plan.h
 #endif
 #ifndef KIMI_TREE_D2_SIBLING
 #define KIMI_TREE_D2_SIBLING 0  // default also in dspark_tree/kimi_dspark_tree.h

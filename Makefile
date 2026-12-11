@@ -14,9 +14,11 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 
 # Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B.
 # Since v1.5.1 the switches of KIMI_DEFAULT_ON_SWITCHES (kimi_switches.mk) default to 1 in their own headers, so a
-# plain `make` builds the measured release configuration; each one is turned off with -D<NAME>=0, all of them with
-# make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration). Their entries below give the =0 form;
-# KIMI_WIDE_DECODE_FAST is not among them (opt-in, -DKIMI_WIDE_DECODE_FAST=1).
+# plain `make` builds the measured release configuration (v1.5.2 adds KIMI_L2_PF_WIDE, KIMI_WIDE_DECODE_FAST,
+# KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS, KIMI_PREFILL_KDA_L2, KIMI_REPL_HEAD_DEMOTE, KIMI_PARTIAL_TIP_CACHE and
+# KIMI_COALESCE_COLD_PREFIX, and the MLA mirror window 2304..16384); each one is turned off with -D<NAME>=0, all of
+# them with make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration). Their entries below give the =0
+# form.
 #   make EXTRA_CXXFLAGS=-DKIMI_L2_PF_WIDE=0 (default 1: exact decode lookahead in c_ms and c_up; no StartupDigest bit)
 #        KIMI_L2_PF_BYTES sets the window ceiling in bytes (8 MiB default, 128-byte multiples up to 12 MiB).
 #        Add -DKIMI_L2_PF_WIDE_CHECK=1 for a cross-rank vote on attention projection parity (startup-only switch_flags bit 15).
@@ -135,10 +137,10 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        include/kimi_kda_tree_dfs_opt.cuh, build/test_kda_decode_ab)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_FC1_DBUF=1       (decode MoE 2-chunk FC1 with double-buffered B tables: 57 instead of
 #        84 barriers per task, +4 KB shared memory per CTA, bit-identical outputs; default 0)
-#   make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=1   (opt-in, default 0: lossless 17..64-row wide decode: fused Dispatch+
-#        Pre-WHT + factored Pre/Post-WHT MoE matching narrow <=16-row bits, single-pass ks=4 Z2B multi-tile for small-N
-#        segments, and decode forms for wide batched steps; StartupDigest use_prefill_v7 bit 4, kept by the NVMe
-#        fingerprint; build/test_wide_decode_ab. Off by default: tokens per step fell at 2, 4 and 8 streams)
+#   make EXTRA_CXXFLAGS=-DKIMI_WIDE_DECODE_FAST=0   (default 1 since v1.5.2: lossless 17..64-row wide decode: fused
+#        Dispatch+Pre-WHT + factored Pre/Post-WHT MoE matching narrow <=16-row bits, single-pass ks=4 Z2B multi-tile for
+#        small-N segments, and decode forms for wide batched steps; StartupDigest use_prefill_v7 bit 4, kept by the NVMe
+#        fingerprint, so the default build keys NVMe entries of its own; build/test_wide_decode_ab)
 #   make EXTRA_CXXFLAGS=-DKIMI_MOE_DOWN_Q1417=1     (decode MoE Down adds each pick into per-row Q14.17 accumulators, the
 #        prefill Down scatter's fixed point, instead of FP32 partials per top-k slot; the top-16 reduce and the routed
 #        c_ms read one value per column. Other arithmetic: StartupDigest config_flags bit 7 and the NVMe fingerprint;
@@ -264,8 +266,8 @@ P151_LONGCTX_ARITH_FLAGS := -DKIMI_MLA_RANK_PARTIAL_LSE=1
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_OWNER_ROWS=1 (TP6 prefill, default 0: keep five repacked peer
 #     Down shards per MoE layer, 1.93 GiB/rank at 92 layers, and gather owner latents + final routing).
 #     Add -DKIMI_PREFILL_DOWN_OWNER_ROWS_CHECK=1 for the full column-sharded reference and rank-0 mismatch log.
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=1 (replicated prefill router sends only owner candidates,
-#        bit-exact, default 0, StartupDigest switch_flags bit 9). Add -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK=1
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=0 (replicated prefill router sends only owner candidates,
+#        bit-exact, default 1 since v1.5.2, StartupDigest switch_flags bit 9). Add -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS_CHECK=1
 #        for dense replay and mismatch counts (switch_flags bit 10). Both modes preserve the NVMe fingerprint.
 #   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_DOWN_TWO_PASS=1 (two 14-block post-WHT Down slices for ReduceScatter at
 #        512..1170 rows; default 0. Bit-exact; ranks agree on the ReduceScatter wire layout (StartupDigest switch_flags
@@ -281,7 +283,7 @@ P151_LONGCTX_ARITH_FLAGS := -DKIMI_MLA_RANK_PARTIAL_LSE=1
 #        default 0. Adaptive Stage-2 selected-key gather is opt-in via -DKIMI_DSA_ADAPTIVE_STAGE2=1 (default 0; the
 #        boot readiness vote enables it on supporting meshes). Add -DKIMI_DSA_PERSIST_BOUNDS_CHECK=1 to compare
 #        score/position pairs and optional adaptive MLA output bytes; test_prefill_v7 test 20)
-#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_KDA_L2=1 (192-row inter48 WY slabs and chunk-aligned KDA half overlap, default 0;
+#   make EXTRA_CXXFLAGS=-DKIMI_PREFILL_KDA_L2=0 (192-row inter48 WY slabs and chunk-aligned KDA half overlap, default 1;
 #        test_prefill_v7 test 21, which links the engine objects: build/libkimi_engine_test.a)
 #   Add -DKIMI_PREFILL_KDA_L2_CHECK=1 for a 384-row reference replay and periodic/release byte counts on rank 0 and on any rank with mismatches.
 #   make EXTRA_CXXFLAGS=-DKIMI_PACKED_PREFILL=1     (serve two greedy partial-page tails with one routed MoE pass per
@@ -306,12 +308,14 @@ P151_PREFILL_ARITH_FLAGS := -DKIMI_SHORT_SUFFIX_DECODE_PASS=1 -DKIMI_PREFILL_ALP
 # Serving switches (scheduler, prefix cache, front). Each one that changes scheduler decisions sets its own bit of
 # SCHED_V7_DECISION_POLICY_VERSION (sched_v7/sched_policy_version.h), so builds that differ in any of them refuse to
 # start together.
-#   make EXTRA_CXXFLAGS=-DKIMI_REPL_HEAD_DEMOTE=1   (demote cached long heads at release, owner-aware admission; default 0;
+# KIMI_REPL_HEAD_DEMOTE, KIMI_PARTIAL_TIP_CACHE and KIMI_COALESCE_COLD_PREFIX default to 1 since v1.5.2; the two run-time
+# options stay off.
+#   make EXTRA_CXXFLAGS=-DKIMI_REPL_HEAD_DEMOTE=0   (demote cached long heads at release, owner-aware admission; default 1;
 #        policy bit 26)
-#   make EXTRA_CXXFLAGS=-DKIMI_PARTIAL_TIP_CACHE=1  (reuse released partial KV pages and KDA roots, four tips; default 0;
+#   make EXTRA_CXXFLAGS=-DKIMI_PARTIAL_TIP_CACHE=0  (reuse released partial KV pages and KDA roots, four tips; default 1;
 #        policy bit 27; StartupDigest switch_flags bit 12, in the NVMe fingerprint)
-#   make EXTRA_CXXFLAGS=-DKIMI_COALESCE_COLD_PREFIX=1 (capture shared KDA boundaries and queue cold followers through
-#        producer release; default 0; policy bit 28; sched_v7/cold_prefix.h)
+#   make EXTRA_CXXFLAGS=-DKIMI_COALESCE_COLD_PREFIX=0 (capture shared KDA boundaries and queue cold followers through
+#        producer release; default 1; policy bit 28; sched_v7/cold_prefix.h)
 #   kimi-serve --kv-admission-cap (run time, every rank; KimiFastInitOptions.kv_admission_cap): acquire refuses a
 #        request whose lifetime KV budget cannot be guaranteed (HTTP 503); default off; policy bit 29
 #   kimi-serve --incremental-tokenize off|on|check (run time, front only): chat follow-ups reuse the rendered text and
@@ -780,7 +784,7 @@ test-unit: test-unit-build
 	run_step "sched_v7/test_onepass_sched_host" ./sched_v7/test_onepass_sched_host; \
 	run_step "sched_v7/test_onepass_sched_near_tail_host" ./sched_v7/test_onepass_sched_near_tail_host; \
 	run_step "sched_v7/test_sched_v7" ./sched_v7/test_sched_v7 $(if $(filter 1,$(REQUIRE_TAIL_PAGES)),--require-tail-pages,); \
-	$(if $(filter -DKIMI_COALESCE_COLD_PREFIX=1,$(EXTRA_CXXFLAGS)),run_step "engine cold prefix" env KIMI_FAST_MODEL="$(MODEL_DIR)" ./build/test_v8_batch --cold-prefix;) \
+	$(if $(call kimi_switch_on,KIMI_COALESCE_COLD_PREFIX),run_step "engine cold prefix" env KIMI_FAST_MODEL="$(MODEL_DIR)" ./build/test_v8_batch --cold-prefix;) \
 	run_step "nvme_cache_v8/test_nvme_cache" ./nvme_cache_v8/test_nvme_cache; \
 	if [ -f "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors" ]; then \
 		run_step "ctx_v6/test_ctx_v6" ./ctx_v6/test_ctx_v6 "$(MODEL_DIR)/dense/exlr8-dense-003.safetensors"; \

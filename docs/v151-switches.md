@@ -1,18 +1,25 @@
 # v1.5.1 / v1.5.2 switches: startup agreement and decision policy
 
 Every build switch of the `v1.5.1` and `v1.5.2` packages is in the tree (one table for both releases; bits are
-never reused). The ones in the release configuration default to 1
-(`KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk`, described in [internals.md](internals.md#default-build-switches));
-every other one defaults to 0, including the measured but opt-in `KIMI_WIDE_DECODE_FAST`. `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds with all of them off, which is the `v1.5.0` configuration.
+never reused). The ones in the release configuration default to 1 (`KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk`,
+described in [internals.md](internals.md#default-build-switches)); every other one defaults to 0.
+`make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` builds with all of them off, which is the `v1.5.0` configuration.
 This file lists where each switch is agreed between the six ranks.
+
+`v1.5.2` turns on by default: `KIMI_L2_PF_WIDE`, `KIMI_WIDE_DECODE_FAST`, `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`,
+`KIMI_PREFILL_KDA_L2`, `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX`, and moves the
+MLA mirror window to 2304–16384 (`KIMI_MLA_MIRROR_FIRST_TOKENS=2304`). The run-time options `--kv-admission-cap` and
+`--incremental-tokenize` stay off.
 
 ## StartupDigest (`src/startup_digest.h`)
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0x9efb2534` (`v1.5.1`: `0xac174627`); its fingerprint is the `v1.5.0`
-one, `0x06a76a15`, the same as a build with every switch off (the opt-in `KIMI_WIDE_DECODE_FAST`, `use_prefill_v7`
-bit 4, and `--turbo` give other fingerprints). Columns: **compiled** bits are set whenever the switch is built in;
+`bench/test_startup_digest_host`: the default build's wire bytes crc `0x2522c7e4` and NVMe fingerprint crc
+`0x80295202`. The fingerprint differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default
+build use) by exactly `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4) and `KIMI_PARTIAL_TIP_CACHE` (`switch_flags`
+bit 12), so a `v1.5.2` default build does not read NVMe entries written by `v1.5.0` or `v1.5.1`; `--turbo` keys
+entries of its own as before. (`v1.5.1` default build: wire crc `0xac174627`.) Columns: **compiled** bits are set whenever the switch is built in;
 **effective** bits only when it acts (for example with `--turbo`); **NVMe** says whether the bit changes the
 fingerprint (yes = stored KV / KDA state differs).
 
@@ -76,7 +83,7 @@ thresholds (`KIMI_TREE_D2_SIBLING`), deep-chain limits and priors (`KIMI_TREE_DE
 ## Decision policy (`sched_v7/sched_policy_version.h`)
 
 `SCHED_V7_DECISION_POLICY_VERSION` = 8 with the wide-copy gate on, 9 with it off, plus one bit per switch. All off
-keeps 8 / 9; the host test checks every single switch and every pair of switches gives a distinct version.
+keeps 8 / 9; the `v1.5.2` default build has `0x1c000008` (bits 26..28); the host test checks every single switch and every pair of switches gives a distinct version.
 
 | Bit | Switch |
 |---|---|
@@ -91,9 +98,9 @@ keeps 8 / 9; the host test checks every single switch and every pair of switches
 | 16..23 | `KIMI_WIDE_COPY_MIN_MATCH` when not 16 |
 | 24 | `KIMI_PREFILL_SUPERCHUNK` |
 | 25 | `KIMI_PACKED_PREFILL` |
-| 26 | `KIMI_REPL_HEAD_DEMOTE` |
-| 27 | `KIMI_PARTIAL_TIP_CACHE` |
-| 28 | `KIMI_COALESCE_COLD_PREFIX` |
+| 26 | `KIMI_REPL_HEAD_DEMOTE` (default on since `v1.5.2`) |
+| 27 | `KIMI_PARTIAL_TIP_CACHE` (default on since `v1.5.2`) |
+| 28 | `KIMI_COALESCE_COLD_PREFIX` (default on since `v1.5.2`) |
 | 29 | run-time KV admission cap (`--kv-admission-cap`) |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
 | 31 | free |

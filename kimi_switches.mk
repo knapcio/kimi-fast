@@ -1,6 +1,7 @@
 # kimi_switches.mk — switch helpers shared by ../Makefile and prefill_v7/Makefile.
 #
-# KIMI_DEFAULT_ON_SWITCHES: build switches whose header default is 1 (the configuration measured for v1.5.1). Each
+# KIMI_DEFAULT_ON_SWITCHES: build switches whose header default is 1 (the configuration measured for v1.5.1, then the
+# v1.5.2 additions from KIMI_L2_PF_WIDE on; KIMI_MLA_MIRROR_FIRST_TOKENS is a value, 2304 since v1.5.2). Each
 # stays overridable with -D<NAME>=0; the defaults themselves live in the switch's own header (docs/internals.md,
 # "Default build switches"). The --turbo switches among them act only with --turbo.
 KIMI_DEFAULT_ON_SWITCHES := \
@@ -11,7 +12,8 @@ KIMI_DEFAULT_ON_SWITCHES := \
 	KIMI_LONGCTX_CTRL_SLIM KIMI_MLA_LOCAL_MIRROR KIMI_IRLS_SHORT_PRIOR \
 	KIMI_TURBO_CMS_WIDE KIMI_TURBO_BATCH_EDV KIMI_TURBO_PREFILL_FP8 KIMI_TURBO_MLA_TC KIMI_TURBO_DSA_TC \
 	KIMI_TURBO_KDA_FP16 \
-	KIMI_L2_PF_WIDE
+	KIMI_L2_PF_WIDE KIMI_WIDE_DECODE_FAST KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS KIMI_PREFILL_KDA_L2 \
+	KIMI_REPL_HEAD_DEMOTE KIMI_PARTIAL_TIP_CACHE KIMI_COALESCE_COLD_PREFIX
 
 # Every default-on switch off, with the v1.5.0 estimator (no short-prompt prior, first refit after 100 steps): the
 # v1.5.0 configuration of these switches, for A/B builds. make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'

@@ -2,7 +2,7 @@
 #pragma once
 
 #ifndef KIMI_COALESCE_COLD_PREFIX
-#define KIMI_COALESCE_COLD_PREFIX 0
+#define KIMI_COALESCE_COLD_PREFIX 1  // default 1 since v1.5.2
 #endif
 
 #if KIMI_COALESCE_COLD_PREFIX && defined(__cplusplus)
