@@ -25,7 +25,8 @@ This repository is independently implemented in C++17, CUDA (`sm_121a`), `libibv
 - **Neon** — Author of the `v1.5.1` kernels for exact decode KDA and the commit log (`KIMI_KDA_DECODE_OPT`,
   `include/kimi_kda_tree_dfs_opt.cuh`), the exact prefill KDA intra-chunk kernel (`KIMI_PREFILL_KDA_SMEM_OPT`,
   `prefill_v7/kda_wy_intra_exact_opt.cuh`), the fused residual epilogues of the one-stream pass
-  (`KIMI_C1_RESIDUAL_FUSED`), the opt-in wide `17..64`-row decode path (`KIMI_WIDE_DECODE_FAST`), and the `--turbo` tensor-core
+  (`KIMI_C1_RESIDUAL_FUSED`), the wide `17..64`-row decode path (`KIMI_WIDE_DECODE_FAST`, on by default since `v1.5.2`),
+  the fused decode kernels of `v1.5.2` (`KIMI_STATIC_ROW_FUSE`), and the `--turbo` tensor-core
   MLA attention (`KIMI_TURBO_MLA_TC`, `include/kimi_mla_tc.cuh`), tensor-core DSA scoring (`KIMI_TURBO_DSA_TC`) and FP16
   prefill KDA (`KIMI_TURBO_KDA_FP16`, `prefill_v7/kda_wy_fp16.cuh`) kernels; Neon's independent fit of the
   short-prompt estimator prior agreed with the shipped constants.
