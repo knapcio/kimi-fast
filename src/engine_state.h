@@ -426,6 +426,10 @@ struct C1OwnerCounts {
     void add(uint32_t gp, uint32_t lp, uint32_t tokens, uint32_t world);
 };
 
+#if defined(KIMI_HAS_PREFILL_V7) || KIMI_MLA_LOCAL_MIRROR
+cudaError_t host_mem_available_bytes(uint64_t& available);
+#endif
+
 // Lazily allocated continuous-batching GPU scratch (B <= 64 rows, lazy moe_sc saves 124.8 MiB!)
 struct BatchExecArena {
     static constexpr uint32_t MAX_B = SCHED_MAX_BATCH_ROWS;  // 64
@@ -592,7 +596,18 @@ struct BatchExecArena {
 #if KIMI_MLA_LOCAL_MIRROR
     bool mirror_wanted = false;
     __nv_bfloat16* mirror = nullptr;
-    uint32_t mirror_len = 0u;
+    mla_mirror::MirrorState mirror_state;
+#if KIMI_MLA_MIRROR_COMPACT
+    __nv_bfloat16* mirror_lo = nullptr;       // Tier 0 (<=16K), shares gathered_kv + kUniqueRows (162 MiB RKV pool)
+    __nv_bfloat16* mirror_hi = nullptr;       // Tier 1 (>16K..32K): borrowed pf_v7_ws.dev_arena or lazy cudaMalloc
+    uint32_t       mirror_cap = mla_mirror::base_capacity;
+    // A cached address in the prefill arena costs no storage once mirror points back to tier 0.
+    bool needs_mirror_hi_release() const { return mirror != mirror_lo || mirror_state.owned_by != UINT32_MAX; }
+    uint64_t       mirror_layer_elems() const { return mla_mirror::layer_elems_for(mirror_cap); }
+#else
+    static constexpr uint32_t mirror_cap = mla_mirror::capacity;
+    static constexpr uint64_t mirror_layer_elems() { return mla_mirror::layer_elems; }
+#endif
 #if KIMI_MLA_LOCAL_MIRROR_CHECK
     unsigned long long* mirror_counts = nullptr;
     uint64_t mirror_passes = 0;
@@ -638,6 +653,11 @@ struct BatchExecArena {
     }
 
 
+#if KIMI_MLA_LOCAL_MIRROR
+    void compute_mirror_layout(uint64_t uniq_rows, uint64_t rkv_rows, bool has_storage,
+                               uint64_t& extra_rows, uint64_t& row_off, size_t& tail_bytes) const;
+    bool bind_mirror_storage(void* raw_tail, uint64_t mirror_row_off, bool has_storage, cudaStream_t stream);
+#endif
     bool alloc(uint32_t ws_ranks, uint32_t n_mla, uint32_t max_seq_pages,
                bool alloc_moe_sc_eager = false, void* storage = nullptr, size_t capacity = 0,
                cudaStream_t stream = nullptr);
@@ -824,7 +844,11 @@ void launch_c1_commit_staged_kv_to_sched(
 #if KIMI_MLA_LOCAL_MIRROR
     __nv_bfloat16* mirror,
 #endif
-    __nv_bfloat16* mla_slab, __nv_bfloat16* dsa_slab, cudaStream_t st);
+    __nv_bfloat16* mla_slab, __nv_bfloat16* dsa_slab, cudaStream_t st
+#if KIMI_MLA_LOCAL_MIRROR
+    , uint32_t mirror_cap = mla_mirror::capacity
+#endif
+    );
 
 // Interior KDA checkpoints of one C=1 prefill pass (sched_v7_c1_prefill_pass, sched_v7/prefill_plan.h): after `rows[i]`
 // rows of the pass, the recurrent state and conv history of every KDA layer are copied into scheduler KDA slot
@@ -1020,6 +1044,14 @@ struct KimiEngine {
 #endif
     std::vector<uint8_t> nvme_stage_kv;
     std::vector<uint8_t> nvme_stage_kda;
+    mla_mirror::RamPlan ram_plan;
+
+    void charge_serving_buffers();
+    void charge_sequence_buffers();
+    void resize_nvme_staging(const SchedPhysicalPlan& plan) {
+        ram_plan.resize(mla_mirror::RamPlan::nvme_kv, nvme_stage_kv, plan.local_total_page_bytes);
+        ram_plan.resize(mla_mirror::RamPlan::nvme_kda, nvme_stage_kda, plan.kda_slot_bytes);
+    }
 
     struct BatchGraphKey {
         bool all_pages_replicated = false;
@@ -1892,7 +1924,10 @@ struct KimiEngine {
 #if KIMI_MLA_LOCAL_MIRROR
     rkv::TicketStep<rkv::C1PassState> begin_mirror_step(uint32_t sid,
                                                         rkv::TicketStep<rkv::C1PassState>::StopFn stop) {
-        if (!c1_pass_state.continues(sid, c1_work_gen)) batch_arena.mirror_len = 0;
+#if KIMI_MLA_MIRROR_COMPACT
+        if (batch_arena.mirror_state.retire_before_step(sid)) release_mirror_hi();
+#endif
+        if (!c1_pass_state.continues(sid, c1_work_gen)) batch_arena.mirror_state.len = 0;
         return rkv::TicketStep<rkv::C1PassState>(c1_pass_state, sid, &c1_work_gen, stop, this);
     }
     bool mirror_active(uint32_t sid, uint32_t rows) const {
@@ -1900,7 +1935,14 @@ struct KimiEngine {
                c1_pass_state.sid == sid;
     }
     KimiFastStatus prepare_mirror(uint32_t rows);
-    cudaError_t append_copy_mirror(uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st);
+    KimiFastStatus fill_mirror(uint32_t rows);
+#if KIMI_MLA_MIRROR_COMPACT
+    uint64_t lazy_ram_total();
+    KimiFastStatus agree_mirror_preparation(KimiFastStatus rc);
+    KimiFastStatus acquire_mirror_tier(uint32_t rows);
+    void release_mirror_hi();
+#endif
+    cudaError_t append_copy_mirror(uint32_t sid, uint32_t pos, uint32_t count, uint32_t layers, cudaStream_t st);
     void patch_copy_wave(uint32_t layer, uint32_t first, uint32_t n, uint32_t total, bool direct);
     KimiFastStatus attend_copy_mirror(uint32_t layer, uint32_t rows, const __nv_bfloat16* base,
                                      uint64_t stride, uint32_t max_pages, uint32_t owner_bound);
@@ -1914,7 +1956,18 @@ struct KimiEngine {
 #if KIMI_MLA_RANK_PARTIAL_LSE
         if (cfg.world_size == KIMI_TP_RANKS) return 0u;
 #endif
+#if KIMI_MLA_MIRROR_COMPACT
+        const uint32_t n_mla = uint32_t(ctx_pools.size());
+        const uint64_t rkv_pool_b =
+#if KIMI_REMOTE_KV_CACHE && !KIMI_REMOTE_KV_CACHE_CHECK
+            rkv::ArenaView::pool_bytes(n_mla);
+#else
+            0ull;
+#endif
+        return mla_mirror::arena_extra_bytes(n_mla, rkv_pool_b);
+#else
         return mla_mirror::bytes(uint32_t(ctx_pools.size()));
+#endif
     }
     void reserve_mirror_host_state();
     uint32_t plan_mirror_fill(uint32_t first, uint32_t rows, cudaStream_t st);

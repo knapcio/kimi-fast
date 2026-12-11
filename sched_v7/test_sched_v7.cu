@@ -5466,8 +5466,8 @@ static bool test_release_atomic() {
             return false;
         }
         // Leave the retirement queues without spare room so retiring allocates.
-        std::deque<kimi::sched::RetiredKvPage>().swap(e->kv_pool.retired);
-        std::deque<kimi::sched::RetiredKdaSlot>().swap(e->kda_pool.retired);
+        decltype(e->kv_pool.retired)(e->kv_pool.retired.get_allocator()).swap(e->kv_pool.retired);
+        decltype(e->kda_pool.retired)(e->kda_pool.retired.get_allocator()).swap(e->kda_pool.retired);
         const auto before = e->seqs[sa];
         const uint32_t kv_used = e->kv_pool.used_pages, kda_used = e->kda_pool.used_slots;
         g_fail_alloc_in = k;

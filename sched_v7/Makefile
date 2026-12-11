@@ -46,7 +46,7 @@ lib: libkimi_sched_v7.a
 libkimi_sched_v7.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-SCHED_HDRS := sched_internal.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h ../include/kimi_dspark_tip.h
+SCHED_HDRS := sched_internal.h ../include/kimi_retained_memory.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h ../include/kimi_dspark_tip.h
 
 seq_pool.o: seq_pool.cpp $(SCHED_HDRS) $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -109,7 +109,7 @@ test_repl_head_sched_host: test_repl_head_sched_host.cpp prefill_pick.h restore_
 ifeq ($(HOST_STUBS),1)
 # Compile the production page allocator, radix cache and scheduler with device calls trapped.
 test_kv_admission_cpu: test_repl_head_sched_host.cpp prefill_pick.h tip_retry.h restore_ancestors.h seq_pool.cpp prefix_cache.cpp batch_sched.cpp \
-                       test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
+                       test_cuda_stubs.h sched_internal.h ../include/kimi_retained_memory.h sched_v7.h sched_page.h cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -I../spec_boost_v7/host_stubs -D__host__= -D__device__= \
 	    -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@
 
@@ -117,7 +117,7 @@ test_host: test_kv_admission_cpu
 
 # The partial-tip prefix-cache limit under --turbo dynamic experts, on the same stubs with KIMI_TURBO_PREFILL_DYNK=1.
 test_dynk_tip_cpu: test_onepass_sched_host.cpp restore_ancestors.h seq_pool.cpp prefix_cache.cpp batch_sched.cpp prefill_plan.h \
-                   ../include/kimi_prefill_dynk.h test_cuda_stubs.h sched_internal.h sched_v7.h sched_page.h \
+                   ../include/kimi_prefill_dynk.h test_cuda_stubs.h sched_internal.h ../include/kimi_retained_memory.h sched_v7.h sched_page.h \
                    cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(filter-out -DKIMI_TURBO_PREFILL_DYNK%,$(HOST_CXXFLAGS)) -DKIMI_TURBO_PREFILL_DYNK=1 \
 	    -I../spec_boost_v7/host_stubs -D__host__= -D__device__= -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@

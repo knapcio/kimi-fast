@@ -411,6 +411,9 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
         bool need_head = is_last && need_head_last;
         const bool chunk_in_dspark_win = (pos + m > dspark_win_start);
         pargs.capture_dspark_taps = has_dspark_loaded() && chunk_in_dspark_win;
+#if KIMI_MLA_MIRROR_COMPACT
+        if (batch_arena.mirror == pf_v7_ws.dev_arena) batch_arena.mirror_state.len = 0u;
+#endif
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(
             pf_v7_ws, pargs, tokens + off, m, pos, is_last, need_head,
             (is_last && want_pred_r0) ? &last_pred : nullptr
@@ -1864,6 +1867,9 @@ struct ShardedPrefillStep {
         pargs.kda_turbo_fp16        = engine.turbo_kda_fp16();
         set_prefill_kda_ckpts(engine, kda_ckpts, pargs, st, M);
 
+#if KIMI_MLA_MIRROR_COMPACT
+        if (engine.batch_arena.mirror == engine.pf_v7_ws.dev_arena) engine.batch_arena.mirror_state.len = 0u;
+#endif
         const bool do_head = (is_last_chunk && need_head && engine.w_lm_head && engine.final_norm);
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(
             engine.pf_v7_ws, pargs, tokens, M, start_pos, is_last_chunk, do_head,

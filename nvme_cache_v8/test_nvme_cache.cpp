@@ -66,6 +66,8 @@ int main() {
 
     NvmeCacheHandle* h = nvme_cache_open(&cfg);
     assert(h != nullptr);
+    const auto empty_reservation = nvme_cache_reserved_bytes(h);
+    assert(empty_reservation > 0 && nvme_cache_reserved_bytes(nullptr) == 0);
 
     struct stat st{};
     assert(::stat(dir.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
@@ -90,6 +92,7 @@ int main() {
     // Reopen (simulating server restart!)
     h = nvme_cache_open(&cfg);
     assert(h != nullptr);
+    assert(nvme_cache_reserved_bytes(h) > empty_reservation);  // index reconstructed from disk
     uint32_t tot_blks = 0u;
     uint8_t has_kda[4] = {};
     uint32_t kda_blks = nvme_cache_probe_prefix(h, prompt.data(), uint32_t(prompt.size()), ns1, &tot_blks, has_kda, 4u);

@@ -88,6 +88,7 @@ KimiFastStatus sam_grace_init(const SamGraceConfig* cfg, SamGraceCtx** out_ctx);
 // A context for one sequence's session only: no corpus table is reserved and queries never read a corpus.
 KimiFastStatus sam_grace_init_session(const SamGraceConfig* cfg, SamGraceCtx** out_ctx);
 void           sam_grace_reset_session(SamGraceCtx* ctx);
+uint64_t       sam_grace_reserved_bytes(const SamGraceCtx* ctx);
 void           sam_grace_free(SamGraceCtx* ctx);
 
 // Appends committed tokens to per-session SAM (O(1) amortized, <0.5 us/tok on Grace).

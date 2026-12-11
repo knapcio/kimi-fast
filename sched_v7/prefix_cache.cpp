@@ -1625,12 +1625,12 @@ RestoreAncestors::~RestoreAncestors() {
 
 extern "C" {
 
-#if KIMI_PREFILL_SUPERCHUNK
 uint64_t sched_v7_prefix_reservation_bytes(uint32_t pages) {
     // Includes both maps' bucket arrays, handles, and allocator overhead for the four nodes per page.
     return uint64_t(pages) * (sizeof(kimi::sched::PrefixNode) + 384u);
 }
 
+#if KIMI_PREFILL_SUPERCHUNK
 SchedStatus sched_v7_reserve_prefill_prefix(SchedEngine* eng) {
     if (!eng) return SCHED_ERR_INVALID_ARG;
     auto& c = eng->prefix_cache;

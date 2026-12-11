@@ -115,6 +115,9 @@ int nvme_cache_spill_async(
     const void* kda_data,
     size_t kda_bytes);
 
+// Host RAM retained by the cache index, queue and in-flight payloads.
+uint64_t nvme_cache_reserved_bytes(const NvmeCacheHandle* h);
+
 // Wait until all currently enqueued async writes have completed (for tests / clean shutdown).
 void nvme_cache_flush(NvmeCacheHandle* h);
 

@@ -682,9 +682,13 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 build also keeps a full local copy of its committed MLA rows on every rank, so a single stream reads them without a
 network gather. It covers contexts of `2,304` to `16,384` tokens and reserves `432 MiB` per rank.
 
-- `make EXTRA_CXXFLAGS=-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` extends it to `32,768` tokens. At `32K` context that
-  build cut the step by `3.4 ms` and used another `432 MiB` per rank.
-- `make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0` builds without it.
+- The compact mirror (`KIMI_MLA_MIRROR_COMPACT`, default on) extends it to `32,768` tokens in two tiers. Tier 0 adds
+  `270 MiB` per rank at boot and shares `162 MiB` with the remote-KV row cache. Above `16,384` tokens the ranks borrow
+  prefill storage or vote on an `864 MiB` lazy allocation; if that vote fails, decoding continues through the row
+  cache. At `32K` context the step is `3.7 ms` shorter, equal at `64K` and `128K`; boot memory is `130–160 MiB`
+  better than the non-compact `32,768` window (measured before the branch's last two review-fix rounds).
+- `make EXTRA_CXXFLAGS=-DKIMI_MLA_MIRROR_COMPACT=0` restores the `2,304` to `16,384` window (`432 MiB` per rank);
+  `make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0` builds without the mirror.
 - All 6 ranks must use the same setting ([internals.md](internals.md#default-build-switches)).
 
 **Remote-KV row cache.** The default build reserves about `174 MB` per rank at boot for the cache of gathered remote

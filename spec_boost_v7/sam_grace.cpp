@@ -648,6 +648,11 @@ void sam_grace_reset_session(SamGraceCtx* ctx) {
     ctx->total_sam_accepted = 0ull;
 }
 
+uint64_t sam_grace_reserved_bytes(const SamGraceCtx* ctx) {
+    return ctx ? sizeof(*ctx) + ctx->session.memory_bytes() + ctx->corpus.memory_bytes() +
+                 ctx->skeleton.memory_bytes() : 0;
+}
+
 void sam_grace_free(SamGraceCtx* ctx) {
     delete ctx;
 }

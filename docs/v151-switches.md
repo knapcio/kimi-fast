@@ -23,12 +23,15 @@ configuration, for A/B runs).
 - New in `v1.6.0`: the serving switches `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and
   `KIMI_COALESCE_COLD_PREFIX` (prefix-cache fixes, decision-policy bits 26..28 below); `KIMI_PREFILL_DSA_THRESH`
   (exact DSA selector cutoffs 8,192 / 32,768 / 32,768: cold prefill +2.2–4.3% on 14K–58K prompts with identical
-  outputs); and for `--turbo` only `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (turbo quick
-  46.35 tok/s against 44.29 with them off, RealMark 979.6 against 972.9, quality set 30/30). Without `--turbo` the
-  two turbo switches leave the decode path and outputs unchanged.
-- Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304`
-  to `KIMI_MLA_MIRROR_CAPACITY_TOKENS=16384` (`v1.5.1`: `8192` to `16384`) and `KIMI_TURBO_DECODE_DYNK_PCT=75`
-  (`v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
+  outputs); `KIMI_MLA_MIRROR_COMPACT` (two-tier mirror to 32,768 tokens: step −3.7 ms at 32K context, equal at
+  64K/128K, identical outputs, boot memory 130–160 MiB better than the plain 32K window; measured before its last two
+  review-fix rounds); and for `--turbo` only `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (turbo quick
+  46.35 tok/s against 44.29 with them off, RealMark 979.6 against 972.9, quality set 30/30). Without `--turbo` the two
+  turbo switches leave the decode path and outputs unchanged.
+- Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304` to
+  `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` (`v1.5.1`: `8192` to `16384`; `v1.5.2`: `2304` to `16384`, still the default
+  with `KIMI_MLA_MIRROR_COMPACT=0`) and `KIMI_TURBO_DECODE_DYNK_PCT=75` (`v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every
+  switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
 
 **Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`). The run-time options
 `--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
@@ -37,7 +40,7 @@ configuration, for A/B runs).
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0xe5a8e5e0` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0x64d594dd` and NVMe fingerprint crc
 `0x80295202` (`v1.5.2`: `0x5f09149c` / `0x44986f72`; `v1.5.1` default build: wire crc `0xac174627`). The fingerprint
 differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by
 `KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so the default
@@ -84,26 +87,29 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 26 | `KIMI_TURBO_EDV_SPECIAL_GUARD` (v1.6.0) | effective for EDV or decode dynamic K | yes (also hashes tokenizer IDs) |
 | | 27 | `KIMI_PREFILL_DSA_THRESH` (v1.6.0; when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
 | | 28 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed, v1.6.0) | effective | no |
-| | 29 | reserved: `KIMI_MLA_MIRROR_COMPACT` (`neon/mirror-compact`, not merged) | | |
+| | 29 | `KIMI_MLA_MIRROR_COMPACT` (v1.6.0; bit 19 on its branch, 17 and 18 earlier protocols without the hard-error allocation vote) | compiled | no |
 | | 30 | reserved: `KIMI_VISION` (`work/a151-n15-vision-wiring`, not merged) | | |
 | | 31 | reserved: `KIMI_PREFILL_COMM_OPT` (`neon/prefill-comm-2`, not merged) | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
-`switch_flags` bits 16..31 in `v1.6.0`: `work/a151-n11-prefill-dsa-thresh` and `work/a151-n14-dynk-lean` both took
-bit 16 on their branches. `n14` keeps its bits 16..26, because its `--turbo` NVMe fingerprint fields were measured
-with them; `n11`'s wire-only bits move from 16 to 27 (dispatch record) and from 17 to 28 (workspace geometry). Bits
-29..31 are reserved for branches not merged yet; a static assertion in `src/startup_digest.h` keeps every assigned
-switch and field off them. On their branches `neon/mirror-compact` uses bit 18 (17 for its first protocol),
-`work/a151-n15-vision-wiring` bit 19 (18 for its injection-only protocol) and `neon/prefill-comm-2` bit 16: each moves
-to its reserved bit when it merges. `neon/coll-direct-chain` (`KIMI_COLL_DIRECT_STAGE`, `KIMI_COLL_ATTNRES_CHAIN`)
-claims no digest bit; it needs either proof that mixed builds share the wire format or a bit before it merges.
-With the reservations `switch_flags` is full: the next switch needs a new word, so a new layout magic.
+`switch_flags` bits 16..31 in `v1.6.0`: `work/a151-n11-prefill-dsa-thresh` and `work/a151-n14-dynk-lean` both took bit
+16 on their branches. `n14` keeps its bits 16..26, because its `--turbo` NVMe fingerprint fields were measured with
+them; `n11`'s wire-only bits move from 16 to 27 (dispatch record) and from 17 to 28 (workspace geometry).
+`neon/mirror-compact` took bit 19 on its branch (17 and 18 for its earlier protocols) and moves to its reserved bit
+29. Bits 30..31 are reserved for branches not merged yet; a static assertion in `src/startup_digest.h` keeps every
+assigned switch and field off them. On their branches `work/a151-n15-vision-wiring` uses bit 19 (18 for its
+injection-only protocol) and `neon/prefill-comm-2` bit 16: each moves to its reserved bit when it merges.
+`neon/coll-direct-chain` (`KIMI_COLL_DIRECT_STAGE`, `KIMI_COLL_ATTNRES_CHAIN`) claims no digest bit; it needs either
+proof that mixed builds share the wire format or a bit before it merges. With the reservations `switch_flags` is full:
+the next switch needs a new word, so a new layout magic.
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` window of `8,192` to
 `16,384` tokens.
 For any other window, bits 0..17 hold the first length in tokens and bits 18..31 hold capacity in 256-token pages.
-The default window of `2,304` to `16,384` tokens uses `0x01000900` and reserves `432 MiB` per rank.
-`-DKIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` extends the mirror to `32,768` tokens for an additional `432 MiB` per rank.
+The `v1.6.0` default (`KIMI_MLA_MIRROR_COMPACT`) window of `2,304` to `32,768` tokens uses `0x02000900`: Tier 0
+shares `162 MiB` with the remote-KV row cache and adds `270 MiB` per rank at boot; above `16,384` tokens all ranks
+borrow prefill storage or vote on an `864 MiB` allocation. With `-DKIMI_MLA_MIRROR_COMPACT=0` the window is `2,304`
+to `16,384` tokens (`0x01000900`, `432 MiB` per rank).
 The NVMe fingerprint copy replaces this word with `switch_flags & kStartupSwitchFingerprintMask`.
 
 Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
@@ -144,7 +150,8 @@ that every single switch and every pair of switches gives a distinct version, an
 
 Of the `v1.6.0` merges only `work/a151-n10-tip-cache-fixes` changes scheduler decisions (the revision above);
 `KIMI_PREFILL_DSA_THRESH`, `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` are kernel-side and agreed
-through `switch_flags`. No branch held back from `v1.6.0` claims a policy bit.
+through `switch_flags`; `KIMI_MLA_MIRROR_COMPACT` changes the mirror's memory tiers and RAM accounting, not
+scheduling, and is agreed through `switch_flags` and the mirror votes. No branch held back from `v1.6.0` claims a policy bit.
 
 | Bit | Switch |
 |---|---|

@@ -294,10 +294,13 @@ constexpr uint32_t startup_decode_dynk_flags(bool turbo) {
 //                                                 readiness vote
 constexpr uint32_t kStartupSwitchDsaDispatch         = 1u << 27;
 constexpr uint32_t kStartupPrefillGeometry           = 1u << 28;
-// Bits 29..31 are reserved for branches not merged yet (docs/v151-switches.md): 29 KIMI_MLA_MIRROR_COMPACT
-// (neon/mirror-compact, which used 17 and 18), 30 KIMI_VISION (work/a151-n15-vision-wiring, 18 and 19), 31
-// KIMI_PREFILL_COMM_OPT (neon/prefill-comm-2, 16). No assigned switch or field may use them.
-constexpr uint32_t kStartupSwitchReservedBits        = (1u << 29) | (1u << 30) | (1u << 31);
+// neon/mirror-compact (bit 19 on the branch; 17 and 18 were its earlier protocols, whose peers cannot decode the
+// hard-error allocation vote): KIMI_MLA_MIRROR_COMPACT, wire only.
+constexpr uint32_t kStartupSwitchMlaMirrorCompact    = 1u << 29;
+// Bits 30..31 are reserved for branches not merged yet (docs/v151-switches.md): 30 KIMI_VISION
+// (work/a151-n15-vision-wiring, 18 and 19), 31 KIMI_PREFILL_COMM_OPT (neon/prefill-comm-2, 16). No assigned switch
+// or field may use them.
+constexpr uint32_t kStartupSwitchReservedBits        = (1u << 30) | (1u << 31);
 struct StartupPrefillGeometry {
     kimi_v7::PrefillWorkspaceGeometry primary, packed;
 };
@@ -348,7 +351,7 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
     kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
     kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchTurboDecodeDynk, kStartupSwitchEdvSpecial,
-    kStartupSwitchDsaDispatch, kStartupPrefillGeometry};
+    kStartupSwitchDsaDispatch, kStartupPrefillGeometry, kStartupSwitchMlaMirrorCompact};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 // Multi-bit switch_flags fields (each a value, not a set of switches).
