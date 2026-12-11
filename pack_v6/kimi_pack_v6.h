@@ -64,6 +64,12 @@ static constexpr uint32_t PACK_V6_FLAG_HAS_MOE         = 1u << 7;
 // experts + a 4 KiB layer sign tail, header expert_stride_bytes = 1,035,520 and expert_scales_bytes = 3,328.
 // Lossless: every kernel gives bit-identical results to the full layout. Packs without it load unchanged.
 static constexpr uint32_t PACK_V6_FLAG_COMPACT_EXPERT_SCALES = 1u << 8;
+static constexpr uint32_t PACK_V6_FLAG_HAS_VISION            = 1u << 9;  // Contains SEC_VISION (MoonViT-3D + patchmergerv2)
+
+// Special PackV6TensorDesc::layer_idx sentinels
+static constexpr uint32_t PACK_V6_LAYER_VISION = 0xFFFFFFFDu;
+static constexpr uint32_t PACK_V6_LAYER_VOCAB  = 0xFFFFFFFEu;
+static constexpr uint32_t PACK_V6_LAYER_DSPARK = 0xFFFFFFFFu;
 
 // Precision contract ID (fail-closed mismatch guard)
 // Bit-exact IEEE/CUDA E4M3FN saturating round-to-nearest-even (e=15 m=0..6 finite up to 448.0),
@@ -77,7 +83,9 @@ enum PackV6SectionKind : uint32_t {
     SEC_MOE_K1P5  = 3u,
     SEC_DSPARK    = 4u,
     SEC_EMBED     = 5u,   // Dedicated monolithic VMM section for full [163840, 7168] embed_tokens
-    SEC_MAX       = 6u,
+    SEC_TEXT_MAX  = 6u,   // Legacy PackV6Summary::section_bytes[] bound (preserves 80 B ABI)
+    SEC_VISION    = 6u,   // Standalone BF16 MoonViT-3D vision tower + patchmergerv2 projector (168 tensors)
+    SEC_MAX       = 7u,
 };
 
 enum PackV6Dtype : uint32_t {
@@ -225,6 +233,7 @@ struct PackV6Header {
     uint64_t reserved[8];
     uint64_t header_xxh64;       // XXH64 over header bytes [0 .. offsetof(header_xxh64))
 };
+static_assert(sizeof(PackV6Header) == 160u, "PackV6Header binary layout must stay 160 bytes");
 static_assert(sizeof(PackV6Header) <= PACK_V6_HEADER_BYTES, "PackV6Header must fit in 4 KiB");
 
 struct PackV6SectionDesc {
@@ -235,6 +244,7 @@ struct PackV6SectionDesc {
     uint64_t logical_bytes;      // Exact payload bytes (<= file_bytes)
     uint64_t xxh64;              // XXH64 over [file_off .. file_off + logical_bytes)
 };
+static_assert(sizeof(PackV6SectionDesc) == 40u, "PackV6SectionDesc binary layout must stay 40 bytes");
 
 struct PackV6LayerMeta {
     uint32_t layer_idx;
@@ -272,6 +282,7 @@ struct PackV6TensorDesc {
     uint32_t dims[4];            // Logical shape (unused dims = 0)
     uint64_t xxh64;              // XXH64 over tensor payload bytes
 };
+static_assert(sizeof(PackV6TensorDesc) == 128u, "PackV6TensorDesc binary layout must stay 128 bytes");
 
 // Self-describing lossless EC-MXFP8 blob header inside a tensor payload
 struct EcMxfp8BlobHdr {
@@ -352,11 +363,12 @@ struct PackV6Options {
 
 struct PackV6Summary {
     uint64_t total_file_bytes  = 0;
-    uint64_t section_bytes[SEC_MAX] = {};
+    uint64_t section_bytes[SEC_TEXT_MAX] = {};
     uint32_t num_tensors       = 0;
     double   elapsed_sec       = 0.0;
     double   avg_ec_bpw        = 0.0;
 };
+static_assert(sizeof(PackV6Summary) == 80u, "PackV6Summary ABI size must remain 80 bytes");
 
 // Packs one TP6 rank shard into `opts.out_path` in a single streaming pass (zero page-cache bloat). The file is
 // created or truncated and written in place, then fsynced; to keep an existing pack intact until the new one is

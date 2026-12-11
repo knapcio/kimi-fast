@@ -919,6 +919,7 @@ test-host: test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_s
 	$(MAKE) -C dspark_tree $(SUB_EXTRA) test_host HOST_STUBS=1
 	$(MAKE) -C sched_v7 $(SUB_EXTRA) test_host HOST_STUBS=1
 	$(MAKE) -C nvme_cache_v8 test
+	$(MAKE) -C vision_v1 $(SUB_EXTRA) test_host
 	./build/test_z2b_mxfp8_codec_host
 	./build/host/test_short_routed
 	./build/host/test_uu_bitmap_alloc
