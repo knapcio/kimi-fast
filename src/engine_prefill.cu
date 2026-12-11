@@ -1306,6 +1306,11 @@ bool KimiEngine::bind_packed_bulk(uint32_t sid, uint32_t start, uint32_t rows, P
     bulk.rank_own_cnts_dev = ws.d_sh_bulk_rank_cnts;
     bulk.max_own_stride = bulk.max_own_pages = stride;
     bulk.max_local_pages = ctx.max_local_kv_pages;
+#if KIMI_PREFILL_DSA_THRESH
+    const uint32_t tail_lp = (start + rows - 1u) >> SCHED_PAGE_SHIFT;
+    bulk.min_own_keys = kimi_v7::dsa_min_shard_keys(map.counts, world,
+        sched_page_owner(map.pages[tail_lp], tail_lp, world), start + rows);
+#endif
     // The pair checks two-stage dispatch for every MLA layer before entering
     // any forward. The callback's single-sequence batch arena is never used.
     args.sharded_mla_fn = sharded_mla_v7_cb;
@@ -1379,6 +1384,15 @@ struct ShardedPrefillStep {
     uint32_t pf_sr[256] = {}, pf_pg[256] = {}, pf_off[256] = {};
 
 #ifdef KIMI_HAS_PREFILL_V7
+#if KIMI_PREFILL_DSA_THRESH
+    uint32_t stage_limit() const {
+        return kimi_prefill_v7::prefill_table_limit(engine.pf_v7_ws, kv_world, start_pos, M,
+                                                    kimi_v7::prefill_dsa_dispatch);
+    }
+#else
+    static constexpr uint32_t stage_limit() { return SHARDED_PF_2STAGE_MIN_KV; }
+#endif
+
     void prepare_bulk(const uint32_t* pages, int32_t& prep_rc) {
         v_sr.resize(M);
         v_pg.resize(M);
@@ -1393,6 +1407,45 @@ struct ShardedPrefillStep {
             cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_pg,  v_pg.data(),  uint64_t(M) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess ||
             cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_off, v_off.data(), uint64_t(M) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess) {
             prep_rc = KIMI_BATCH_ERR_CUDA;
+#if KIMI_PREFILL_DSA_THRESH
+            return;
+        }
+        auto rc = kimi_prefill_v7::prepare_bulk_page_table(engine.pf_v7_ws, bulk_kv, engine.comm_mem,
+            kv_world, pages, start_pos, M, kimi_v7::prefill_dsa_dispatch, h_rank_cnts, h_rank_lps_vec, st);
+        if (rc != KIMI_FAST_OK) {
+            prep_rc = rc == KIMI_FAST_ERR_CUDA ? KIMI_BATCH_ERR_CUDA : KIMI_BATCH_ERR_INVALID_ARG;
+            return;
+        }
+        if (!bulk_kv.rank_own_cnts_dev) return;
+        bulk_kv.layer_view_fn = sharded_bulk_layer_view_cb;
+        bulk_kv.commit_fn = sharded_bulk_commit_cb;
+        bulk_kv.seq_gpages_dev = ba.d_gpages;
+        bulk_kv.max_local_pages = max_local_kv_pages;
+#if KIMI_DSA_PERSIST_BOUNDS
+        if (engine.pf_bounds && end_pos > std::min({stage_limit(), engine.pf_v7_ws.sh_tmp_cap, engine.pf_v7_ws.sh_tmp_dsa_cap})) {
+            auto& pool = *engine.pf_bounds;
+            if (n_lp > pool.pages) { prep_rc = KIMI_BATCH_ERR_INVALID_ARG; return; }
+            // A rejected prepare may return before its table upload has drained.
+            if (cudaEventSynchronize(pool.ids_uploaded) != cudaSuccess) {
+                prep_rc = KIMI_BATCH_ERR_CUDA;
+                return;
+            }
+            sched_v7_prefix_bound_ids(engine.sched, sid, start_pos / 256u, pool.host_nodes, n_lp);
+            if (cudaMemcpyAsync(pool.nodes, pool.host_nodes, n_lp * sizeof(uint64_t),
+                                cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                cudaEventRecord(pool.ids_uploaded, st) != cudaSuccess) {
+                (void)cudaStreamSynchronize(st);
+                prep_rc = KIMI_BATCH_ERR_CUDA;
+                return;
+            }
+            bulk_kv.bounds = &pool;
+            bulk_kv.local_pages = h_rank_cnts[kv_rank];
+            if (bulk_kv.local_pages)
+                bulk_kv.last_lp = h_rank_lps_vec[size_t(kv_rank) * bulk_kv.max_own_stride + bulk_kv.local_pages - 1u];
+        }
+#endif
+        use_bulk_kv = true;
+#else
         } else {
             const uint32_t sh_1stage_cap     = std::min(engine.pf_v7_ws.sh_tmp_cap, engine.pf_v7_ws.sh_tmp_dsa_cap);
             const uint32_t eff_2stage_min_kv = std::min(SHARDED_PF_2STAGE_MIN_KV, sh_1stage_cap);
@@ -1540,6 +1593,7 @@ struct ShardedPrefillStep {
                 }
             }
         }
+#endif
     }
 
 #endif
@@ -1597,7 +1651,7 @@ struct ShardedPrefillStep {
                     kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS &&
                     engine.comm_mem.prefill_peer_bytes >= 256u * 1408u) {
                     const uint32_t sh_1stage_cap     = std::min(engine.pf_v7_ws.sh_tmp_cap, engine.pf_v7_ws.sh_tmp_dsa_cap);
-                    const uint32_t eff_2stage_min_kv = std::min(SHARDED_PF_2STAGE_MIN_KV, sh_1stage_cap);
+                    const uint32_t eff_2stage_min_kv = std::min(stage_limit(), sh_1stage_cap);
                     const bool use_2stage = end_pos > eff_2stage_min_kv;
                     if (!use_2stage && end_pos <= sh_1stage_cap) {
                         expect_bulk_pf = true;

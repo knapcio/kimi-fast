@@ -9,6 +9,7 @@
 // with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
 #include "../include/kimi_prefill_dynk.h"
 #include "../prefill_v7/moe_down_plan.h"
+#include "../prefill_v7/dsa_dispatch.h"
 #include "profile_schedule.h"
 #include <cstddef>
 #include <cstdint>
@@ -266,6 +267,14 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
+// Agrees the presence of the four-word DSA dispatch record before its exchange.
+constexpr uint32_t kStartupSwitchDsaDispatch         = 1u << 16;
+struct StartupDsaDispatch {
+    kimi_v7::DsaDispatch limits;
+    uint32_t check;
+};
+static_assert(sizeof(StartupDsaDispatch) == 16 && std::has_unique_object_representations<StartupDsaDispatch>::value);
+constexpr StartupDsaDispatch startup_dsa_dispatch{kimi_v7::prefill_dsa_dispatch, KIMI_PREFILL_DSA_THRESH_CHECK};
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
                                                        kStartupSwitchNearTailCkpt;
@@ -283,7 +292,7 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
     kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
-    kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck};
+    kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchDsaDispatch};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 
@@ -514,6 +523,30 @@ inline uint32_t startup_digest_print_diff(FILE* out, const char* prefix, const S
 inline uint32_t startup_short_prior_print_diff(FILE* out, const char* prefix, const StartupDigestShortPrior& local,
                                                const StartupDigestShortPrior& r0) {
     return startup_record_print_diff(out, prefix, &local, &r0, kStartupShortPriorFields);
+}
+
+template<class Record>
+inline bool startup_records_match(const Record& local, const Record& root) {
+    return std::memcmp(&local, &root, sizeof(Record)) == 0;
+}
+
+inline void startup_dispatch_print_diff(FILE* f, const char* prefix,
+                                        const StartupDsaDispatch& a, const StartupDsaDispatch& b) {
+    std::fprintf(f, "%s stage/keys/slab/check %u/%u/%u/%u vs %u/%u/%u/%u\n", prefix,
+                 a.limits.two_stage, a.limits.prune_keys, a.limits.prune_slab, a.check,
+                 b.limits.two_stage, b.limits.prune_keys, b.limits.prune_slab, b.check);
+}
+
+constexpr const StartupDsaDispatch* compiled_dispatch_record =
+    KIMI_PREFILL_DSA_THRESH ? &startup_dsa_dispatch : nullptr;
+
+template<class Exchange>
+inline auto exchange_dispatch_digest(StartupDigest& digest, const StartupDsaDispatch* record, Exchange exchange) {
+    if (record) digest.switch_flags |= kStartupSwitchDsaDispatch;
+    auto status = exchange("digest", digest, startup_digest_print_diff);
+    if (status == 0 && record)
+        status = exchange("prefill DSA thresholds", *record, startup_dispatch_print_diff);
+    return status;
 }
 
 }  // namespace kimi

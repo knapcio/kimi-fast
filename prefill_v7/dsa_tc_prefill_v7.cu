@@ -85,7 +85,7 @@ bool DsaTcScratch::alloc(uint32_t max_m, uint32_t max_kv_len, uint32_t wave_page
     max_pages     = (max_kv_len + DSA_V7_PAGE_TOKENS - 1u) / DSA_V7_PAGE_TOKENS;
     wave_cap_keys = wave_pages * DSA_V7_PAGE_TOKENS;
 
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
     size_t count_bytes = (size_t(2u) * max_qblocks + max_pages) * sizeof(uint32_t);
     if (count_bytes > sizeof(inline_counts) && cudaMallocHost(&host_counts, count_bytes) != cudaSuccess) {
         free();
@@ -108,7 +108,7 @@ bool DsaTcScratch::alloc(uint32_t max_m, uint32_t max_kv_len, uint32_t wave_page
 
 void DsaTcScratch::free() {
     auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
     if (host_counts) { cudaFreeHost(host_counts); host_counts = nullptr; }
 #endif
 #if KIMI_DSA_PERSIST_BOUNDS
@@ -811,7 +811,7 @@ void dsa_copy_incumbent_to_wave_kernel(
     uint32_t wave_stride,
     uint32_t* __restrict__ dst_wave_pos,
     float* __restrict__ dst_wave_scores
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
     , const uint32_t* counts = nullptr, uint32_t page_offset = 0u
 #endif
     )
@@ -819,7 +819,7 @@ void dsa_copy_incumbent_to_wave_kernel(
     uint32_t row = blockIdx.x;
     uint32_t tid = threadIdx.x;
     if (row >= M) return;
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
     if (counts && page_offset >= counts[row / DSA_V7_BQ]) return;
 #endif
     for (uint32_t k = tid; k < keep_k; k += 256u) {
@@ -850,7 +850,7 @@ void dsa_exact_radix_topk_row_kernel(
     uint32_t* __restrict__ out_pos,         // [M, keep_k] (nullable if only computing tau_q!)
     float* __restrict__ out_scores,         // [M, keep_k] (nullable)
     float* __restrict__ out_tau_q           // [M] (nullable)
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
     , bool skip_empty_wave = false
 #endif
     )
@@ -860,14 +860,14 @@ void dsa_exact_radix_topk_row_kernel(
     if (row >= M) return;
 
     uint32_t qb = row / DSA_V7_BQ;
-#if KIMI_DSA_GLOBAL_THRESHOLD
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
     // An empty continuation wave leaves the sorted incumbent in its output buffers.
     if (skip_empty_wave && page_offset >= row_cnt[qb]) return;
 #endif
     uint32_t n  = fixed_n;
     if (row_cnt != nullptr) {
         uint32_t tot_pg = row_cnt[qb];
-#if KIMI_DSA_PERSIST_BOUNDS && !KIMI_DSA_GLOBAL_THRESHOLD
+#if KIMI_DSA_PERSIST_BOUNDS && !KIMI_DSA_GLOBAL_THRESHOLD && !KIMI_PREFILL_DSA_THRESH
         // The incumbent is already in its output buffers if this block has no more candidates (with
         // KIMI_DSA_GLOBAL_THRESHOLD the same check runs above).
         if (skip_empty_wave && page_offset >= tot_pg) return;
@@ -1417,7 +1417,7 @@ bool launch_dsa_seed_floor(const float* samples, uint32_t rows, float* floor, cu
 static bool read_surviving_pages(DsaTcScratch& sc, uint32_t num_qb, uint32_t num_pages, uint32_t M,
                                  uint32_t q_start_pos, const uint32_t* page_lps, DsaPruneStats* out_stats_host,
                                  cudaStream_t stream, uint32_t& max_extra) {
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
     uint32_t* extra = sc.host_counts ? sc.host_counts : sc.inline_counts;
     uint32_t* total = extra + sc.max_qblocks;
     uint32_t* lps = total + sc.max_qblocks;
@@ -1433,7 +1433,7 @@ static bool read_surviving_pages(DsaTcScratch& sc, uint32_t num_qb, uint32_t num
         if (cudaMemcpyAsync(total, sc.d_tot_surv, num_qb * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
             return false;
         if (page_lps) {
-#if !KIMI_DSA_GLOBAL_THRESHOLD && !KIMI_DSA_PERSIST_BOUNDS
+#if !KIMI_DSA_GLOBAL_THRESHOLD && !KIMI_DSA_PERSIST_BOUNDS && !KIMI_PREFILL_DSA_THRESH
             h_page_lps.resize(num_pages);
             lps = h_page_lps.data();
 #endif
@@ -1477,6 +1477,44 @@ static bool read_surviving_pages(DsaTcScratch& sc, uint32_t num_qb, uint32_t num
     return true;
 }
 
+// The shared extent sets launch shapes. Only valid local keys enter the radix selection.
+static bool score_exhaustive_waves(const __nv_bfloat16* q, const float* w, const __nv_bfloat16* k,
+    const uint32_t* lps, unsigned start, unsigned rows, unsigned keys, unsigned keep,
+    unsigned pages, unsigned schedule_pages, unsigned qblocks, unsigned first_cap, unsigned merge_cap,
+    unsigned* pos, float* scores, DsaTcScratch& sc, cudaStream_t stream) {
+    const unsigned extent = schedule_pages ? schedule_pages : pages;
+    for (unsigned offset = 0; offset < extent; ) {
+        const unsigned prefix = offset ? keep : 0u;
+        const unsigned count = std::min(extent - offset, offset ? merge_cap : first_cap);
+        const unsigned live = std::min(count * 256u, keys - std::min(keys, offset * 256u));
+        const bool single = extent <= first_cap;
+        const unsigned stride = single && !schedule_pages ? keys : prefix + count * 256u;
+        const unsigned tiles = (stride - prefix + DSA_V7_BK - 1u) / DSA_V7_BK;
+        auto* wave_pos = single && !lps ? nullptr : sc.d_wave_pos;
+        if (offset) {
+            dsa_copy_incumbent_to_wave_kernel<<<rows, 256, 0, stream>>>(
+                pos, scores, rows, keep, stride, wave_pos, sc.d_wave_scores);
+            if (cudaGetLastError() != cudaSuccess) return false;
+        }
+#if KIMI_PREFILL_DSA_THRESH
+        if (sc.trace) ++sc.trace->exhaustive_waves;
+#endif
+        dsa_tc_score_64x64_kernel<<<dim3(tiles, qblocks), 256, sizeof(DsaTcSmem), stream>>>(
+            q, w, k, nullptr, nullptr, lps, pages, 0u, offset, prefix, start, rows, keys,
+            stride, sc.d_wave_scores, wave_pos
+#if KIMI_DSA_PERSIST_BOUNDS
+            , sc.paged.keys
+#endif
+            );
+        if (cudaGetLastError() != cudaSuccess) return false;
+        dsa_exact_radix_topk_row_kernel<<<rows, 256, 0, stream>>>(sc.d_wave_scores, wave_pos,
+            nullptr, offset, count, prefix, stride, prefix + live, rows, keep, pos, scores, nullptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        offset += count;
+    }
+    return true;
+}
+
 bool launch_dsa_tc_pruned_topk_v7(
     const __nv_bfloat16* q_idx, const float* head_w, const __nv_bfloat16* k_idx,
     const DsaPageBoundsV7* page_bounds,
@@ -1487,6 +1525,9 @@ bool launch_dsa_tc_pruned_topk_v7(
     const uint32_t* page_lps
 #if KIMI_DSA_GLOBAL_THRESHOLD
     , DsaSeedPhase phase, uint32_t max_shard_pages
+#endif
+#if KIMI_PREFILL_DSA_THRESH
+    , uint32_t schedule_pages
 #endif
     )
 {
@@ -1499,7 +1540,10 @@ bool launch_dsa_tc_pruned_topk_v7(
         (!enable_pruning || !page_bounds || !page_lps || keep_k != DSA_V7_KEEP || kv_len <= keep_k ||
          M > sc.max_qblocks * DSA_V7_BQ || (kv_len + 255u) / 256u > max_shard_pages)) return false;
 #endif
-    if (kv_len == 0u) {
+#if !KIMI_PREFILL_DSA_THRESH
+    constexpr uint32_t schedule_pages = 0;
+#endif
+    if (kv_len == 0u && !schedule_pages) {
         if (!page_lps) return false;
         dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
             sc.d_wave_scores, sc.d_wave_pos, nullptr, 0u, 0u, 0u, sc.wave_cap_keys, 0u, M, keep_k,
@@ -1511,14 +1555,15 @@ bool launch_dsa_tc_pruned_topk_v7(
     }
 #if KIMI_DSA_PERSIST_BOUNDS
     if (sc.paged.cache && (!sc.paged.keys.world || !sc.paged.keys.gpages ||
-        (kv_len - 1u) / 256u >= sc.paged.page_capacity ||
+        (kv_len && (kv_len - 1u) / 256u >= sc.paged.page_capacity) ||
         std::min((M - 1u) / DSA_V7_BQ + 1u, sc.max_qblocks) > sc.paged.qblock_capacity)) return false;
 #endif
     if (!k_idx) return false;
     if (!ensure_dsa_tc_smem()) return false;
 
     uint32_t num_pages = (kv_len + DSA_V7_PAGE_TOKENS - 1u) / DSA_V7_PAGE_TOKENS;
-    if (num_pages > sc.max_pages || sc.max_qblocks == 0u) return false;
+    if (num_pages > sc.max_pages || sc.max_qblocks == 0u ||
+        (schedule_pages && (!page_lps || schedule_pages < num_pages || schedule_pages > sc.max_pages))) return false;
 
     uint32_t slab_max_m = sc.max_qblocks * DSA_V7_BQ;
     if (M > slab_max_m) {
@@ -1533,7 +1578,14 @@ bool launch_dsa_tc_pruned_topk_v7(
                     q_start_pos + m0, cur_m, kv_len, keep_k, enable_pruning,
                     out_topk_pos + uint64_t(m0) * keep_k,
                     out_topk_scores + uint64_t(m0) * keep_k,
-                    sc, out_stats_host ? &sub : nullptr, stream, page_lps)) {
+                    sc, out_stats_host ? &sub : nullptr, stream, page_lps
+#if KIMI_DSA_GLOBAL_THRESHOLD
+                    , phase, max_shard_pages
+#endif
+#if KIMI_PREFILL_DSA_THRESH
+                    , schedule_pages
+#endif
+                    )) {
                 return false;
             }
             if (out_stats_host) {
@@ -1555,80 +1607,10 @@ bool launch_dsa_tc_pruned_topk_v7(
     uint32_t merge_chunk_pg = (sc.wave_cap_keys > keep_k) ? ((sc.wave_cap_keys - keep_k) / DSA_V7_PAGE_TOKENS) : 0u;
     if (max_wave_pg == 0u || merge_chunk_pg == 0u) return false;
 
-    // Multi-wave streaming helper: scores [0..total_pg) pages in bounded wave_cap_keys batches,
-    // merging exact Top-K across waves with 0 OOM and 0 dropped candidates!
-    auto run_waves_topk = [&](const uint32_t* pg_list, const uint32_t* pg_cnts,
-                              uint32_t pg_stride, uint32_t total_pg) -> bool {
-        if (total_pg == 0u) {
-            dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
-                sc.d_wave_scores, sc.d_wave_pos, nullptr, 0u, 0u, 0u, sc.wave_cap_keys, 0u, M, keep_k,
-                out_topk_pos, out_topk_scores, nullptr);
-            return cudaGetLastError() == cudaSuccess;
-        }
-        // Single-wave fast path when all pages fit directly in wave_cap_keys
-        if (total_pg <= max_wave_pg) {
-            uint32_t wave_keys = (pg_list != nullptr) ? (total_pg * DSA_V7_PAGE_TOKENS) : kv_len;
-            uint32_t num_kb = (pg_list != nullptr) ? (total_pg * 4u) : ((kv_len + DSA_V7_BK - 1u) / DSA_V7_BK);
-            uint32_t* pos_buf = (pg_list != nullptr || page_lps != nullptr) ? sc.d_wave_pos : nullptr;
-            dsa_tc_score_64x64_kernel<<<dim3(num_kb, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
-                q_idx, head_w, k_idx, pg_list, pg_cnts, page_lps, num_pages, pg_stride, 0u, 0u,
-                q_start_pos, M, kv_len, wave_keys, sc.d_wave_scores, pos_buf
-#if KIMI_DSA_PERSIST_BOUNDS
-                , sc.paged.keys
-#endif
-                );
-            if (cudaGetLastError() != cudaSuccess) return false;
-
-            dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
-                sc.d_wave_scores, pos_buf,
-                pg_cnts, 0u, total_pg, 0u, wave_keys, wave_keys, M, keep_k,
-                out_topk_pos, out_topk_scores, nullptr);
-            return cudaGetLastError() == cudaSuccess;
-        }
-
-        // Multi-wave fallback: wave 0 scores max_wave_pg pages; subsequent waves prepend incumbent keep_k!
-        for (uint32_t p_off = 0u; p_off < total_pg; ) {
-            bool first = (p_off == 0u);
-            uint32_t prefix = first ? 0u : keep_k;
-            uint32_t cap_pg = first ? max_wave_pg : merge_chunk_pg;
-            uint32_t cur_pg = ((total_pg - p_off) < cap_pg) ? (total_pg - p_off) : cap_pg;
-            uint32_t wave_stride = prefix + cur_pg * DSA_V7_PAGE_TOKENS;
-
-            if (!first) {
-                dsa_copy_incumbent_to_wave_kernel<<<M, 256, 0, stream>>>(
-                    out_topk_pos, out_topk_scores, M, keep_k, wave_stride, sc.d_wave_pos, sc.d_wave_scores);
-                if (cudaGetLastError() != cudaSuccess) return false;
-            }
-
-            dsa_tc_score_64x64_kernel<<<dim3(cur_pg * 4u, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
-                q_idx, head_w, k_idx, pg_list, pg_cnts, page_lps, num_pages, pg_stride, p_off, prefix,
-                q_start_pos, M, kv_len, wave_stride, sc.d_wave_scores, sc.d_wave_pos
-#if KIMI_DSA_PERSIST_BOUNDS
-                , sc.paged.keys
-#endif
-                );
-            if (cudaGetLastError() != cudaSuccess) return false;
-
-            uint32_t fixed_n = prefix + cur_pg * DSA_V7_PAGE_TOKENS;
-            if (pg_list == nullptr) {
-                uint32_t start_k = p_off * DSA_V7_PAGE_TOKENS;
-                uint32_t rem_k   = (kv_len > start_k) ? (kv_len - start_k) : 0u;
-                uint32_t cur_k   = (cur_pg * DSA_V7_PAGE_TOKENS < rem_k) ? (cur_pg * DSA_V7_PAGE_TOKENS) : rem_k;
-                fixed_n = prefix + cur_k;
-            }
-
-            dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
-                sc.d_wave_scores, sc.d_wave_pos, pg_cnts, p_off, cur_pg, prefix,
-                wave_stride, fixed_n, M, keep_k, out_topk_pos, out_topk_scores, nullptr);
-            if (cudaGetLastError() != cudaSuccess) return false;
-
-            p_off += cur_pg;
-        }
-        return true;
-    };
-
     if (!enable_pruning || !page_bounds || kv_len <= keep_k) {
-        if (!run_waves_topk(nullptr, nullptr, 0u, num_pages)) return false;
+        if (!score_exhaustive_waves(q_idx, head_w, k_idx, page_lps, q_start_pos, M, kv_len, keep_k,
+                num_pages, schedule_pages, num_qb, max_wave_pg, merge_chunk_pg, out_topk_pos, out_topk_scores,
+                sc, stream)) return false;
         if (out_stats_host) {
             uint64_t tot = uint64_t(num_qb) * num_pages;
             out_stats_host->total_block_pages  = tot;
@@ -1642,6 +1624,9 @@ bool launch_dsa_tc_pruned_topk_v7(
 #if KIMI_DSA_GLOBAL_THRESHOLD
     uint32_t seed_stride = DSA_V7_SEED_PAGES + 4u;
     if (phase != DsaSeedPhase::finish) {
+#endif
+#if KIMI_PREFILL_DSA_THRESH
+    if (sc.trace) ++(page_lps ? sc.trace->shard_prunes : sc.trace->slab_prunes);
 #endif
     // --- Certified Lossless B_q = 64 Page Pruning Pipeline ---
     // 1. Build 64-query block envelopes (q_min, q_max, q_cen, q_rad, w_min, w_max)
@@ -1706,7 +1691,7 @@ bool launch_dsa_tc_pruned_topk_v7(
     // stop on the device counts (KIMI_DSA_GLOBAL_THRESHOLD shared waves, KIMI_DSA_PERSIST_BOUNDS paged keys) launch to
     // the shard extent without the readback unless statistics are requested.
     uint32_t max_extra = num_pages;
-    bool gated_waves = false;
+    bool gated_waves = schedule_pages != 0;
 #if KIMI_DSA_GLOBAL_THRESHOLD
     const bool shared_waves = phase == DsaSeedPhase::finish || phase == DsaSeedPhase::reference;
     gated_waves = gated_waves || shared_waves;
@@ -1722,6 +1707,8 @@ bool launch_dsa_tc_pruned_topk_v7(
     if (shared_waves) max_extra = max_shard_pages - std::min(max_shard_pages, DSA_V7_SEED_PAGES);
 #endif
 
+    if (schedule_pages) max_extra = schedule_pages;  // device counts mask each query block
+
     // Fast path: ALL surviving pages were ALREADY scored in Step 4! Zero duplicate TC scoring!
     if (max_extra == 0u) return true;
 
@@ -1732,7 +1719,7 @@ bool launch_dsa_tc_pruned_topk_v7(
 
         dsa_copy_incumbent_to_wave_kernel<<<M, 256, 0, stream>>>(
             out_topk_pos, out_topk_scores, M, keep_k, wave_stride, sc.d_wave_pos, sc.d_wave_scores
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
             , gated_waves ? sc.d_surv_cnt : nullptr, p_off
 #endif
             );
@@ -1750,7 +1737,7 @@ bool launch_dsa_tc_pruned_topk_v7(
         dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
             sc.d_wave_scores, sc.d_wave_pos, sc.d_surv_cnt, p_off, cur_pg, keep_k,
             wave_stride, 0u, M, keep_k, out_topk_pos, out_topk_scores, nullptr
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
             , gated_waves
 #endif
             );

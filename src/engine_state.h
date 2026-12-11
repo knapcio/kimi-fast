@@ -88,7 +88,8 @@ static inline uint64_t engine_env_u64(const char* name, uint64_t def_val) {
     return (endp == v) ? def_val : static_cast<uint64_t>(val);
 }
 
-static constexpr uint32_t SHARDED_PF_2STAGE_MIN_KV = 16384u;
+// Historical boundary of the chunk plan. Exact selector tuning keeps its row grouping.
+static constexpr uint32_t SHARDED_PF_2STAGE_MIN_KV = kimi_v7::legacy_dsa_dispatch.two_stage;
 
 // The 5 DSpark draft layers run as draft-only W6A8 (DSparkWeightsRef::draft_w6a8_layers). Draft-side only, so the
 // served distribution and the KV cache are unchanged, but every rank must run the same draft format (the draft
