@@ -15,8 +15,8 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 # Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B.
 # Since v1.5.1 the switches of KIMI_DEFAULT_ON_SWITCHES (kimi_switches.mk) default to 1 in their own headers, so a
 # plain `make` builds the measured release configuration (v1.5.2 adds KIMI_L2_PF_WIDE, KIMI_WIDE_DECODE_FAST,
-# KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS, KIMI_PREFILL_KDA_L2, KIMI_REPL_HEAD_DEMOTE, KIMI_PARTIAL_TIP_CACHE and
-# KIMI_COALESCE_COLD_PREFIX, and the MLA mirror window 2304..16384); each one is turned off with -D<NAME>=0, all of
+# KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS, KIMI_PREFILL_KDA_L2, KIMI_REPL_HEAD_DEMOTE and KIMI_PARTIAL_TIP_CACHE, and the
+# MLA mirror window 2304..16384); each one is turned off with -D<NAME>=0, all of
 # them with make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration). Their entries below give the =0
 # form.
 #   make EXTRA_CXXFLAGS=-DKIMI_L2_PF_WIDE=0 (default 1: exact decode lookahead in c_ms and c_up; no StartupDigest bit)
@@ -314,14 +314,15 @@ P151_PREFILL_ARITH_FLAGS := -DKIMI_SHORT_SUFFIX_DECODE_PASS=1 -DKIMI_PREFILL_ALP
 # Serving switches (scheduler, prefix cache, front). Each one that changes scheduler decisions sets its own bit of
 # SCHED_V7_DECISION_POLICY_VERSION (sched_v7/sched_policy_version.h), so builds that differ in any of them refuse to
 # start together.
-# KIMI_REPL_HEAD_DEMOTE, KIMI_PARTIAL_TIP_CACHE and KIMI_COALESCE_COLD_PREFIX default to 1 since v1.5.2; the two run-time
-# options stay off.
+# KIMI_REPL_HEAD_DEMOTE and KIMI_PARTIAL_TIP_CACHE default to 1 since v1.5.2; KIMI_COALESCE_COLD_PREFIX and the two
+# run-time options stay off.
 #   make EXTRA_CXXFLAGS=-DKIMI_REPL_HEAD_DEMOTE=0   (demote cached long heads at release, owner-aware admission; default 1;
 #        policy bit 26)
 #   make EXTRA_CXXFLAGS=-DKIMI_PARTIAL_TIP_CACHE=0  (reuse released partial KV pages and KDA roots, four tips; default 1;
 #        policy bit 27; StartupDigest switch_flags bit 12, in the NVMe fingerprint)
-#   make EXTRA_CXXFLAGS=-DKIMI_COALESCE_COLD_PREFIX=0 (capture shared KDA boundaries and queue cold followers through
-#        producer release; default 1; policy bit 28; sched_v7/cold_prefix.h)
+#   make EXTRA_CXXFLAGS=-DKIMI_COALESCE_COLD_PREFIX=1 (capture shared KDA boundaries and queue cold followers through
+#        producer release; default 0: a follower waits for the producer's whole decode, docs/v151-switches.md;
+#        policy bit 28; sched_v7/cold_prefix.h)
 #   kimi-serve --kv-admission-cap (run time, every rank; KimiFastInitOptions.kv_admission_cap): acquire refuses a
 #        request whose lifetime KV budget cannot be guaranteed (HTTP 503); default off; policy bit 29
 #   kimi-serve --incremental-tokenize off|on|check (run time, front only): chat follow-ups reuse the rendered text and

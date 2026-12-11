@@ -142,7 +142,7 @@ StartupDigest all_off_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild:
 // the other default-on switches have no StartupDigest bit (bit-identical kernels, or agreed by the readiness vote:
 // KIMI_DSA_GLOBAL_THRESHOLD, KIMI_LONGCTX_CTRL_SLIM), and the --turbo-only bits stay 0 without --turbo. The serving
 // switches set their decision-policy bits; the model's all-off policy word is a placeholder, so the default one is the
-// real version (8 + bits 26..28) and differs from it.
+// real version (8 + bits 26..27) and differs from it. KIMI_COALESCE_COLD_PREFIX (bit 28) is opt-in.
 StartupDigest default_build_digest() {
     StartupDigest d = all_off_build_digest();
     d.switch_flags |= kimi::kStartupSwitchMlaMirror;                // KIMI_MLA_LOCAL_MIRROR (wire only)
@@ -150,9 +150,8 @@ StartupDigest default_build_digest() {
     d.use_prefill_v7 |= kimi::kStartupPrefillWideDecodeFast;        // KIMI_WIDE_DECODE_FAST (fingerprint)
     d.switch_flags |= kimi::startup_router_row_flags(true, false);  // KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS (wire only)
     d.switch_flags |= kimi::kStartupSwitchPartialTip;               // KIMI_PARTIAL_TIP_CACHE (fingerprint)
-    d.sched_policy_version = SCHED_V7_POLICY_VERSION(1u, SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE |
-                                                             SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE |
-                                                             SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX);
+    d.sched_policy_version =
+        SCHED_V7_POLICY_VERSION(1u, SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE);
     d.config_flags |= (1u << kimi::kStartupConfigTurboPrefillFp8Shift) |  // compiled --turbo switches (startup only)
                       kimi::kStartupConfigTurboKdaFp16 | kimi::kStartupConfigTurboMlaTc | kimi::kStartupConfigTurboDsaTc;
     d.dspark_irls_variant = kimi::startup_digest_irls_variant(24u, 1u);  // KIMI_IRLS_FIRST_REFIT=24, KIMI_IRLS_SHORT_PRIOR=1
@@ -207,7 +206,7 @@ constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint i
 // all-off ones except word 12 (switch_flags bit 12, KIMI_PARTIAL_TIP_CACHE, in the copy of mla_mirror_window) and
 // word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST). v1.5.1's default build had wire crc 0xac174627 and the
 // all-off fingerprint.
-constexpr uint32_t kDefaultWireCrc = 0x2522c7e4u;
+constexpr uint32_t kDefaultWireCrc = 0x1405a3f1u;
 constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
     0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
