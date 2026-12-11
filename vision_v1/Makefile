@@ -12,9 +12,17 @@ CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -fPIC -I. -I../include -I../pack_v6 $(
 HOST_CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -DKIMI_VISION_HOST_ONLY -I. -I../spec_boost_v7/host_stubs -I../include -I../pack_v6 $(EXTRA_CXXFLAGS)
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lcublas
 
-.PHONY: all lib test_host test_fixtures clean
+.PHONY: all lib test_host test_fixtures clean FORCE
 
 all: lib test_vision_parity
+
+# Keep object timestamps when repeated invocations use the same toolchain and flags.
+build/vision-flags.stamp: FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(ARCH)' '$(CODE)' '$(NVCC)' '$(NVCCFLAGS)' '$(CXX)' '$(CXXFLAGS)' '$(CUDA_HOME)' | cmp -s - $@ || \
+	    printf '%s\n' '$(ARCH)' '$(CODE)' '$(NVCC)' '$(NVCCFLAGS)' '$(CXX)' '$(CXXFLAGS)' '$(CUDA_HOME)' > $@
+
+vision_loader.o vision_kernels.o: build/vision-flags.stamp
 
 vision_loader.o: vision_loader.cpp kimi_vision.h ../pack_v6/kimi_pack_v6.h
 	$(CXX) $(CXXFLAGS) -I$(CUDA_HOME)/include -c $< -o $@
@@ -52,4 +60,4 @@ test_host: test_vision_pack_host test_vision_metrics_host
 	python3 ../scripts/fetch_and_pack_vision.py --self-test
 
 clean:
-	rm -f *.o libkimi_vision.a test_vision_parity test_vision_pack_host test_vision_metrics_host
+	rm -f build/vision-flags.stamp *.o libkimi_vision.a test_vision_parity test_vision_pack_host test_vision_metrics_host

@@ -1,4 +1,6 @@
-use super::{ChatMessage, Frame, RenderOptions, RenderedPrompt, render_kimi_k3, render_with};
+use super::{ChatMessage, Frame, RenderOptions, RenderedPrompt, render_with};
+#[cfg(any(test, not(feature = "KIMI_VISION")))]
+use super::render_kimi_k3;
 use crate::tokenizer::KimiTokenizer;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
@@ -147,7 +149,36 @@ pub(crate) fn encode_full(
     messages: &[ChatMessage],
     opts: &RenderOptions<'_>,
 ) -> Result<Encoded, PromptError> {
+    #[cfg(feature = "KIMI_VISION")]
+    let (prompt, ids) = {
+        let mut cuts = Vec::new();
+        let prompt = render_with(messages, opts, |out, frame, markers, budget| {
+            if matches!(frame, Frame::ImagePart(_) | Frame::ImageMessageEnd) {
+                cuts.push(out.len());
+            }
+            frame.render(out, markers, budget)
+        })
+        .map_err(PromptError::Render)?;
+        if cuts.is_empty() {
+            let ids = tok.encode(&prompt.text).map_err(PromptError::Tokenize)?;
+            return Ok((prompt, ids));
+        }
+        let mut ids = Vec::new();
+        let mut start = 0;
+        for end in cuts.into_iter().chain(std::iter::once(prompt.text.len())) {
+            if end > start {
+                ids.extend(
+                    tok.encode(&prompt.text[start..end])
+                        .map_err(PromptError::Tokenize)?,
+                );
+            }
+            start = end;
+        }
+        (prompt, ids)
+    };
+    #[cfg(not(feature = "KIMI_VISION"))]
     let prompt = render_kimi_k3(messages, opts).map_err(PromptError::Render)?;
+    #[cfg(not(feature = "KIMI_VISION"))]
     let ids = tok.encode(&prompt.text).map_err(PromptError::Tokenize)?;
     Ok((prompt, ids))
 }

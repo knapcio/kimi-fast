@@ -3386,7 +3386,8 @@ struct PrefillChunk {
             vlay.my_r0           = my_r0;
             vlay.my_rows         = my_rows;
             const bool is_src_rank = !rdma || (args.comm_mem && args.comm_mem->rank == 0u);
-            kimi::vision::ChunkInjectPlan vplan{};
+            kimi::vision::ChunkInjectPlan local_plan{};
+            auto& vplan = args.vision_inject.scratch ? *args.vision_inject.scratch : local_plan;
             if (!kimi::vision::plan_chunk_injection(h_tokens, M, start_pos, args.vision_inject,
                                                     vlay, is_src_rank, vplan)) {
                 if (rdma && args.comm) kimi_comm_v5_inject_error(args.comm, COMM_V5_ERR_STOPPED);

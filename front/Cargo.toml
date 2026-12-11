@@ -17,7 +17,12 @@ path = "src/main.rs"
 name = "kimi_serve"
 path = "src/lib.rs"
 
+[features]
+KIMI_VISION = ["dep:base64", "dep:kimi-png"]
+
 [dependencies]
+base64 = { version = "0.13", optional = true }
+kimi-png = { path = "png", optional = true }
 bytes = "1"
 futures-util = "0.3"
 http = "1"

@@ -406,15 +406,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kimi-png"
+version = "0.1.0"
+
+[[package]]
 name = "kimi-serve"
 version = "1.0.0"
 dependencies = [
+ "base64",
  "bytes",
  "futures-util",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "kimi-png",
  "serde",
  "serde_json",
  "tokenizers",

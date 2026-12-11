@@ -335,6 +335,34 @@ type FnSeqAcquire = unsafe extern "C" fn(
     *mut u32,
     *mut u32,
 ) -> i32;
+#[cfg(feature = "KIMI_VISION")]
+#[repr(C)]
+struct VisionImage {
+    patches: *const f32,
+    num_floats: u64,
+    gh: u32,
+    gw: u32,
+}
+
+#[cfg(feature = "KIMI_VISION")]
+type FnSingleImages =
+    unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *const VisionImage, u32) -> i32;
+
+#[cfg(feature = "KIMI_VISION")]
+type FnAcquireImages = unsafe extern "C" fn(
+    *mut KimiFastHandle,
+    *const u32,
+    u32,
+    u64,
+    f32,
+    f32,
+    u32,
+    *mut u32,
+    *mut u32,
+    *const VisionImage,
+    u32,
+) -> i32;
+
 type FnBatchStep =
     unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *mut KimiBatchSeqResult) -> i32;
 const BATCH_TAIL_TOKENS: usize = 48;
@@ -359,6 +387,8 @@ struct SingleLogprobsVtable {
 
 #[derive(Clone, Copy)]
 struct BatchVtable {
+    #[cfg(feature = "KIMI_VISION")]
+    acquire_images: Option<FnAcquireImages>,
     seq_acquire: FnSeqAcquire,
     batch_step: FnBatchStep,
     batch_step_wide: Option<FnBatchStepWide>,
@@ -383,7 +413,30 @@ unsafe extern "C" {
     fn dlerror() -> *const c_char;
 }
 
-struct DlHandle(*mut c_void);
+pub(crate) struct DlHandle(*mut c_void);
+
+#[cfg(feature = "KIMI_VISION")]
+impl DlHandle {
+    pub(crate) fn open_optional(name: &CStr) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let ptr = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            return (!ptr.is_null()).then_some(Self(ptr));
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
+    pub(crate) fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+        #[cfg(unix)]
+        {
+            let ptr = unsafe { dlsym(self.0, name.as_ptr()) };
+            return (!ptr.is_null()).then_some(ptr);
+        }
+        #[cfg(not(unix))]
+        None
+    }
+}
 
 // Safety: dynamic library handle is immutable and released once on drop.
 unsafe impl Send for DlHandle {}
@@ -402,6 +455,8 @@ impl Drop for DlHandle {
 }
 
 pub struct KimiFastLib {
+    #[cfg(feature = "KIMI_VISION")]
+    single_images: Option<FnSingleImages>,
     _dl: DlHandle,
     init: FnInit,
     resolve_init_v2: InitV2Resolver,
@@ -557,6 +612,10 @@ impl KimiFastLib {
                         opt_sym("kimi_fast_seq_release"),
                     ) {
                         (Some(acq), Some(step), Some(rel)) => Some(BatchVtable {
+                            #[cfg(feature = "KIMI_VISION")]
+                            acquire_images: opt_sym("kimi_fast_seq_acquire_images").map(|p| unsafe {
+                                std::mem::transmute::<*mut c_void, FnAcquireImages>(p)
+                            }),
                             seq_acquire: unsafe {
                                 std::mem::transmute::<*mut c_void, FnSeqAcquire>(acq)
                             },
@@ -578,6 +637,10 @@ impl KimiFastLib {
                     };
 
                     return Ok(Self {
+                        #[cfg(feature = "KIMI_VISION")]
+                        single_images: opt_sym("kimi_fast_single_images").map(|p| unsafe {
+                            std::mem::transmute::<*mut c_void, FnSingleImages>(p)
+                        }),
                         _dl: dl,
                         init,
                         resolve_init_v2: dl_resolve_init_v2,
@@ -760,6 +823,29 @@ impl HandleGuard {
         }
     }
 
+    fn single_logprobs(&mut self, top_logprobs: Option<usize>) -> Result<Option<SingleLogprobsVtable>, String> {
+        Ok(match top_logprobs {
+            Some(_) => {
+                let vt = self.lib.single_logprobs.ok_or_else(|| {
+                    "logprobs symbols unavailable in loaded libkimi_fast.so".to_string()
+                })?;
+                Some(vt)
+            }
+            None => {
+                if self.last_single_top_logprobs != 0
+                    && let Some(vt) = self.lib.single_logprobs
+                {
+                    // Reset only when previously non-zero so disabled requests avoid RDMA control bcast.
+                    // Safety: handle owned by locked mutex.
+                    if unsafe { (vt.set_top_logprobs)(self.handle, 0) } == 0 {
+                        self.last_single_top_logprobs = 0;
+                    }
+                }
+                None
+            }
+        })
+    }
+
     /// Puts the single-stream path in greedy mode once, whatever temperature the engine booted
     /// with: every single-stream request is greedy.
     fn ensure_greedy_sampling(&mut self, healthy: &AtomicBool) -> Result<(), String> {
@@ -797,6 +883,8 @@ impl Drop for HandleGuard {
 }
 
 struct PendingBatchReq {
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     params: BatchGenParams,
     cancel: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<BatchEvent>,
@@ -1043,6 +1131,8 @@ impl BatchScheduler {
         cancel: Arc<AtomicBool>,
         priority: bool,
         hold: Option<SubmitHold>,
+        #[cfg(feature = "KIMI_VISION")]
+        images: Vec<crate::vision::Image>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         let (tx, rx) = tokio_mpsc::channel(BATCH_EVENT_CHANNEL_CAPACITY);
         let (lock, cvar) = &*self.inbox;
@@ -1051,6 +1141,8 @@ impl BatchScheduler {
             return Err("batch scheduler shutting down".into());
         }
         let req = PendingBatchReq {
+            #[cfg(feature = "KIMI_VISION")]
+            images,
             params,
             cancel,
             tx,
@@ -1288,6 +1380,120 @@ fn fail_seq(seq: &mut ActiveBatchSeq, msg: String) -> bool {
 }
 
 
+#[cfg(feature = "KIMI_VISION")]
+fn image_descriptors(images: &[crate::vision::Image]) -> Vec<VisionImage> {
+    images
+        .iter()
+        .map(|im| VisionImage {
+            patches: im.patches.as_ptr(),
+            num_floats: im.patches.len() as u64,
+            gh: im.gh,
+            gw: im.gw,
+        })
+        .collect()
+}
+
+#[cfg(feature = "KIMI_VISION")]
+struct SingleImageGuard<'a> {
+    handle: *mut KimiFastHandle,
+    set: FnSingleImages,
+    healthy: &'a AtomicBool,
+}
+
+#[cfg(feature = "KIMI_VISION")]
+impl Drop for SingleImageGuard<'_> {
+    fn drop(&mut self) {
+        // The generation mutex still owns the handle, including on early return or cancellation.
+        if unsafe { (self.set)(self.handle, std::ptr::null(), 0, std::ptr::null(), 0) } != 0 {
+            self.healthy.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(feature = "KIMI_VISION")]
+fn install_single_images<'a>(
+    eng: &HandleGuard,
+    healthy: &'a AtomicBool,
+    prompt: &[u32],
+    images: Vec<crate::vision::Image>,
+) -> Result<Option<SingleImageGuard<'a>>, String> {
+    if images.is_empty() {
+        return Ok(None);
+    }
+    let set = eng
+        .lib
+        .single_images
+        .ok_or("single-stream image input unavailable")?;
+    let descriptors = image_descriptors(&images);
+    let n = u32::try_from(prompt.len()).map_err(|_| "image prompt too long")?;
+    let rc = unsafe {
+        set(
+            eng.handle,
+            prompt.as_ptr(),
+            n,
+            descriptors.as_ptr(),
+            descriptors.len() as u32,
+        )
+    };
+    if rc != 0 {
+        if rc <= -2 {
+            healthy.store(false, Ordering::Release);
+        }
+        return Err(format!("image prefill setup failed: {rc}"));
+    }
+    Ok(Some(SingleImageGuard {
+        handle: eng.handle,
+        set,
+        healthy,
+    }))
+}
+
+fn acquire_request(
+    guard: &HandleGuard,
+    vt: BatchVtable,
+    req: &PendingBatchReq,
+    sid: &mut u32,
+    hit: &mut u32,
+) -> i32 {
+    let p = &req.params;
+    let n = p.prompt.len() as u32;
+    let max = p.max_tokens.max(1) as u32;
+    // The scheduler exclusively owns the handle. All borrowed buffers live until acquire returns.
+    unsafe {
+        #[cfg(feature = "KIMI_VISION")]
+        if !req.images.is_empty() {
+            let Some(acquire) = vt.acquire_images else {
+                return -1;
+            };
+            let images = image_descriptors(&req.images);
+            return acquire(
+                guard.handle,
+                p.prompt.as_ptr(),
+                n,
+                p.seed,
+                p.temperature,
+                p.top_p,
+                max,
+                sid,
+                hit,
+                images.as_ptr(),
+                images.len() as u32,
+            );
+        }
+        (vt.seq_acquire)(
+            guard.handle,
+            p.prompt.as_ptr(),
+            n,
+            p.seed,
+            p.temperature,
+            p.top_p,
+            max,
+            sid,
+            hit,
+        )
+    }
+}
+
 fn admit_pending(
     guard: &HandleGuard,
     vtable: BatchVtable,
@@ -1338,20 +1544,7 @@ fn admit_pending(
 
         let mut seq_id: u32 = 0;
         let mut prefix_hit: u32 = 0;
-        // Safety: handle owned exclusively by worker; prompt buffer lives across the FFI call.
-        let rc = unsafe {
-            (vtable.seq_acquire)(
-                guard.handle,
-                req.params.prompt.as_ptr(),
-                req.params.prompt.len() as u32,
-                req.params.seed,
-                req.params.temperature,
-                req.params.top_p,
-                req.params.max_tokens.max(1) as u32,
-                &mut seq_id,
-                &mut prefix_hit,
-            )
-        };
+        let rc = acquire_request(guard, vtable, &req, &mut seq_id, &mut prefix_hit);
 
         // A probe that loses capacity to an incumbent waits for progress within its health deadline.
         let rc = if rc == KIMI_BATCH_ERR_KV_CAP && req.priority && !active.is_empty() {
@@ -1878,6 +2071,8 @@ enum EngineMode {
 }
 
 pub struct FastEngine {
+    #[cfg(feature = "KIMI_VISION")]
+    pub vision: Option<bool>,
     mode: EngineMode,
     healthy: Arc<AtomicBool>,
     prefix_counters: Arc<PrefixCacheCounters>,
@@ -2007,6 +2202,14 @@ impl FastEngine {
             }
         };
 
+        #[cfg(feature = "KIMI_VISION")]
+        let vision_api = if !force_single && caps.supports_batching {
+            batch_vtable.is_some_and(|vt| vt.acquire_images.is_some())
+        } else {
+            lib.single_images.is_some()
+        };
+        #[cfg(feature = "KIMI_VISION")]
+        let vision = vision_api.then_some(has_valid_caps && raw_caps.reserved[0] == 1 && p.rank == 0);
         let aligned_chunk = {
             let m = (p.max_batch_rows as usize).max(6);
             m - (m % 6)
@@ -2044,6 +2247,8 @@ impl FastEngine {
         };
 
         Ok(Self {
+            #[cfg(feature = "KIMI_VISION")]
+            vision,
             mode,
             healthy,
             prefix_counters,
@@ -2074,7 +2279,7 @@ impl FastEngine {
         params: BatchGenParams,
         cancel: Arc<AtomicBool>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
-        self.submit_batch_inner(params, cancel, false, None)
+        self.submit_batch_inner(params, cancel, false, None, #[cfg(feature = "KIMI_VISION")] Vec::new())
     }
 
     /// Like `submit_batch`, but admitted ahead of queued regular requests (at most
@@ -2091,7 +2296,15 @@ impl FastEngine {
         cancel: Arc<AtomicBool>,
         hold: SubmitHold,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
-        self.submit_batch_inner(params, cancel, true, Some(hold))
+        self.submit_batch_inner(params, cancel, true, Some(hold), #[cfg(feature = "KIMI_VISION")] Vec::new())
+    }
+
+    pub(crate) fn submit_chat(
+        &self, params: BatchGenParams, cancel: Arc<AtomicBool>,
+        #[cfg(feature = "KIMI_VISION")]
+        images: Vec<crate::vision::Image>,
+    ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
+        self.submit_batch_inner(params, cancel, false, None, #[cfg(feature = "KIMI_VISION")] images)
     }
 
     fn submit_batch_inner(
@@ -2100,12 +2313,14 @@ impl FastEngine {
         cancel: Arc<AtomicBool>,
         priority: bool,
         hold: Option<SubmitHold>,
+        #[cfg(feature = "KIMI_VISION")]
+        images: Vec<crate::vision::Image>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err("engine unhealthy after prior fatal device/RDMA error".into());
         }
         match &self.mode {
-            EngineMode::Batched(sched) => sched.submit(params, cancel, priority, hold),
+            EngineMode::Batched(sched) => sched.submit(params, cancel, priority, hold, #[cfg(feature = "KIMI_VISION")] images),
             EngineMode::SingleStream(_) => {
                 Err("batched API unavailable on single-stream libkimi_fast.so".into())
             }
@@ -2238,6 +2453,27 @@ impl FastEngine {
         forced_tokens: Option<&[u32]>,
         is_cancelled: C,
         on_spec_step: impl Fn(u64, u64),
+        on_step: F,
+    ) -> Result<(usize, bool, SpecStats), String>
+    where
+        F: FnMut(&[u32], &[TokenLogprob]) -> bool,
+        C: Fn() -> bool,
+    {
+        self.generate_chat(prompt, #[cfg(feature = "KIMI_VISION")] Vec::new(), max_tokens, stop_ids, top_logprobs, forced_tokens,
+                           is_cancelled, on_spec_step, on_step)
+    }
+
+    pub(crate) fn generate_chat<F, C>(
+        &self,
+        prompt: &[u32],
+        #[cfg(feature = "KIMI_VISION")]
+        images: Vec<crate::vision::Image>,
+        max_tokens: usize,
+        stop_ids: &[u32],
+        top_logprobs: Option<usize>,
+        forced_tokens: Option<&[u32]>,
+        is_cancelled: C,
+        on_spec_step: impl Fn(u64, u64),
         mut on_step: F,
     ) -> Result<(usize, bool, SpecStats), String>
     where
@@ -2266,27 +2502,9 @@ impl FastEngine {
         }
         eng.ensure_greedy_sampling(&self.healthy)?;
 
-        let lp_vt = match top_logprobs {
-            Some(_) => {
-                let vt = eng.lib.single_logprobs.ok_or_else(|| {
-                    "logprobs symbols unavailable in loaded libkimi_fast.so".to_string()
-                })?;
-                Some(vt)
-            }
-            None => {
-                if eng.last_single_top_logprobs != 0
-                    && let Some(vt) = eng.lib.single_logprobs
-                {
-                    // Reset only when previously non-zero so disabled requests avoid RDMA control bcast.
-                    // Safety: handle owned by locked mutex.
-                    if unsafe { (vt.set_top_logprobs)(eng.handle, 0) } == 0 {
-                        eng.last_single_top_logprobs = 0;
-                    }
-                }
-                None
-            }
-        };
-
+        #[cfg(feature = "KIMI_VISION")]
+        let _image_guard = install_single_images(&eng, &self.healthy, prompt, images)?;
+        let lp_vt = eng.single_logprobs(top_logprobs)?;
         let lp_guard = LogprobResetGuard {
             eng: &mut *eng,
             vt: lp_vt,
@@ -2794,6 +3012,8 @@ mod tests {
 
         fn mock_lib(resolve_init_v2: InitV2Resolver) -> KimiFastLib {
             KimiFastLib {
+                #[cfg(feature = "KIMI_VISION")]
+                single_images: None,
                 _dl: DlHandle(std::ptr::null_mut()),
                 init: legacy_init,
                 resolve_init_v2,
@@ -2918,6 +3138,8 @@ mod tests {
             KimiFastLib {
                 query_caps: Some(batch_caps),
                 batch: Some(BatchVtable {
+                    #[cfg(feature = "KIMI_VISION")]
+                    acquire_images: None,
                     seq_acquire,
                     batch_step,
                     batch_step_wide: None,
@@ -2954,6 +3176,8 @@ mod tests {
             let request = |max_tokens| {
                 let (tx, rx) = tokio_mpsc::channel(2);
                 (PendingBatchReq {
+                    #[cfg(feature = "KIMI_VISION")]
+                    images: Vec::new(),
                     params: BatchGenParams {
                         prompt: vec![1], max_tokens, stop_ids: vec![], seed: 0, temperature: 0.0,
                         top_p: 1.0, top_logprobs: None,
@@ -2997,6 +3221,8 @@ mod tests {
             let request = |prompt_len: usize| {
                 let (tx, rx) = tokio_mpsc::channel(2);
                 (PendingBatchReq {
+                    #[cfg(feature = "KIMI_VISION")]
+                    images: Vec::new(),
                     params: BatchGenParams {
                         prompt: vec![1; prompt_len], max_tokens: 1, stop_ids: vec![], seed: 0,
                         temperature: 0.0, top_p: 1.0, top_logprobs: None,
@@ -3111,6 +3337,8 @@ mod tests {
                 let (tx, rx) = tokio_mpsc::channel(1);
                 let cancel = Arc::new(AtomicBool::new(false));
                 inbox.push(PendingBatchReq {
+                    #[cfg(feature = "KIMI_VISION")]
+                    images: Vec::new(),
                     params: BatchGenParams {
                         prompt: vec![1; 1024],
                         max_tokens: 1,
@@ -3355,6 +3583,8 @@ mod tests {
             for seed in [11, 12, 13] {
                 let (tx, rx) = tokio_mpsc::channel(2);
                 pending.push_back(PendingBatchReq {
+                    #[cfg(feature = "KIMI_VISION")]
+                    images: Vec::new(),
                     params: BatchGenParams {
                         prompt: vec![if seed == 13 { 2 } else { 1 }; 257], max_tokens: 1, stop_ids: vec![], seed,
                         temperature: 0.0, top_p: 1.0, top_logprobs: None,

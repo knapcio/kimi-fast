@@ -65,8 +65,22 @@ typedef struct KimiFastCaps {
     uint32_t kv_precision;          // 0 = BF16 exact, 1 = FP8-MLA + BF16-DSA
     uint32_t supports_logprobs;     // 1 = exact full-vocab top-K logprobs (0..20) enabled
     uint64_t kv_pool_tokens;        // Real cluster KV pool capacity in tokens (e.g. 1M..4M BF16 / 7M FP8)
-    uint64_t reserved[3];           // Explicit padding to 64 bytes
+    uint64_t reserved[3];           // [0] = runtime image availability in a vision build
 } KimiFastCaps;
+
+#if KIMI_VISION
+// Host patch storage stays valid through acquire. Rows are contiguous FP32 [gh*gw,3,14,14].
+typedef struct KimiVisionImage {
+    const float* patches;
+    uint64_t num_floats;
+    uint32_t gh, gw;
+} KimiVisionImage;
+// Single-stream callers install images under the generation lock and clear them with count=0.
+int32_t kimi_fast_single_images(KimiFastHandle*, const uint32_t*, uint32_t, const KimiVisionImage*, uint32_t);
+int32_t kimi_fast_seq_acquire_images(KimiFastHandle*, const uint32_t*, uint32_t, uint64_t,
+                                     float, float, uint32_t, uint32_t*, uint32_t*,
+                                     const KimiVisionImage*, uint32_t);
+#endif
 
 // Per-sequence result flags in KimiBatchSeqResult::flags
 #define KIMI_BATCH_RES_PREFILLING   (1u << 0)  // Sequence executed a prefill chunk (no decode tokens yet)

@@ -40,6 +40,9 @@
 #include "../nvme_cache_v8/kimi_nvme_cache.h"
 #ifdef KIMI_HAS_PREFILL_V7
 #include "kimi_prefill_v7_bridge.h"
+#if KIMI_VISION
+#include "vision_serving.h"
+#endif
 #endif
 
 #include <algorithm>
@@ -1676,6 +1679,7 @@ struct KimiEngine {
 #endif
     kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
 #if KIMI_VISION
+    kimi::vision::ServingTower vision;
     kimi::vision::InjectDesc pending_vision_inject{};
     void set_prefill_vision_inject(const kimi::vision::InjectDesc& desc) { pending_vision_inject = desc; }
     void clear_prefill_vision_inject() { pending_vision_inject = kimi::vision::InjectDesc{}; }

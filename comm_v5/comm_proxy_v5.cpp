@@ -647,7 +647,12 @@ struct QpExchangeMsgV5 {
     uint32_t qpn[COMM_V5_RAILS][COMM_V5_MAX_RANKS];
 };
 
+// Vision exchanges the rank-zero memory reservation before the scheduler startup digest.
+#if KIMI_VISION
+static constexpr uint64_t COMM_V5_MAGIC = 0x4B494D49434D5637ull;  // "KIMICMV7"
+#else
 static constexpr uint64_t COMM_V5_MAGIC = 0x4B494D49434D5636ull;  // "KIMICMV6"
+#endif
 
 // Whether a peer's bootstrap hello describes the same transport geometry as this rank's own hello (`local`).
 // Remote write offsets are computed from the local compile-time slot geometry (COMM_V5_DECODE_SLOT_BYTES, slot,

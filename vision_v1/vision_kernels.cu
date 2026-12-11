@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 
 namespace kimi_vision {
@@ -685,6 +686,8 @@ void launch_sd2_merge_2x2(const __nv_bfloat16* x, __nv_bfloat16* out, uint32_t g
 // ----------------------------------------------------------------------------
 struct VisionEncoder::Impl {
     cublasHandle_t cublas      = nullptr;
+    static constexpr size_t gemm_bytes = 32u << 20;
+    void*          gemm_workspace = nullptr;
     void*          ws_ptr      = nullptr;
     size_t         ws_cap      = 0u;
     cudaEvent_t    done_event  = nullptr;
@@ -696,6 +699,7 @@ struct VisionEncoder::Impl {
         if (done_event) cudaEventDestroy(done_event);
         if (ws_ptr) cudaFree(ws_ptr);
         if (cublas) cublasDestroy(cublas);
+        if (gemm_workspace) cudaFree(gemm_workspace);
     }
 
     bool ensure_workspace(size_t need, cudaStream_t stream, std::string* err_out) {
@@ -734,11 +738,10 @@ VisionEncoder::~VisionEncoder() { release(); }
 bool VisionEncoder::init(const char* pack_path, cudaStream_t stream, std::string* err_out) {
     release();
     VisionWeights w{};
-    if (!load_vision_pack_cuda(pack_path, w, stream, err_out)) return false;
-    if (!init_with_weights(w, err_out)) {
-        free_vision_weights(w);
-        return false;
-    }
+    auto cleanup = [](VisionWeights* weights) { free_vision_weights(*weights); };
+    std::unique_ptr<VisionWeights, decltype(cleanup)> owner(&w, cleanup);
+    if (!load_vision_pack_cuda(pack_path, w, stream, err_out) || !init_with_weights(w, err_out)) return false;
+    owner.release();
     owns_weights_ = true;
     return true;
 }
@@ -774,6 +777,18 @@ void VisionEncoder::release() {
     owns_weights_ = false;
 }
 
+size_t VisionEncoder::workspace_bytes(VisionGrid grid) {
+    return detail::vision_ws_bytes_for(grid) + Impl::gemm_bytes;
+}
+
+bool VisionEncoder::reserve(VisionGrid grid, cudaStream_t stream, std::string* err_out) {
+    if (!impl_ || !grid.valid() || !impl_->ensure_workspace(detail::vision_ws_bytes_for(grid), stream, err_out))
+        return false;
+    if (!impl_->gemm_workspace && cudaMalloc(&impl_->gemm_workspace, Impl::gemm_bytes) != cudaSuccess)
+        return fail_msg(err_out, "cannot reserve cuBLAS workspace");
+    return true;
+}
+
 bool VisionEncoder::forward_batch(const float* d_patches_packed_f32, const VisionGrid* grids, uint32_t num_items,
                                   __nv_bfloat16* d_out_packed_bf16, cudaStream_t stream,
                                   const VisionConfig& cfg, std::string* err_out)
@@ -798,6 +813,10 @@ bool VisionEncoder::forward_batch(const float* d_patches_packed_f32, const Visio
     if (cublasSetStream(impl_->cublas, stream) != CUBLAS_STATUS_SUCCESS) {
         return fail_msg(err_out, "cublasSetStream failed");
     }
+    // cublasSetStream resets the handle's workspace to the default pool.
+    if (impl_->gemm_workspace &&
+        cublasSetWorkspace(impl_->cublas, impl_->gemm_workspace, Impl::gemm_bytes) != CUBLAS_STATUS_SUCCESS)
+        return fail_msg(err_out, "cublasSetWorkspace failed");
 
     auto mark_pending = [&]() -> bool {
         if (!impl_->done_event) return true;

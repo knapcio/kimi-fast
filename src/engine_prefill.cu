@@ -1695,7 +1695,9 @@ struct ShardedPrefillStep {
                 // sync_ctrl_status so a rank-0-only error fails unanimously without stranding peers.
                 if (prep_rc == KIMI_BATCH_OK && engine.pending_vision_inject.num_embeds > 0u) {
                     kimi::vision::ChunkInjectLayout vchk_lay{};
-                    kimi::vision::ChunkInjectPlan vchk_plan{};
+                    kimi::vision::ChunkInjectPlan local_plan{};
+                    auto* scratch = engine.pending_vision_inject.scratch;
+                    auto& vchk_plan = scratch ? *scratch : local_plan;
                     const bool is_src = !engine.rdma_enabled || (engine.cfg.rank == 0u);
                     if (!kimi::vision::plan_chunk_injection(tokens, M, start_pos,
                                                             engine.pending_vision_inject,

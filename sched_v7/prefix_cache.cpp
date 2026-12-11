@@ -1025,7 +1025,7 @@ void prefix_cache_register_completed_blocks(
     };
 
 #if KIMI_VISION
-    // Stop prefix publication at the first block containing <|kimi_image_placeholder|> (163605) so two prompts
+    // Stop prefix publication at the first block containing <|media_pad|> (163605) so two prompts
     // with identical placeholder token IDs but different image pixels can never share cached KV/KDA state.
     for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
         if (b >= seq.kv_pages.size() || size_t(b + 1u) * SCHED_PAGE_TOKENS > seq.tokens.size()) break;

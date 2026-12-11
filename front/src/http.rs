@@ -1379,32 +1379,13 @@ async fn dispatch_inner(
             "text/plain; version=0.0.4; charset=utf-8",
             state.metrics.render_prometheus(),
         ),
-        (Method::GET, "/v1/models") => json_resp(
-            StatusCode::OK,
-            json!({
-                "object": "list",
-                "data": [{
-                    "id": state.model_id,
-                    "object": "model",
-                    "created": state.created,
-                    "owned_by": "kimi-fast",
-                    "max_model_len": state.max_model_len,
-                }]
-            }),
-        ),
+        (Method::GET, "/v1/models") => json_resp(StatusCode::OK, json!({
+            "object": "list", "data": [model_description(&state)]
+        })),
         (Method::GET, p) if p.starts_with("/v1/models/") => {
             let id = &p["/v1/models/".len()..];
             if state.serves_model(id) {
-                json_resp(
-                    StatusCode::OK,
-                    json!({
-                        "id": state.model_id,
-                        "object": "model",
-                        "created": state.created,
-                        "owned_by": "kimi-fast",
-                        "max_model_len": state.max_model_len,
-                    }),
-                )
+                json_resp(StatusCode::OK, model_description(&state))
             } else {
                 err_resp(StatusCode::NOT_FOUND, format!("model not found: {id}"))
             }
@@ -1596,6 +1577,17 @@ async fn run_health_probe(
     .map_err(|e| format!("probe worker failed: {e}"))?
 }
 
+fn model_description(state: &AppState) -> Value {
+    #[allow(unused_mut)]
+    let mut model = json!({
+        "id": state.model_id, "object": "model", "created": state.created,
+        "owned_by": "kimi-fast", "max_model_len": state.max_model_len,
+    });
+    #[cfg(feature = "KIMI_VISION")]
+    if let Some(on) = state.engine.vision { model["vision"] = json!(on); }
+    model
+}
+
 async fn handle_chat(
     body: &[u8],
     state: Arc<AppState>,
@@ -1606,6 +1598,8 @@ async fn handle_chat(
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
     };
+    #[cfg(feature = "KIMI_VISION")]
+    let mut req = req;
     let req_id = state.next_id("chatcmpl");
     let log = ReqLog::new(&req_id, started);
     let stops = match validate_common(
@@ -1649,6 +1643,14 @@ async fn handle_chat(
         .or(req.chat_template_kwargs.reasoning_effort.as_deref())
         .or(req.chat_template_kwargs.thinking_effort.as_deref());
     let render_started = Instant::now();
+    #[cfg(feature = "KIMI_VISION")]
+    let images = if state.engine.vision == Some(true) && crate::vision::has_images(&req.messages) {
+        match crate::vision::prepare_request(std::mem::take(&mut req.messages)).await {
+            Ok(Ok((messages, images))) => { req.messages = messages; images }
+            Ok(Err(e)) => return rejected(&log, err_resp(StatusCode::BAD_REQUEST, e)),
+            Err(e) => return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        }
+    } else { Vec::new() };
     let (rendered, prompt_ids) = match state.tokenizer.chat_prompt(
         &req.messages,
         RenderOptions {
@@ -1665,6 +1667,10 @@ async fn handle_chat(
             return rejected(&log, err_resp(StatusCode::INTERNAL_SERVER_ERROR, e));
         }
     };
+    #[cfg(feature = "KIMI_VISION")]
+    if !images.is_empty() && !crate::vision::matches_prompt(&images, &prompt_ids) {
+        return rejected(&log, err_resp(StatusCode::BAD_REQUEST, "tokenized media spans differ from the image patch grids"));
+    }
     let prompt_len = prompt_ids.len();
     // The new turn starts at a message tag, where tokenization splits anyway, so its token
     // count is the tail of the prompt's. A first turn has no earlier answer to compare with.
@@ -1712,6 +1718,8 @@ async fn handle_chat(
                     created,
                     model_name,
                     prompt_ids,
+                    #[cfg(feature = "KIMI_VISION")]
+                    images,
                     rendered.starts_thinking,
                     max_tokens,
                     stops,
@@ -1742,6 +1750,8 @@ async fn handle_chat(
                         created,
                         model_name,
                         prompt_ids,
+                        #[cfg(feature = "KIMI_VISION")]
+                        images,
                         rendered.starts_thinking,
                         max_tokens,
                         stops,
@@ -1774,6 +1784,8 @@ async fn handle_chat(
         Ok(run_chat_sync_batched(
             &state,
             prompt_ids,
+            #[cfg(feature = "KIMI_VISION")]
+            images,
             rendered.starts_thinking,
             max_tokens,
             &stops,
@@ -1794,6 +1806,8 @@ async fn handle_chat(
             run_chat_sync(
                 &st,
                 &prompt_ids,
+                #[cfg(feature = "KIMI_VISION")]
+                images,
                 rendered.starts_thinking,
                 max_tokens,
                 &stops,
@@ -2299,6 +2313,8 @@ fn run_chat_stream(
     created: u64,
     model_name: String,
     prompt_ids: Vec<u32>,
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: Vec<String>,
@@ -2329,11 +2345,14 @@ fn run_chat_stream(
     let mut generated_local = 0usize;
     let mut sse_aborted = false;
 
-    let result = state.engine.generate_steps_with_logprobs(
+    let result = state.engine.generate_chat(
         &prompt_ids,
+        #[cfg(feature = "KIMI_VISION")]
+        images,
         max_tokens,
         state.tokenizer.stop_ids(),
         top_logprobs,
+        None,
         || tx.is_closed(),
         |d, a| state.metrics.record_spec_step(d, a),
         |step_tokens, step_lps| {
@@ -2442,6 +2461,8 @@ async fn run_chat_stream_batched(
     created: u64,
     model_name: String,
     prompt_ids: Vec<u32>,
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: Vec<String>,
@@ -2470,7 +2491,7 @@ async fn run_chat_stream_batched(
 
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelGuard::new(cancel.clone(), state.clone());
-    let mut rx = match state.engine.submit_batch(
+    let mut rx = match state.engine.submit_chat(
         BatchGenParams {
             prompt: prompt_ids,
             max_tokens,
@@ -2481,6 +2502,8 @@ async fn run_chat_stream_batched(
             top_logprobs,
         },
         cancel.clone(),
+        #[cfg(feature = "KIMI_VISION")]
+        images,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -2647,6 +2670,8 @@ async fn run_chat_stream_batched(
 async fn run_chat_sync_batched(
     state: &AppState,
     prompt_ids: Vec<u32>,
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: &[String],
@@ -2658,7 +2683,7 @@ async fn run_chat_sync_batched(
     log: &ReqLog,
 ) -> Result<ChatResult, String> {
     state.metrics.record_prompt_tokens(prompt_ids.len() as u64);
-    let mut rx = state.engine.submit_batch(
+    let mut rx = state.engine.submit_chat(
         BatchGenParams {
             prompt: prompt_ids,
             max_tokens,
@@ -2669,6 +2694,8 @@ async fn run_chat_sync_batched(
             top_logprobs,
         },
         cancel.clone(),
+        #[cfg(feature = "KIMI_VISION")]
+        images,
     )?;
 
     collect_batch_chat_events(
@@ -2796,6 +2823,8 @@ async fn collect_batch_chat_events(
 fn run_chat_sync(
     state: &AppState,
     prompt_ids: &[u32],
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     starts_thinking: bool,
     max_tokens: usize,
     stops: &[String],
@@ -2820,8 +2849,10 @@ fn run_chat_sync(
 
     let is_forced = forced_tokens.is_some();
     state.metrics.record_prompt_tokens(prompt_ids.len() as u64);
-    let (_engine_gen, hit_stop, stats) = state.engine.generate_steps_with_logprobs_forced(
+    let (_engine_gen, hit_stop, stats) = state.engine.generate_chat(
         prompt_ids,
+        #[cfg(feature = "KIMI_VISION")]
+        images,
         max_tokens,
         state.tokenizer.stop_ids(),
         top_logprobs,

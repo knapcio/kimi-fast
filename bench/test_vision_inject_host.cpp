@@ -1,5 +1,11 @@
 // bench/test_vision_inject_host.cpp — Host unit test for KIMI_VISION chunk injection planner.
 #include "../include/kimi_vision_inject.h"
+#include "../src/vision_memory.h"
+
+static_assert(kimi::vision::fit_reservation(5, 116, 121, 106, 5, true) == 5);
+static_assert(kimi::vision::fit_reservation(6, 116, 121, 106, 5, true) == 0);
+static_assert(kimi::vision::fit_reservation(5, 116, 121, 106, 5, false) == 0);
+static_assert(kimi::vision::fit_reservation(5, 116, 111, 106, 5, false) == 5);
 
 #include <cstdint>
 #include <cstdio>
@@ -125,6 +131,15 @@ void test_three_layouts_exact_partition() {
 void test_multichunk_and_validation() {
     constexpr uint32_t kPh = kimi::vision::kPlaceholderTokenId;
     int dummy_embed = 0;
+#if KIMI_VISION
+    const uint32_t prompt[] = {7, kPh, 9, kPh};
+    uint32_t positions[] = {0, 0, UINT32_MAX};
+    CHECK(kimi::vision::collect_positions(prompt, 4, positions, 2), "ordered media positions");
+    CHECK(positions[0] == 1 && positions[1] == 3, "absolute positions");
+    CHECK(!kimi::vision::collect_positions(prompt, 4, positions, 1), "excess media tokens");
+    CHECK(!kimi::vision::collect_positions(prompt, 4, positions, 3), "missing media token");
+    CHECK(positions[2] == UINT32_MAX, "position canary overwritten");
+#endif
 
     // Prompt of 6000 tokens split at 3820: image spans [3700..3999] across chunk boundary, text-only chunk [4500..5999]
     std::vector<uint32_t> full_toks(6000u, 7u);

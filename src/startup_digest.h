@@ -266,8 +266,8 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
-// Vision embedding injection before layer 0 in prefill_v7 (text-only prompts stay bit-identical -> not in fingerprint).
-constexpr uint32_t kStartupSwitchVision              = 1u << 18;
+// Image request control protocol. Bit 18 identified the injection-only protocol. Cached text state is identical.
+constexpr uint32_t kStartupSwitchVision              = 1u << 19;
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
                                                        kStartupSwitchNearTailCkpt;

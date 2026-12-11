@@ -451,3 +451,45 @@ fn incremental_tokenize_realmark_replay() {
         );
     }
 }
+
+#[cfg(feature = "KIMI_VISION")]
+#[test]
+fn mixed_content_ids_match_reference_segments() {
+    use crate::chat::{ContentPart, MessageContent};
+    let mut msg = ChatMessage::text("user", "");
+    msg.content = Some(MessageContent::Parts(vec![
+        ContentPart::Text { text: "th".into() },
+        ContentPart::Text { text: "e".into() },
+        ContentPart::PreparedImage {
+            width: 28,
+            height: 28,
+            tokens: 1,
+        },
+    ]));
+    // build_chat_segments, encoded segment by segment with this fixture's BPE vocabulary.
+    let expected = [
+        260, 109, 101, 115, 115, 97, 103, 101, 32, 114, 111, 108, 101, 61, 34, 117, 115, 101, 114,
+        34, 262, 256, 101, 60, 124, 109, 101, 100, 105, 97, 95, 98, 101, 103, 105, 110, 124, 62,
+        105, 109, 97, 103, 101, 32, 50, 56, 120, 50, 56, 60, 124, 109, 101, 100, 105, 97, 95, 99,
+        111, 110, 116, 101, 110, 116, 124, 62, 60, 124, 109, 101, 100, 105, 97, 95, 112, 97, 100,
+        124, 62, 60, 124, 109, 101, 100, 105, 97, 95, 101, 110, 100, 124, 62, 261, 109, 101, 115,
+        115, 97, 103, 101, 262, 263, 260, 109, 101, 115, 115, 97, 103, 101, 32, 114, 111, 108, 101,
+        61, 34, 97, 115, 115, 105, 115, 116, 97, 110, 116, 34, 262, 260, 114, 101, 115, 112, 111,
+        110, 115, 101, 262,
+    ];
+    for mode in [IncrementalTokenize::Off, IncrementalTokenize::Check] {
+        let tokenizer = tokenizer(bpe_fixture(), mode);
+        for _ in 0..2 {
+            let (_, ids) = tokenizer
+                .chat_prompt(
+                    std::slice::from_ref(&msg),
+                    RenderOptions {
+                        think: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(ids, expected);
+        }
+    }
+}

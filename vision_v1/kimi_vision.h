@@ -1,5 +1,5 @@
 // vision_v1/kimi_vision.h — Standalone Kimi-K3.1-Pro Vision Tower (MoonViT-3D) + patchmergerv2 Projector
-// Self-contained module (zero engine/front wiring). Runs on one rank in BF16 with FP32 norm/RoPE/softmax/GELU.
+// Runs on one rank in BF16 with FP32 norm/RoPE/softmax/GELU.
 #pragma once
 
 #include <cstddef>
@@ -29,7 +29,7 @@ struct VisionConfig {
     static constexpr uint32_t kMergeDim        = 4u * kHidden;  // 4096
     static constexpr uint32_t kTextHidden      = 7168u;
     static constexpr uint32_t kExpectedTensors = 168u;
-    static constexpr uint32_t kPlaceholderId   = 163605u;  // <|kimi_image_placeholder|>
+    static constexpr uint32_t kPlaceholderId   = 163605u;  // <|media_pad|>
 
     // Default RMSNorm eps: 2^-23 = std::numeric_limits<float>::epsilon(), matching PyTorch 2.15
     // torch.nn.RMSNorm(1024, eps=None) on BF16/FP32 inputs (compute dtype is FP32).
@@ -106,6 +106,8 @@ public:
     // Attach externally-owned weights (e.g. synthetic unit tests). Does not free `w` on destruction.
     bool init_with_weights(const VisionWeights& w, std::string* err_out = nullptr);
     void release();
+    static size_t workspace_bytes(VisionGrid grid);
+    bool reserve(VisionGrid grid, cudaStream_t stream, std::string* err_out);
 
     const VisionWeights& weights() const { return weights_; }
 

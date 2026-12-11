@@ -12,6 +12,8 @@ LINKARCH  := -gencode arch=$(ARCH),code=$(CODE)
 CXXFLAGS  := -O3 -std=c++17 -Iinclude -Idspark_tree -Ispec_boost_v7 -Ikernels_v5 -Ictx_v6 -Icomm_v5 -Isched_v7 -Invme_cache_v8 -Ipack_v6 -I$(CUDA_INC) -fPIC -Wall -Wextra
 LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 
+# -DKIMI_VISION=1 enables image requests with prefill_v7 and an optional vision.kimi beside rank0.kimi.
+# Build the front with --features KIMI_VISION and libpng-dev (libpng-config). Both defaults are text-only.
 # Extra compiler flags for every libkimi_fast object and test binary, e.g. the --turbo weight profile A/B.
 # Since v1.5.1 the switches of KIMI_DEFAULT_ON_SWITCHES (kimi_switches.mk) default to 1 in their own headers, so a
 # plain `make` builds the measured release configuration (v1.5.2 adds KIMI_L2_PF_WIDE, KIMI_WIDE_DECODE_FAST,
@@ -411,6 +413,14 @@ PREFILL_V7_LIB := prefill_v7/build/libkimi_prefill_v7.a
 ALL_LIBS       += $(PREFILL_V7_LIB)
 endif
 
+ifeq ($(call kimi_switch_on,KIMI_VISION),1)
+ifeq ($(KIMI_PREFILL_V7),0)
+$(error KIMI_VISION requires KIMI_PREFILL_V7)
+endif
+ALL_LIBS += vision_v1/libkimi_vision.a
+LDFLAGS += -lcublas
+endif
+
 LIB_OBJS   := $(CU_SRCS:.cu=.o) $(CPP_SRCS:.cpp=.o)
 
 .PHONY: all clean bench dspark_lib test test-unit test-unit-build test-host test-host-horizon-variant check gate \
@@ -430,6 +440,12 @@ CHECK_FLAGS        ?=
 SPEEDBENCH_DIR     ?= ../speedbench
 
 all: build/libkimi_fast.so build/kimi_pack_compact build/bench_layer1 build/test_gumbel_golden build/test_kda_ares_parity build/test_turbo_nvfp4
+
+ifeq ($(call kimi_switch_on,KIMI_VISION),1)
+vision_v1/libkimi_vision.a: FORCE
+	$(MAKE) -C vision_v1 CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CXX="$(CXX)" ARCH="$(ARCH)" CODE="$(CODE)" $(SUB_EXTRA) lib
+$(CU_SRCS:.cu=.o): src/vision_serving.h src/vision_memory.h vision_v1/kimi_vision.h
+endif
 
 build:
 	mkdir -p build
@@ -875,7 +891,7 @@ build/host/test_router_rows: comm_v5/test_router_rows_host.cpp comm_v5/router_ro
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_SKIP_PLACEHOLDER_ROWS=1 $(EXTRA_CXXFLAGS) $< -o $@
 
-build/host/test_vision_inject: bench/test_vision_inject_host.cpp include/kimi_vision_inject.h | build
+build/host/test_vision_inject: bench/test_vision_inject_host.cpp include/kimi_vision_inject.h src/vision_memory.h | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_VISION=1 $(EXTRA_CXXFLAGS) $< -o $@
 
@@ -965,3 +981,6 @@ clean:
 	$(MAKE) -C sched_v7 clean
 	$(MAKE) -C nvme_cache_v8 clean
 	$(MAKE) -C prefill_v7 clean
+ifeq ($(call kimi_switch_on,KIMI_VISION),1)
+	$(MAKE) -C vision_v1 clean
+endif

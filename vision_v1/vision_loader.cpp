@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -284,34 +285,36 @@ bool load_vision_pack_cuda(const char* pack_path, VisionWeights& out, cudaStream
     if (err != cudaSuccess) {
         return fail(err_out, std::string("cudaMalloc SEC_VISION failed: ") + cudaGetErrorString(err));
     }
+    std::unique_ptr<void, decltype(&cudaFree)> slab(d_mem, cudaFree);
     err = cudaMemcpyAsync(d_mem, parsed.payload.data(), parsed.payload.size(), cudaMemcpyHostToDevice, stream);
     if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
     if (err != cudaSuccess) {
-        cudaFree(d_mem);
         return fail(err_out, std::string("cudaMemcpy SEC_VISION failed: ") + cudaGetErrorString(err));
     }
 
     auto ptr = [&](const std::string& name) -> const __nv_bfloat16* {
         return reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(d_mem) + parsed.offsets.at(name));
     };
-    out.d_slab      = d_mem;
-    out.slab_bytes  = parsed.payload.size();
-    out.section_xxh = parsed.sec.xxh64;
-    out.patch_proj  = ptr("vision_tower.patch_embed.proj.weight");
-    out.pos_emb     = ptr("vision_tower.patch_embed.pos_emb.weight");
+    VisionWeights weights{};
+    weights.slab_bytes  = parsed.payload.size();
+    weights.section_xxh = parsed.sec.xxh64;
+    weights.patch_proj  = ptr("vision_tower.patch_embed.proj.weight");
+    weights.pos_emb     = ptr("vision_tower.patch_embed.pos_emb.weight");
     for (uint32_t i = 0u; i < VisionConfig::kNumLayers; i++) {
         const std::string b = "vision_tower.encoder.blocks." + std::to_string(i) + ".";
-        out.blocks[i].norm0 = ptr(b + "norm0.weight");
-        out.blocks[i].norm1 = ptr(b + "norm1.weight");
-        out.blocks[i].wqkv  = ptr(b + "wqkv.weight");
-        out.blocks[i].wo    = ptr(b + "wo.weight");
-        out.blocks[i].fc0   = ptr(b + "mlp.fc0.weight");
-        out.blocks[i].fc1   = ptr(b + "mlp.fc1.weight");
+        weights.blocks[i].norm0 = ptr(b + "norm0.weight");
+        weights.blocks[i].norm1 = ptr(b + "norm1.weight");
+        weights.blocks[i].wqkv  = ptr(b + "wqkv.weight");
+        weights.blocks[i].wo    = ptr(b + "wo.weight");
+        weights.blocks[i].fc0   = ptr(b + "mlp.fc0.weight");
+        weights.blocks[i].fc1   = ptr(b + "mlp.fc1.weight");
     }
-    out.final_norm = ptr("vision_tower.encoder.final_layernorm.weight");
-    out.proj0      = ptr("mm_projector.proj.0.weight");
-    out.proj2      = ptr("mm_projector.proj.2.weight");
-    out.post_norm  = ptr("mm_projector.post_norm.weight");
+    weights.final_norm = ptr("vision_tower.encoder.final_layernorm.weight");
+    weights.proj0      = ptr("mm_projector.proj.0.weight");
+    weights.proj2      = ptr("mm_projector.proj.2.weight");
+    weights.post_norm  = ptr("mm_projector.post_norm.weight");
+    weights.d_slab = slab.release();
+    out = weights;
     return true;
 }
 

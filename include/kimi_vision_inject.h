@@ -13,18 +13,35 @@ static_assert(KIMI_VISION == 0 || KIMI_VISION == 1, "KIMI_VISION must be 0 or 1"
 
 namespace kimi::vision {
 
-// Upstream moonshotai/Kimi-K3.1-Pro config.json: media_placeholder_token_id = 163605 (<|kimi_image_placeholder|>).
+// Upstream moonshotai/Kimi-K3.1-Pro config.json: media_placeholder_token_id = 163605 (<|media_pad|>).
 constexpr uint32_t kPlaceholderTokenId = 163605u;
+
+#if KIMI_VISION
+// Collect the absolute prompt positions into a caller-owned array of exactly rows entries.
+inline bool collect_positions(const uint32_t* tokens, uint32_t n, uint32_t* positions, uint32_t rows) {
+    uint32_t j = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (tokens[i] != kPlaceholderTokenId) continue;
+        if (j == rows) return false;
+        positions[j++] = i;
+    }
+    return j == rows;
+}
+#endif
 
 // Passed into PrefillV7RunArgs (and set on KimiEngine before prefill) when KIMI_VISION=1.
 // `d_embeds_r0` lives on rank 0 ([num_embeds, 7168] BF16); it may be nullptr on ranks 1..5 in TP6 RDMA mode.
 // `h_positions` (length `num_embeds`, strictly ascending absolute prompt token positions) is identical on all ranks.
 // If `h_positions == nullptr` and `start_pos == 0`, positions are derived by scanning `h_tokens[j] == placeholder_id`.
+struct ChunkInjectPlan;
 struct InjectDesc {
     const void*     d_embeds_r0    = nullptr;  // const __nv_bfloat16* on rank 0 ([num_embeds, 7168])
     const uint32_t* h_positions    = nullptr;  // [num_embeds] strictly ascending absolute prompt positions (nullable)
     uint32_t        num_embeds     = 0u;
     uint32_t        placeholder_id = kPlaceholderTokenId;
+#if KIMI_VISION
+    ChunkInjectPlan* scratch = nullptr;  // reserved for this sequence on each rank
+#endif
 };
 
 struct ChunkInjectLayout {
