@@ -4,7 +4,7 @@ This repository is independently implemented in C++17, CUDA (`sm_121a`), `libibv
 
 ### Models, Formats & Reference Baselines
 
-- **Moonshot AI** ([huggingface.co/moonshotai](https://huggingface.co/moonshotai)) — Creators of **Kimi-K3.1-Pro (2.8T)**, Kimi Delta Attention (KDA), Attention Residuals (`AttnRes`), the XTML chat/thinking format, and the open Kimi architecture & tokenizer.
+- **Moonshot AI** ([huggingface.co/moonshotai](https://huggingface.co/moonshotai)) — Creators of **Kimi-K3.1-Pro (2.8T)**, Kimi Delta Attention (KDA), Attention Residuals (`AttnRes`), the XTML chat/thinking format, the open Kimi architecture & tokenizer, and the vision encoder and projector weights that `scripts/fetch_and_pack_vision.py` packs into `vision.kimi` (downloaded by the user, not distributed here).
 - **DeepSeek AI** — Creators of **DeepSeek-V3.2 Sparse Attention (DSA)**, NoPE Multi-Head Latent Attention (MLA), and FlashMLA algorithmic foundations (`prefill_v7/flash_mla_unabsorbed_v7.cu`, `ctx_v6/dsa_indexer.cu`).
 - **Kindling AI & Tessera** ([github.com/kindlingai/tessera](https://github.com/kindlingai/tessera)) — Creators of the **`exlr8-k1p5` Trellis 1.5-bit MoE quantization format** and the published [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) checkpoint (`~564 GiB`). Tessera's 6× DGX Spark implementation served as the architectural reference, numerical parity & serving baseline (`Wave 7a`), and inspiration for cluster-level and speculative-decoding ideas explored here (direct `HOST_NUMA` VMM streaming, dual-rail ConnectX-7 RDMA proxying, incremental `AttnRes` bank, Top-256 Markov `SpecTree`, side-stream incremental DSpark tap `w_fc` overlap from [`kindlingai/tessera` PR #2367](https://github.com/kindlingai/tessera/pull/2367) by Matt `mmastrac`, and concave-MoE `k_i` budget allocation in batched speculation). All `kimi-fast` code is written from scratch with zero runtime or build dependency on Tessera.
 - **Chuck 208 (`@CK2084` / `adapt-ai-systems`)** — Reference baseline comparisons and Trellis / `exlr8` ecosystem contributions in [`kindlingai/tessera`](https://github.com/kindlingai/tessera).
@@ -29,12 +29,16 @@ This repository is independently implemented in C++17, CUDA (`sm_121a`), `libibv
   the fused decode kernels of `v1.5.2` (`KIMI_STATIC_ROW_FUSE`), and the `--turbo` tensor-core
   MLA attention (`KIMI_TURBO_MLA_TC`, `include/kimi_mla_tc.cuh`), tensor-core DSA scoring (`KIMI_TURBO_DSA_TC`) and FP16
   prefill KDA (`KIMI_TURBO_KDA_FP16`, `prefill_v7/kda_wy_fp16.cuh`) kernels; Neon's independent fit of the
-  short-prompt estimator prior agreed with the shipped constants.
+  short-prompt estimator prior agreed with the shipped constants. In `v1.6.0`: the vision tower kernels
+  (`vision_v1/`) and the embedding-injection primitive that puts image rows into the prompt
+  (`include/kimi_vision_inject.h`), the compact two-tier MLA mirror (`KIMI_MLA_MIRROR_COMPACT`), the original idea of
+  pruning experts on `--turbo` draft rows (`KIMI_TURBO_DECODE_DYNK`), and the diagnosis of the prefill DSA thresholds
+  (`KIMI_PREFILL_DSA_THRESH`).
 
 ### Benchmarking, Platform & Ecosystem
 
 - **[`knapcio/speedbench`](https://github.com/knapcio/speedbench)** (by **`knapcio`**) — Paired A/B OpenAI-compatible inference benchmark & quality guard harness (`quick`, `full`, `load`, `longctx`, `--metrics`, `--quality-guard`) used for all end-to-end verification.
 - **NVIDIA** — DGX Spark (Blackwell GB10 `sm_121a`) unified-memory platform, CUDA Toolkit (`mma.sync.m16n8k32`), and ConnectX-7 RoCE / IB-Verbs networking stack ([docs.nvidia.com/dgx/dgx-spark](https://docs.nvidia.com/dgx/dgx-spark/)).
 - **Linux `rdma-core` (`libibverbs`) & Rust ecosystem** — `tokio`, `hyper` 1.x, `serde`, `serde_json`, `bytes`, `futures-util`, and Hugging Face `tokenizers` powering `front/kimi-serve`.
-
-- **Sean Barrett and stb contributors** — The vision frontend vendors stb_image v2.30 under the MIT license. The JPEG-only build includes local changes for strict scan validation and Pillow-compatible scalar rounding. [Upstream source](https://github.com/nothings/stb/blob/f0569113c93ad095470c54bf34a17b36646bbbb5/stb_image.h)
+- **libpng** — PNG decoding for image input in `kimi-serve` (linked at run time, not vendored).
+- **Sean Barrett and stb contributors** ([`nothings/stb`](https://github.com/nothings/stb/blob/f0569113c93ad095470c54bf34a17b36646bbbb5/stb_image.h)) — `front/jpeg/vendor/stb_image.h` is stb_image `v2.30`, vendored under the MIT License (reproduced at the end of the file; see [NOTICE](NOTICE)) for JPEG decoding in image input. The JPEG-only build includes local changes for strict scan validation and Pillow-compatible scalar rounding.

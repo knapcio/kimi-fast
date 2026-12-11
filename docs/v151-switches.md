@@ -22,14 +22,13 @@ configuration, for A/B runs).
   `KIMI_PREFILL_KDA_L2` and `KIMI_STATIC_ROW_FUSE` (fused-kernel chains `2` and `3`).
 - New in `v1.6.0`: the serving switches `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and
   `KIMI_COALESCE_COLD_PREFIX` (prefix-cache fixes, decision-policy bits 26..28 below); `KIMI_PREFILL_DSA_THRESH`
-  (exact DSA selector cutoffs 8,192 / 32,768 / 32,768: cold prefill +2.2–4.3% on 14K–58K prompts with identical
-  outputs); `KIMI_MLA_MIRROR_COMPACT` (two-tier mirror to 32,768 tokens: step −3.7 ms at 32K context, equal at
-  64K/128K, identical outputs, boot memory 130–160 MiB better than the plain 32K window; measured before its last two
-  review-fix rounds); `KIMI_VISION` (image input built in, front cargo feature `KIMI_VISION` likewise default on;
+  (exact DSA selector cutoffs 8,192 / 32,768 / 32,768: cold prefill +2.0–4.2% on 14K–58K prompts with identical
+  outputs); `KIMI_MLA_MIRROR_COMPACT` (two-tier mirror to 32,768 tokens: step at 32K context 85.2 → 81.8 ms, equal at
+  64K/128K, identical outputs, 270 MiB reserved per rank at boot instead of 432 MiB); `KIMI_VISION` (image input built in, front cargo feature `KIMI_VISION` likewise default on;
   images are served only when `vision.kimi` lies next to the rank-0 pack and the memory plan fits, so without the pack
   the engine stays text-only; text-path device code unchanged, see below); and for `--turbo` only
-  `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (fixed 75 %: turbo quick 46.35 tok/s against 44.29 with
-  them off, RealMark 979.6 against 972.9, quality set 30/30; the adaptive level that replaced it: RealMark 993.5
+  `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (fixed 75 %: RealMark 979.6 against 972.9 with
+  them off, quality set 30/30; the adaptive level that replaced it: RealMark 993.5
   against 978.7 for fixed 75 %, see below). Without `--turbo` the two turbo switches leave the decode path and outputs
   unchanged.
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304` to
@@ -203,8 +202,8 @@ mass (`work/a151-n16-dynk-adaptive`, default since `v1.6.0`). Each sequence star
 speculative commit its EMA takes in the number of accepted draft tokens, excluding the bonus: eight-step half-life,
 breakpoints 1.45, 1.80, 2.18, 2.57 and 2.95 with ±0.08 hysteresis select levels 85, 80, 75, 70, 65 and 60 %. Root
 children use the sequence level; deeper descendants use one level harder, capped at 60 %. Each batched tree uses its
-own level; wide copy chains share a level across 16-row tiles. Cluster, `--turbo`: RealMark 993.5 points, 42.2 tok/s,
-460.2 s against 978.7 / 41.5 / 468.8 for fixed 75 % (quality set 30/30 both). `-DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=2`
+own level; wide copy chains share a level across 16-row tiles. Cluster, `--turbo`: RealMark 993.5 points in
+460.2 s against 978.7 / 468.8 s for fixed 75 % (quality set 30/30 both). `-DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=2`
 (or the legacy `-DKIMI_TURBO_DECODE_DYNK_PCT=75`) fixes 75 % at every depth. Under `--turbo` the ranks exchange the
 tuning record (start level and EMA, scale, weight, hysteresis, level table, breakpoints) after the digest, since
 `switch_flags` has no room for it. Rank 0 logs cumulative committed sequence-steps per base level at boot, release and

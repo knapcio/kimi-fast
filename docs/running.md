@@ -30,7 +30,7 @@ environment in sections 12 to 14 and use the commands in [section 5](#5-check-an
 | **Hardware** | 6× NVIDIA DGX Spark (Blackwell GB10 `sm_121a`, 128 GB unified LPDDR5x per node) |
 | **Network** | A dedicated, isolated dual-rail 200G ConnectX-7 RoCE fabric (e.g. MikroTik CRS812), plus a separate LAN or Tailscale for management. See [section 13](#13-network-fabric) |
 | **Disk** | ~620 GB free per node for the weights (`605.1 GB` model + `4.96 GB` DSpark drafter). Add up to ~100 GB per node for the packed weights (`99 GB` for rank 3) |
-| **Software** | CUDA Toolkit 13.0 or newer (`nvcc` supporting `sm_121a`), `g++` (C++17), `libibverbs-dev` |
+| **Software** | CUDA Toolkit 13.0 or newer (`nvcc` supporting `sm_121a`, cuBLAS), `g++` (C++17), `libibverbs-dev`, `libpng-dev` (image input; `kimi-serve` loads libpng at run time) |
 | **Build node only** | Rust `>= 1.88` (`cargo`; pinned via `rust-version = "1.88"` in `front/Cargo.toml`) |
 
 You build on one node and copy `build/libkimi_fast.so` and `front/target/release/kimi-serve` to the other five.
@@ -42,7 +42,7 @@ On every node. DGX OS ships CUDA under `/usr/local/cuda`, but `nvcc` is not on `
 ```bash
 sudo apt-get update
 sudo apt-get install -y build-essential git curl python3-venv \
-  libibverbs-dev rdma-core ibverbs-utils perftest
+  libibverbs-dev rdma-core ibverbs-utils perftest libpng-dev
 export PATH=/usr/local/cuda/bin:$PATH   # add to ~/.bashrc
 nvcc --version                         # release 13.0 or newer
 ```
@@ -264,7 +264,7 @@ Build on one ARM64 DGX Spark. Set `CUDA_HOME=/path/to/cuda` if your CUDA Toolkit
 ```bash
 git clone https://github.com/knapcio/kimi-fast.git ~/kimi-fast-src
 cd ~/kimi-fast-src
-git checkout v1.5.2
+git checkout v1.6.0
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 
 # Core CUDA/C++ engine (build/libkimi_fast.so); a plain make builds the measured configuration
@@ -301,7 +301,8 @@ done
 - All 6 ranks must use the same build.
 
 Since `v1.6.0` the three serving switches default to `1`. In `v1.5.2` they were opt-in because of the review
-findings below, which the `v1.6.0` prefix-cache fixes address.
+findings below; five further review rounds fixed them for `v1.6.0`. With them on, the `28`-request follow-up workload
+completed `28/28` and the burst test passed ([benchmarks.md](benchmarks.md#v160-results)).
 
 | Switch | What it does | `v1.5.2` review finding |
 |---|---|---|
@@ -311,6 +312,15 @@ findings below, which the `v1.6.0` prefix-cache fixes address.
 
 Their decision-policy bits: [v151-switches.md](v151-switches.md#decision-policy-sched_v7sched_policy_versionh).
 
+The other switches that `v1.6.0` turns on by default:
+
+| Switch | What it does | Where |
+|---|---|---|
+| `KIMI_PREFILL_DSA_THRESH` | Sharded prefill selects DSA keys in two stages from `8,192` tokens (was `16,384`) and prunes pages by score bounds only above `32,768` keys (was `8,192`). The selection is exact either way; cold prefill is `2.0–4.2%` faster at `14K–58K` tokens | [internals.md](internals.md#prefill-dsa-thresholds) |
+| `KIMI_MLA_MIRROR_COMPACT` | Two-tier local MLA mirror up to `32,768` tokens | [section 8](#8-memory-rules-on-gb10) |
+| `KIMI_VISION` | Image input, active only with `vision.kimi` | [section 8](#image-input) |
+| `KIMI_TURBO_DECODE_DYNK`, `KIMI_TURBO_EDV_SPECIAL_GUARD` | `--turbo` only: adaptive expert pruning on draft rows, full experts at control tokens | [section 6](#--turbo) |
+
 ### Helper scripts
 
 `scripts/cluster_6x.sh` and `scripts/probe_steady_state.py` are part of the tag and do not depend on the engine
@@ -318,8 +328,8 @@ build. The commands in this guide run them from a checkout at `~/kimi-fast-tools
 `cluster_6x.sh` from and on rank 0's node:
 
 ```bash
-git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.5.2                    # next to the build checkout
-git clone --branch v1.5.2 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
+git -C ~/kimi-fast-src worktree add ~/kimi-fast-tools v1.6.0                    # next to the build checkout
+git clone --branch v1.6.0 https://github.com/knapcio/kimi-fast.git ~/kimi-fast-tools  # anywhere else
 ```
 
 ---
@@ -422,7 +432,7 @@ Ranks 1 to 5 are followers and bind **no HTTP port**. Rank 0 serves the HTTP/SSE
 PEERS="192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500"
 VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
 
-# Recommended v1.5.2 launch profile
+# Recommended v1.6.0 launch profile
 RANK=0
 ./front/target/release/kimi-serve \
   --model ~/models/Kimi-K3.1-Pro-exlr8-k1p5 \
@@ -448,26 +458,42 @@ RANK=0
 - **Bigger pool (opt-in):** use `--kv-cache-tokens 2621440` on all 6 ranks for a 2.5M-token pool. A request is still
   capped at 1M.
 
-### Upgrading to `v1.5.2`
+### Upgrading to `v1.6.0`
 
 Upgrade all 6 ranks together. At startup every rank compares its startup digest (the build and launch settings
-that all ranks must share) with rank 0's and refuses to serve on any difference. Default `v1.5.1` and `v1.5.2` builds
+that all ranks must share) with rank 0's and refuses to serve on any difference. Default `v1.5.2` and `v1.6.0` builds
 differ, so a mixed cluster does not start. The rejecting rank logs
-`Startup config digest MISMATCH vs rank 0, differing fields:` followed by one line per field.
+`Startup config digest MISMATCH vs rank 0, differing fields:` followed by one line per field. A `v1.6.0` build with
+image input also uses a new transport hello, so it fails even earlier against an older rank.
 
 1. Stop all 6 ranks.
-2. Put the same `v1.5.2` `libkimi_fast.so` and `kimi-serve` on every node.
-3. Optional, recommended: download the k1p5-tuned drafter and re-pack with it
-   ([section 2](#choose-the-drafter)). Existing `pack_v6` files keep working without repacking.
-4. Start them together.
+2. Install `libpng-dev` on the build node and make sure libpng is present on every node (section 1).
+3. Put the same `v1.6.0` `libkimi_fast.so` and `kimi-serve` on every node.
+4. Optional: build `vision.kimi` and put it next to rank 0's pack for image input ([section 8](#image-input)).
+   Existing `pack_v6` files keep working without repacking.
+5. Start them together.
 
 These changes can affect an existing setup:
+
+- **NVMe prompt cache:** both modes have new cache keys (the partial-tip cache in default mode; the expert-pruning
+  policy and the special-token guard in `--turbo`). After the upgrade the disk cache starts cold; `v1.5.2` entries
+  are not read ([section 7](#7-optional-nvme-prompt-cache)).
+- **Memory:** the local MLA mirror reserves `270 MiB` per rank at boot instead of `432 MiB`, and allocates up to
+  `864 MiB` more on demand above `16,384` tokens. With `vision.kimi`, rank 0 holds `853 MiB` of image-tower weights
+  plus up to about `450 MiB` of working buffers while images are served; we measured `4,786 MiB` free on rank 0
+  after boot ([section 8](#8-memory-rules-on-gb10)).
+- **Serving:** the partial-tip cache, replicated head-page reclaim and cold-prefix coalescing are on
+  ([section 3](#release-build-settings)). A follow-up turn can now hit the cache inside a partly filled page.
+- **`--turbo`:** draft rows prune experts adaptively, and the library needs the tokenizer's control-token IDs at init
+  (`kimi-serve` passes them).
+
+From `v1.5.1` (these came with `v1.5.2`):
 
 - **NVMe prompt cache:** the default build has a new cache key, because the wide verify kernels are now part of it.
   After an upgrade from a default `v1.5.0` or `v1.5.1` build the disk cache starts cold; the old entries are not read
   ([section 7](#7-optional-nvme-prompt-cache)).
-- **Memory:** no new reservations. The local MLA mirror now covers contexts from `2,304` tokens and still reserves
-  `432 MiB` per rank ([section 8](#8-memory-rules-on-gb10)).
+- **Memory:** no new reservations. The local MLA mirror covered contexts from `2,304` tokens and still reserved
+  `432 MiB` per rank.
 - **Outputs:** default mode stays lossless, but `T=0` outputs can differ from `v1.5.1` where a one-stream verify step
   has more than `16` rows: `27` of `30` `speedbench quick` outputs were identical.
 
@@ -594,13 +620,14 @@ The release results and method are in [benchmarks.md](benchmarks.md). The archiv
 |---|---|---|
 | Output contract | lossless: `0`-ULP vs MXFP8, `KL = 0` | lossy dense weights, BF16-wire `c_ms`, lossy `C=1` draft rows |
 | Dense decode weights | Z2B-MXFP8 (`490` tensors, lossless; up to `1968 MiB` in GB10 display carve-out) | profile `2`: `W4A8` KDA `qkvg` (`69`), `W6A8` other `400` + `lm_head` |
-| MoE in `C=1` tree verify | full top-16 per row | Foveated-EDV, `<= 36` unique experts per layer, row 0 exact |
+| MoE in `C=1` tree verify | full top-16 per row | Foveated-EDV, `<= 36` unique experts per layer, row 0 exact; each draft row then keeps the experts holding an adaptive `85–60%` share of its router weight; rows at control tokens keep all `16` |
 | DSpark drafter | draft-only `W6A8` layers + compact `w_fc` head + per-sequence Top-2 margin IRLS | same + EDV-aware verify horizon |
 | Prefix caches | every request publishes | requests that commit a filtered draft row stop publishing |
 | Attention in prefill and decode | exact kernels | MLA on BF16 tensor cores; DSA scoring on tensor cores up to `65,536` local keys per rank |
-| `speedbench quick` (6× Spark, `v1.5.2`) | `35.14` tok/s, TTFT `490.4 ms` | `43.58` tok/s, TTFT `501.6 ms` |
+| `speedbench quick` (6× Spark, `v1.6.0`) | `35.43` tok/s, TTFT `497.4 ms` | `45.56` tok/s, TTFT `491.3 ms` |
 
-The `speedbench quick` figures come from the `v1.5.2` release runs ([benchmarks.md](benchmarks.md#v152-results)).
+The `speedbench quick` medians come from the `v1.6.0` release build and the first-token times from the archived
+release-candidate runs ([benchmarks.md](benchmarks.md#v160-results)).
 
 ### Default mode
 
@@ -627,8 +654,9 @@ Three things are fixed when you build the library, not at launch:
 | `make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=<n>` | `2` | `0` = all W4, `lm_head` MXFP8 (`v1.2.0` behavior) · `1` = all W6 · `2` = HYBRID (KDA `qkvg` W4, the rest and `lm_head` W6) |
 | `make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_MAX_U=<n>` | `36` | `0` = off · `31..255` = most unique experts per MoE layer in a `C=1` tree verify |
 | `make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_RENORM=<n>` | `1` | `1` = rescale the kept draft-row gates to the original row sum · `0` = keep the router values |
+| `make EXTRA_CXXFLAGS=-DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=<n>` | `-1` | `-1` = adaptive share per sequence · `0..5` = fixed share of `85 / 80 / 75 / 70 / 65 / 60%` · `-DKIMI_TURBO_DECODE_DYNK=0` turns draft-row pruning off |
 
-All three are compile-time macros, not env vars. Combine them in one `EXTRA_CXXFLAGS` string. Details, memory
+All four are compile-time macros, not env vars. Combine them in one `EXTRA_CXXFLAGS` string. Details, memory
 savings and measured error: [internals.md](internals.md#--turbo-lossy-4-bit-and-6-bit-weights).
 
 ---
@@ -667,8 +695,10 @@ The per-node L2 NVMe prefix cache keeps 256-token prefix blocks on disk across r
 (`rm -rf /var/cache/kimi-nvme/*`)** when you replace checkpoint weights in place at the same path, or when you want
 to wipe retained prompt history.
 
-A default `v1.5.2` build has a different fingerprint from default `v1.5.0` and `v1.5.1` builds, so it does not
-read their entries. The old entries stay on disk until retention removes them or you purge the directory.
+A default `v1.6.0` build has a different fingerprint from default `v1.5.0`, `v1.5.1` and `v1.5.2` builds, so it
+does not read their entries; `--turbo` entries of `v1.5.2` are not read either. The old entries stay on disk until
+retention removes them or you purge the directory. Pages that contain image rows are keyed by the image's content
+hash and the checksum of `vision.kimi`; text pages keep the text key.
 
 ---
 
@@ -681,15 +711,17 @@ On NVIDIA GB10, the Linux page cache and GPU memory share the same 128 GB LPDDR5
 
 **Local MLA mirror.** The MLA attention cache is split across the six ranks. For one sequence at a time, the default
 build also keeps a full local copy of its committed MLA rows on every rank, so a single stream reads them without a
-network gather. It covers contexts of `2,304` to `16,384` tokens and reserves `432 MiB` per rank.
+network gather. Since `v1.6.0` the compact mirror (`KIMI_MLA_MIRROR_COMPACT`, default on) covers contexts of `2,304`
+to `32,768` tokens in two tiers:
 
-- The compact mirror (`KIMI_MLA_MIRROR_COMPACT`, default on) extends it to `32,768` tokens in two tiers. Tier 0 adds
-  `270 MiB` per rank at boot and shares `162 MiB` with the remote-KV row cache. Above `16,384` tokens the ranks borrow
-  prefill storage or vote on an `864 MiB` lazy allocation; if that vote fails, decoding continues through the row
-  cache. At `32K` context the step is `3.7 ms` shorter, equal at `64K` and `128K`; boot memory is `130–160 MiB`
-  better than the non-compact `32,768` window (measured before the branch's last two review-fix rounds).
-- `make EXTRA_CXXFLAGS=-DKIMI_MLA_MIRROR_COMPACT=0` restores the `2,304` to `16,384` window (`432 MiB` per rank);
-  `make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0` builds without the mirror.
+- **Tier 0** (up to `16,384` tokens) reserves `270 MiB` per rank at boot and shares another `162 MiB` with the
+  remote-KV row cache (`v1.5.2`: `432 MiB` for this window alone).
+- **Tier 1** (up to `32,768` tokens) borrows prefill storage when it is free, or allocates `864 MiB` on demand after
+  all ranks vote that they have room. If the vote fails, decode reads the rows through the remote-KV row cache, as
+  without the mirror.
+- One-stream step at `32K` context: `81.8 ms`, against `85.2 ms` in `v1.5.2`; equal at `64K` and `128K`.
+- `make EXTRA_CXXFLAGS=-DKIMI_MLA_MIRROR_COMPACT=0` restores the `v1.5.2` mirror (`2,304` to `16,384` tokens,
+  `432 MiB` per rank); `make EXTRA_CXXFLAGS=-DKIMI_MLA_LOCAL_MIRROR=0` builds without the mirror.
 - All 6 ranks must use the same setting ([internals.md](internals.md#default-build-switches)).
 
 **Remote-KV row cache.** The default build reserves about `174 MB` per rank at boot for the cache of gathered remote
@@ -709,30 +741,67 @@ when every rank has room.
 **Bigger KV pool.** A **`2.5M`** (`2,621,440`) token pool is available with `--kv-cache-tokens 2621440`. Larger
 settings are clamped by the engine's unified-RAM guard.
 
----
+**Image tower (rank 0).** With `vision.kimi` next to the rank-0 pack, rank 0 holds the image tower's weights
+(`853 MiB`). Its working buffers (about `450 MiB`) are allocated on the first image request and freed after `120 s`
+without one, and `kimi-serve` holds at most `512 MiB` of decoded images. We measured `4,786 MiB` free on rank 0
+after boot with the tower loaded (ranks 1–5: `6.7–7.1 GiB`); the free memory at boot varies by a few hundred MiB with
+the system state. If rank 0's
+memory plan cannot fit the tower and the KV floor, boot logs `[vision] refused` and the server stays text-only.
 
 ### Image input
 
-Since `v1.6.0` both the engine (`KIMI_VISION`) and the server (cargo feature `KIMI_VISION`) are built with image input
-by default. Images are served only when `vision.kimi` (made by `scripts/fetch_and_pack_vision.py`) lies next to the
-rank-0 pack and the rank-0 memory plan fits it; otherwise boot logs `vision: off`, `/v1/models` reports
-`vision: false` and requests with images are rejected. Text requests run as in a text-only build and are batched
-with image requests. Only the tower and the injection of image rows are exclusive: one image request at a time holds
-them until its last image row is prefilled, and a second image request waits for that (in single-stream mode an image
-request still runs alone). JPEG uses the vendored `stb_image` decoder, PNG uses libpng. For a text-only build use
-`make EXTRA_CXXFLAGS=-DKIMI_VISION=0` (also in `KIMI_ALL_OFF_FLAGS`) and
-`cargo build --release --locked --no-default-features`; the engine library then also stops linking cuBLAS.
+Since `v1.6.0` the engine (`KIMI_VISION`) and the server (cargo feature `KIMI_VISION`) are built with image input by
+default. The engine serves images only when `vision.kimi` lies in the same directory as rank 0's `rank0.kimi` and
+rank 0's memory plan fits it.
 
-### Image tower placement
+**Make `vision.kimi` once.** The script downloads only the two files of the upstream `moonshotai/Kimi-K3.1-Pro`
+checkpoint that hold the image tower (`853 MiB`, `168` BF16 tensors) at the pinned revision `80aff651`, checks their
+SHA-256 against the Hugging Face listing and writes a `pack_v6` file with checksums:
 
-With `KIMI_VISION`, each rank samples its available memory before the scheduler reserves its pools.
-The boot log and `/v1/models` report the rank with the most headroom (lowest rank on a tie) and the
-rank that loaded the tower. In the API these are `vision_preferred_rank` and `vision_tower_rank`.
-The current transport accepts patches and loads `vision.kimi` on rank 0. If rank 0 cannot fit the pack
-and workspace, boot logs the refusal and the model reports `vision: false` and `vision_tower_rank: null`.
+```bash
+python3 scripts/fetch_and_pack_vision.py --out <pack dir>/vision.kimi
+# --cache-dir <dir>   where the download goes (default build/vision_download)
+# --local-dir <dir>   pack files you already downloaded instead of downloading
+# --token <token>     a Hugging Face token (default: $HF_TOKEN)
+```
 
-Remote placement requires making the pack available on the selected rank, forwarding uncached patch tensors
-from rank 0 to that rank, and using it as the source of the projected-row broadcast.
+Only rank 0 needs the file. Restart the cluster. Rank 0's boot log and `/v1/models` then report `vision: true`;
+`vision_tower_rank` is the rank that loaded the tower (always `0` in this release) and `vision_preferred_rank` the
+rank with the most free memory at boot, for information.
+
+**Requests.** Put images in user messages as `image_url` parts with a base64 data URL:
+
+```bash
+base64 -w0 image.png | jq -Rs '{messages:[{role:"user",content:[{type:"image_url",image_url:{url:("data:image/png;base64,"+.)}},{type:"text",text:"What is in this image?"}]}],max_tokens:128}' | curl -sS http://127.0.0.1:8199/v1/chat/completions -H 'Content-Type: application/json' --data-binary @-
+```
+
+| Limit | Value |
+|---|---|
+| Formats | PNG (decoded with libpng) and JPEG (vendored `stb_image`, EXIF orientation applied) |
+| Source | `data:image/png;base64,...` or `data:image/jpeg;base64,...` only; no remote URLs |
+| Per request | at most `8` images, `16,777,216` source pixels and `4,096` image tokens |
+| Per image | at most `8 MiB` compressed, `32,768` pixels per side, aspect ratio `1,024:1` |
+
+| Status | Meaning |
+|---|---|
+| `400` | The request breaks a limit above, the image does not decode, or the server runs without image input |
+| `429` | The decoded-image memory (`512 MiB`) or the decode queue is full; retry later |
+| `503` | The engine could not allocate the tower's working buffers; retry later |
+
+**How image requests run.** Text requests batch with image requests as before. Only the tower and the injection of
+image rows are exclusive: one image request at a time holds them until its last image row is prefilled, and a
+second image request waits for it (in single-stream mode an image request runs alone). A small image is answered in
+`1.3–1.7 s`, a `1920x1080` image (`2,729` prompt tokens) in `5.4–5.6 s`; four image requests at once finished in
+`8.9 s` in total. Cached pages with image rows are reused by follow-up turns about the same image
+([internals.md](internals.md#image-input)). Video clips are not accepted yet. The answers were checked on synthetic
+images only, not on real-world photographs ([benchmarks.md](benchmarks.md#v160-results)).
+
+**Text-only builds.** `make EXTRA_CXXFLAGS=-DKIMI_VISION=0` (also in `KIMI_ALL_OFF_FLAGS`) and
+`cargo build --release --locked --no-default-features`. The engine library then does not link cuBLAS, and
+`kimi-serve` does not need libpng. Without `vision.kimi`, a default build runs the same text-path device code as a
+text-only build.
+
+---
 
 ## 9. Security
 
@@ -787,8 +856,11 @@ from rank 0 to that rank, and using it as the source of the projected-row broadc
 
 - `response_format` and `tool_choice` constraints are not enforced.
 - `logprobs` on `/v1/completions` returns HTTP `400`. Use `/v1/chat/completions` with `logprobs=true`.
-- This engine is text-only: a chat message whose `content` array holds an `image_url` part, or any part type
-  other than `text`, is rejected with HTTP `400`.
+- A chat message's `content` array may hold `text` parts and, in user messages when image input is on,
+  `image_url` parts ([section 8](#image-input)). Any other part type, or an `image_url` part while the server is
+  text-only, is rejected with HTTP `400`.
+- With thinking disabled, an end-of-thinking marker that the model emits late is removed from `content` when
+  streaming, and moved to `reasoning_content` otherwise (since `v1.6.0`; earlier releases left it in `content`).
 
 **Streaming tool calls**
 

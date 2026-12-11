@@ -10,7 +10,7 @@
 #define KIMI_TURBO_DECODE_DYNK 1
 #endif
 // Draft rows keep a per-sequence adaptive share of their post-EDV gate mass (levels 85..60 %, start 75 %; default
-// since v1.6.0: turbo RealMark 993.5 / 42.2 tok/s against 978.7 / 41.5 for fixed 75 %, quality set 30/30 both).
+// since v1.6.0: turbo RealMark 993.5 points / 460.2 s against 978.7 / 468.8 s for fixed 75 %, quality set 30/30 both).
 // -DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=0..5 (or a legacy -DKIMI_TURBO_DECODE_DYNK_PCT on the level grid, e.g. 75)
 // selects one fixed level for A/B builds.
 #ifndef KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL
