@@ -5542,6 +5542,12 @@ struct BatchStep {
             const DSparkDraftTree& t = batch_trees[q];
             es.row_start[es.n_seg] = rs;
             es.row_count[es.n_seg] = rc;
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+            if (prep_rc == KIMI_BATCH_OK) {
+                es.exact_rows[es.n_seg] = uint16_t(edv_exact_rows(engine.edv_special_ids, staging->toks + rs,
+                                                                  staging->meta.tree_parent + rs, rc));
+            }
+#endif
             es.n_seg++;
             es.path_prob[rs] = 1.0f;
             for (uint32_t k = 1u; k < rc; k++) {

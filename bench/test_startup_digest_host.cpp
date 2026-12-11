@@ -19,7 +19,9 @@
 //   4c. Bit table: every switch bit of config_flags, sched_ready and use_prefill_v7 is its own (no two switches share
 //      a bit) and keeps its fingerprint property.
 //   4d. switch_flags: every package switch outside config_flags has its own bit; the wire-only switches keep the
-//      fingerprint, the arithmetic ones (kStartupSwitchFingerprintMask) each move it, also together.
+//      fingerprint, the arithmetic ones (kStartupSwitchFingerprintMask) each move it, also together. The multi-bit
+//      fields (KIMI_TURBO_DECODE_DYNK policy / threshold) overlap nothing; each (policy, threshold) under --turbo keys its
+//      own NVMe entries while the compiled bit alone keeps the default-mode key.
 //   5. Mismatch report: names exactly the differing fields.
 //   6. Switch tables: every build switch with a StartupDigest bit has its own bit (no overlap with another switch or
 //      with a bit the default build sets) and its NVMe-fingerprint property, the all-off build keeps its bytes and its
@@ -42,6 +44,7 @@
 #endif
 #include "mla_local_mirror.h"
 #include "startup_digest.h"
+#include "edv_special.h"
 #include "decode_pipeline_layout.h"
 #include "../prefill_v7/moe_down_plan.h"
 #include "profile_schedule.h"
@@ -471,6 +474,37 @@ void test_turbo_prefill_dynk() {
           "incorrect retained mass boundary");
 }
 
+// Effective policy and threshold key committed decode state. Retired policies used tags 1 and 2.
+void test_turbo_decode_dynk() {
+    const StartupDigest base = all_off_build_digest();
+    StartupDigest plain = base;
+    plain.switch_flags |= kimi::startup_decode_dynk_bits(true, 85u, false);
+    CHECK(plain.switch_flags == (base.switch_flags | kimi::kStartupSwitchTurboDecodeDynk) &&
+          same_fingerprint_input(plain, base), "compiled bit without turbo is startup-only");
+    CHECK(kimi::startup_decode_dynk_bits(false, 85u, true) == 0u, "disabled build sets bits");
+    StartupDigest turbo = base;
+    turbo.sched_ready |= 1u << 15;
+    std::vector<uint32_t> crcs = {fingerprint_crc(turbo)};
+    for (uint32_t policy : {1u, 2u, 3u}) {
+        for (uint32_t pct : {75u, 80u, 85u}) {
+            if (policy == 2u && pct != 85u) continue;
+            const uint32_t bits = kimi::kStartupSwitchTurboDecodeDynk | (policy << 17u) |
+                                  ((policy == 2u ? 0u : pct) << 19u);
+            StartupDigest d = turbo;
+            d.switch_flags |= bits;
+            if (policy == 3u) CHECK(kimi::startup_decode_dynk_bits(true, pct, true) == bits, "union policy bits");
+            crcs.push_back(fingerprint_crc(d));
+        }
+    }
+    for (size_t i = 0; i < crcs.size(); ++i)
+        for (size_t j = 0; j < i; ++j) CHECK(crcs[i] != crcs[j], "decode policies share a cache key");
+    for (bool active : {false, true}) {
+        CHECK(kimi::startup_decode_dynk_flags(active) ==
+              kimi::startup_decode_dynk_bits(KIMI_TURBO_DECODE_DYNK != 0, kimi::decode_dynk::kPct, active),
+              "this build's dyn-K flags");
+    }
+}
+
 void test_prefill_alpha_digest() {
     std::printf("[TEST] Turbo prefill FC1 arithmetic separates wire and NVMe keys\n");
     const StartupDigest base = all_off_build_digest();
@@ -723,7 +757,7 @@ void test_dsa_dispatch_record() {
     CHECK(!handshake(&record, on, false) && !handshake(nullptr, off, false), "rejected equal builds");
     auto tuned = base;
     std::memcpy(&tuned, on.front().data(), sizeof(tuned));
-    CHECK((tuned.switch_flags ^ base.switch_flags) == (1u << 16) && same_fingerprint_input(base, tuned),
+    CHECK((tuned.switch_flags ^ base.switch_flags) == kimi::kStartupSwitchDsaDispatch && same_fingerprint_input(base, tuned),
           "incorrect dispatch advertisement or cache key");
     for (unsigned field = 0; field < 4; ++field) {
         auto changed = record;
@@ -754,6 +788,23 @@ void test_dsa_dispatch_record() {
 #endif
 }
 
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+void test_edv_special() {
+    const std::vector<uint32_t> ids{7, 42, 900};
+    auto d = turbo_build_digest(false);
+    d.switch_flags |= kimi::startup_decode_dynk_flags(true);
+    auto key = default_cache_key();
+    const auto base = kimi::startup_digest_fingerprint_input(d, key);
+    d.switch_flags |= kimi::kStartupSwitchEdvSpecial;
+    key.edv_special_hash = kimi::edv_special_hash(ids);
+    const auto a = kimi::startup_digest_fingerprint_input(d, key);
+    key.edv_special_hash = kimi::edv_special_hash({7, 43, 900});
+    const auto b = kimi::startup_digest_fingerprint_input(d, key);
+    CHECK(a.spec_dyn_m8_bits != b.spec_dyn_m8_bits && a.mla_mirror_window ==
+          (base.mla_mirror_window | kimi::kStartupSwitchEdvSpecial), "guarded turbo cache keys");
+}
+#endif
+
 // Every package switch outside config_flags has its own switch_flags bit, the all-off build keeps the pinned bytes,
 // the wire-only switches leave the NVMe fingerprint alone and every arithmetic switch moves it to a value of its own
 // (also together with the others and with the Q14.17 config_flags switch).
@@ -765,7 +816,19 @@ void test_switch_flags_bits() {
         CHECK((seen & b) == 0u, "two switches share switch_flags bit 0x%08x", b);
         seen |= b;
     }
-    CHECK((kimi::kStartupSwitchFingerprintMask & ~seen) == 0u, "fingerprint mask names an unassigned bit");
+    uint32_t fields = 0u;
+    for (uint32_t f : kimi::kStartupSwitchFields) {
+        CHECK(f != 0u && (fields & f) == 0u && (seen & f) == 0u, "switch_flags field 0x%08x overlaps", f);
+        fields |= f;
+    }
+    CHECK((kimi::kStartupSwitchFingerprintMask & ~(seen | fields)) == 0u, "fingerprint mask names an unassigned bit");
+    // Multi-bit fields: each changes only switch_flags, and the fingerprint exactly when it is in the mask.
+    for (uint32_t f : kimi::kStartupSwitchFields) {
+        StartupDigest d = all_off_build_digest();
+        d.switch_flags |= f & (~f + 1u);
+        CHECK(same_fingerprint_input(d, all_off_build_digest()) == ((f & kimi::kStartupSwitchFingerprintMask) == 0u),
+              "switch_flags field 0x%08x: NVMe fingerprint property", f);
+    }
     const StartupDigest def = all_off_build_digest();
     CHECK(def.switch_flags == 0u && def.mla_mirror_window == 0u, "all-off switch_flags 0x%08x", def.switch_flags);
     CHECK(fingerprint_crc(def) == kAllOffFingerprintCrc, "all-off fingerprint moved");
@@ -786,6 +849,7 @@ void test_switch_flags_bits() {
         const StartupDigest got = kimi::startup_digest_fingerprint_input(d, default_cache_key());
         StartupDigest want = kimi::startup_digest_fingerprint_input(def, default_cache_key());
         want.mla_mirror_window |= b;
+        if (b == kimi::kStartupSwitchEdvSpecial) want.spec_dyn_m8_bits = default_cache_key().edv_special_hash;
         if (b == kimi::kStartupSwitchShortSuffixDecode) {
             // The short-suffix build also hashes the effective per-layer WHT masks (startup_digest_fingerprint_bytes).
             std::memcpy(want.moe_wht_in_layers, d.moe_wht_in_layers, sizeof(want.moe_wht_in_layers));
@@ -1421,6 +1485,7 @@ int main() {
     test_dspark_prior();
     test_fingerprint_pinned();
     test_turbo_prefill_dynk();
+    test_turbo_decode_dynk();
     test_short_suffix_fingerprint();
     test_fingerprint_invariance();
     test_prefill_alpha_digest();
@@ -1436,6 +1501,9 @@ int main() {
     test_switch_flags_bits();
     test_prefill_workspace_agreement();
     test_dsa_dispatch_record();
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    test_edv_special();
+#endif
     test_router_row_modes();
     test_irls_variants();
     test_mismatch_report();

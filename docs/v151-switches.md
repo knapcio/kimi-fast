@@ -71,9 +71,15 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
-| | 16 | `KIMI_PREFILL_DSA_THRESH` (when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
-| | 17 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed) | effective | no |
-| | 18..31 | free | | |
+| | 16 | `KIMI_TURBO_DECODE_DYNK` (v1.6.0) | compiled | no |
+| | 17..18 | decode dynamic K policy (3 for union-aware draft rows, 0 when inactive; 1 and 2 retired) | effective | yes |
+| | 19..25 | `KIMI_TURBO_DECODE_DYNK_PCT` (integer percent, 0 when inactive) | effective | yes |
+| | 26 | `KIMI_TURBO_EDV_SPECIAL_GUARD` (v1.6.0) | effective for EDV or decode dynamic K | yes (also hashes tokenizer IDs) |
+| | 27 | `KIMI_PREFILL_DSA_THRESH` (v1.6.0; when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
+| | 28 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed, v1.6.0) | effective | no |
+| | 29 | reserved: `KIMI_MLA_MIRROR_COMPACT` (`neon/mirror-compact`, not merged) | | |
+| | 30 | reserved: `KIMI_VISION` (`work/a151-n15-vision-wiring`, not merged) | | |
+| | 31 | reserved: `KIMI_PREFILL_COMM_OPT` (`neon/prefill-comm-2`, not merged) | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` window of `8,192` to
@@ -135,6 +141,18 @@ Batch error codes: -10 admission, -11 not found, -12 state, -13 host OOM, -14 pr
 
 Refused combinations (compile error): `KIMI_TURBO_PREFILL_FP8` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`,
 `KIMI_PREFILL_TILE_REUSE` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`, `KIMI_C1_SHORT_UNFUSED_CHECK` + `KIMI_MOE_DOWN_PIPELINED`.
+
+Build with `-DKIMI_TURBO_DECODE_DYNK=1` and run with `--turbo` to enable policy 3 for C=1 tree verification
+on layers 9..84. Row 0 stays exact. Draft rows reuse experts after EDV and retain at least
+`KIMI_TURBO_DECODE_DYNK_PCT` percent of each row's surviving gate mass before renormalization. The threshold
+defaults to 85. Use `-DKIMI_TURBO_DECODE_DYNK_PCT=75`, `=80`, or `=85` for the threshold sweep.
+Add `-DKIMI_TURBO_EDV_SPECIAL_GUARD=1` to keep full top-16 IDs and gates for rows consuming a tokenizer
+control token and their direct children, including with EDV disabled. Each rank agrees on the tokenizer ID bitmap.
+Only builds with `-DKIMI_TURBO_DECODE_DYNK_STATS=1` collect and report the mean kept picks per eligible draft row
+and mean union per filtered launch on rank 0 at release and shutdown.
+Host checks are `build/host/test_decode_dynk` and `build/test_startup_digest_host`. On one GPU,
+`build/test_decode_dynk` checks the MoE outputs and `build/test_v8_batch --dynk-special-guard`
+compares the guarded child’s logits byte-for-byte against full routing with EDV disarmed.
 
 KDA WY prefill (`prefill_v7/kda_wy_v7.cu`): `KIMI_PREFILL_KDA_L2` and `KIMI_PREFILL_KDA_SMEM_OPT` both apply;
 `KIMI_PREFILL_KDA_L2` and `KIMI_TURBO_KDA_FP16` both apply (the FP16 kernels run per L2 slab); with `--turbo` the FP16

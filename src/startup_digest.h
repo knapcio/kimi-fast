@@ -8,6 +8,7 @@
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid; builds
 // with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
 #include "../include/kimi_prefill_dynk.h"
+#include "../include/kimi_decode_dynk.h"
 #include "../prefill_v7/moe_down_plan.h"
 #include "../prefill_v7/dsa_dispatch.h"
 #include "profile_schedule.h"
@@ -267,10 +268,36 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
-// Agrees the presence of the four-word DSA dispatch record before its exchange.
-constexpr uint32_t kStartupSwitchDsaDispatch         = 1u << 16;
-// Sharded prefill ranks compare their final workspace plans after the readiness vote.
-constexpr uint32_t kStartupPrefillGeometry = 1u << 17;
+// work/a151-n14-dynk-lean (--turbo only; bits as on the branch, so its measured --turbo NVMe keys stay valid):
+// bit 16 records compilation of KIMI_TURBO_DECODE_DYNK. Under --turbo, bits 17..18 identify the union-aware policy
+// (3; 1 and 2 were retired WIP policies), and bits 19..25 encode its mass threshold. Both fields enter the NVMe
+// fingerprint.
+constexpr uint32_t kStartupSwitchTurboDecodeDynk          = 1u << 16;
+constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyShift = 17u;
+constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyMask  = 3u << kStartupSwitchTurboDecodeDynkPolicyShift;
+constexpr uint32_t kStartupSwitchTurboDecodeDynkPctShift  = 19u;
+constexpr uint32_t kStartupSwitchTurboDecodeDynkPctMask   = 0x7Fu << kStartupSwitchTurboDecodeDynkPctShift;
+// Bit 26 is effective for either guarded EDV or guarded decode dynamic K.
+constexpr uint32_t kStartupSwitchEdvSpecial = 1u << 26;
+constexpr uint32_t startup_decode_dynk_bits(bool compiled, uint32_t pct, bool turbo) {
+    if (!compiled) return 0u;
+    const uint32_t pct_bits = (pct << kStartupSwitchTurboDecodeDynkPctShift) & kStartupSwitchTurboDecodeDynkPctMask;
+    return kStartupSwitchTurboDecodeDynk | (turbo ? ((3u << kStartupSwitchTurboDecodeDynkPolicyShift) | pct_bits) : 0u);
+}
+constexpr uint32_t startup_decode_dynk_flags(bool turbo) {
+    return startup_decode_dynk_bits(decode_dynk::kEnabled, decode_dynk::kPct, turbo);
+}
+// work/a151-n11-prefill-dsa-thresh (wire only; the branch used bits 16 / 17):
+//   bit 27 KIMI_PREFILL_DSA_THRESH                agrees the presence of the four-word DSA dispatch record before its
+//                                                 exchange
+//   bit 28 workspace geometry                     sharded prefill ranks compare their final workspace plans after the
+//                                                 readiness vote
+constexpr uint32_t kStartupSwitchDsaDispatch         = 1u << 27;
+constexpr uint32_t kStartupPrefillGeometry           = 1u << 28;
+// Bits 29..31 are reserved for branches not merged yet (docs/v151-switches.md): 29 KIMI_MLA_MIRROR_COMPACT
+// (neon/mirror-compact, which used 17 and 18), 30 KIMI_VISION (work/a151-n15-vision-wiring, 18 and 19), 31
+// KIMI_PREFILL_COMM_OPT (neon/prefill-comm-2, 16). No assigned switch or field may use them.
+constexpr uint32_t kStartupSwitchReservedBits        = (1u << 29) | (1u << 30) | (1u << 31);
 struct StartupPrefillGeometry {
     kimi_v7::PrefillWorkspaceGeometry primary, packed;
 };
@@ -303,7 +330,9 @@ static_assert(sizeof(StartupDsaDispatch) == 16 && std::has_unique_object_represe
 constexpr StartupDsaDispatch startup_dsa_dispatch{kimi_v7::prefill_dsa_dispatch, KIMI_PREFILL_DSA_THRESH_CHECK};
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
-                                                       kStartupSwitchNearTailCkpt;
+                                                       kStartupSwitchNearTailCkpt | kStartupSwitchEdvSpecial |
+                                                       kStartupSwitchTurboDecodeDynkPolicyMask |
+                                                       kStartupSwitchTurboDecodeDynkPctMask;
 
 constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
     return (compact ? kStartupSwitchCompactRouterRows : 0u) | (check ? kStartupSwitchRouterRowsCheck : 0u);
@@ -318,9 +347,27 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
     kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
-    kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchDsaDispatch, kStartupPrefillGeometry};
+    kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchTurboDecodeDynk, kStartupSwitchEdvSpecial,
+    kStartupSwitchDsaDispatch, kStartupPrefillGeometry};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
+// Multi-bit switch_flags fields (each a value, not a set of switches).
+constexpr uint32_t kStartupSwitchFields[] = {kStartupSwitchTurboDecodeDynkPolicyMask, kStartupSwitchTurboDecodeDynkPctMask};
+constexpr uint32_t startup_or_bits(const uint32_t* bits, size_t n) {
+    uint32_t all = 0u;
+    for (size_t i = 0; i < n; i++) all |= bits[i];
+    return all;
+}
+constexpr uint32_t kStartupSwitchFieldBits =
+    startup_or_bits(kStartupSwitchFields, sizeof(kStartupSwitchFields) / sizeof(kStartupSwitchFields[0]));
+static_assert(startup_bits_disjoint(kStartupSwitchFields, sizeof(kStartupSwitchFields) / sizeof(kStartupSwitchFields[0])) &&
+                  (kStartupSwitchFieldBits &
+                   startup_or_bits(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0]))) == 0u,
+              "a switch_flags field overlaps another field or a switch bit");
+static_assert(((kStartupSwitchFieldBits |
+                startup_or_bits(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0]))) &
+               kStartupSwitchReservedBits) == 0u,
+              "a switch_flags switch or field uses a bit reserved for an unmerged branch");
 
 // dspark_irls_variant bits.
 constexpr uint32_t kStartupIrlsFirstRefitMask = 0xFFFFu;   // KIMI_IRLS_FIRST_REFIT (steps; 0 = none)
@@ -385,6 +432,7 @@ struct StartupDigestCacheKey {
     uint32_t spec_depth_D;    // KIMI_FAST_SPEC_DEPTH value (default 5), not the live depth
     uint32_t max_decode_m;    // KIMI_MAX_DECODE_M
     uint32_t kda_slab_slots;  // historical default slot count; 0 keeps the digest value (explicit KIMI_FAST_KDA_SLOTS)
+    uint32_t edv_special_hash = 0u;  // tokenizer membership agreed separately on the control mesh
 };
 
 // Canonical NVMe fingerprint input, hashed up to startup_digest_fingerprint_bytes(d). Masks off
@@ -422,7 +470,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.spec_budget_B  = k.spec_budget_B;
     fp.spec_depth_D   = k.spec_depth_D;
     fp.spec_beam_passes = startup_digest_spec_passes(1u, 0u, 1000u);
-    fp.spec_dyn_m8_bits = 0x3f800000u;
+    fp.spec_dyn_m8_bits = (d.switch_flags & kStartupSwitchEdvSpecial) ? k.edv_special_hash : 0x3f800000u;
     fp.batch_spec_cfg = (fp.batch_spec_cfg & ~0xFFFFu) | (k.max_decode_m << 8u) | 6u;
     fp.spec_dyn_m     &= 1u;
     fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only

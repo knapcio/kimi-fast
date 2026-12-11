@@ -97,6 +97,23 @@ bool KimiEngine::l2_check_report(bool release, bool launched) {
 }
 #endif
 
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
+// Rank 0 reports the actual surviving picks per eligible draft row and distinct experts per filtered layer.
+void KimiEngine::decode_dynk_report(const char* when) {
+    if (cfg.rank != 0u || !d_dynk_counts) return;
+    unsigned long long c[decode_dynk::kCounters]{};
+    if (cudaStreamSynchronize(stream_main) != cudaSuccess ||
+        cudaMemcpy(c, d_dynk_counts, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::fprintf(stderr, "[turbo r0] decode dynamic K counters unreadable (%s)\n", when);
+        return;
+    }
+    const auto rows = c[decode_dynk::kCountRows], launches = c[decode_dynk::kCountLaunches];
+    std::fprintf(stderr, "[turbo r0] decode dynamic K (%s): rows=%llu mean_kept=%.2f launches=%llu mean_union=%.1f\n",
+                 when, rows, rows ? double(c[decode_dynk::kCountPicks]) / double(rows) : 0.0, launches,
+                 launches ? double(c[decode_dynk::kCountUnion]) / double(launches) : 0.0);
+}
+#endif
+
 #if KIMI_DSPARK_SHORTLIST_MERGE_CHECK
 KimiFastStatus KimiEngine::shortlist_check_report(bool release) {
     if (!release) {
@@ -211,6 +228,9 @@ KimiEngine::~KimiEngine() {
     if (d_edv_path_prob) cudaFree(d_edv_path_prob);
 #if KIMI_TURBO_BATCH_EDV
     if (d_edv_segs) cudaFree(d_edv_segs);
+#endif
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
+    if (d_dynk_counts) cudaFree(d_dynk_counts);
 #endif
 #if KIMI_C1_RESIDUAL_FUSED_CHECK
     if (h_residual_mismatches) cudaFreeHost(h_residual_mismatches);
@@ -980,10 +1000,16 @@ struct EngineInit {
             eng->edv_max_u = edv_max_u;
             eng->edv_renorm = kimi::turbo_edv_renorm();
             if (cfg->rank == 0u) {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+                std::fprintf(stderr, "[turbo r0] Foveated-EDV MoE ON: target %u experts/layer, %zu control token IDs. "
+                             "Pinned experts take priority when their union exceeds the target.\n",
+                             edv_max_u, eng->edv_special_ids.size());
+#else
                 std::fprintf(stderr, "[turbo r0] Foveated-EDV MoE ON (lossy draft rows, opt-in): <= %u unique "
                              "experts/layer in C=1 tree verify (default 36, valid 31..255), draft-row gates %s; "
                              "row 0 exact; EDV-aware C=1 verify horizon; requests that commit a filtered draft row "
                              "skip the prefix caches\n", edv_max_u, eng->edv_renorm ? "renormalized" : "not renormalized");
+#endif
             }
 #if KIMI_TURBO_BATCH_EDV
             // Batched-step table of armed streams (zeroed: no stream armed until a batched step uploads one).
@@ -1006,8 +1032,30 @@ struct EngineInit {
                          "FP32 routed c_ms grid\n", COMM_V5_MS_BF16W_MAX_ROWS);
         }
 #endif
+#if KIMI_TURBO_DECODE_DYNK
+        if (cfg->rank == 0u) {
+            std::fprintf(stderr, "[turbo r0] decode dynamic K ON: C=1 draft rows keep >= %u%% post-EDV mass on layers 9..84\n",
+                         kimi::decode_dynk::kPct);
+        }
+#if KIMI_TURBO_DECODE_DYNK_STATS
+        if (!enable_decode_dynk()) return KIMI_FAST_ERR_OOM;
+#endif
+#endif
         return KIMI_FAST_OK;
     }
+
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
+    // --turbo decode dynamic K: the counters the C=1 MoE dispatch accumulates (decode_dynk::kCounters, zeroed).
+    bool enable_decode_dynk() {
+        const size_t bytes = kimi::decode_dynk::kCounters * sizeof(unsigned long long);
+        if (cudaMalloc(&eng->d_dynk_counts, bytes) != cudaSuccess || cudaMemset(eng->d_dynk_counts, 0, bytes) != cudaSuccess) {
+            std::fprintf(stderr, "[kimi_fast r%u] --turbo decode dynamic-K counter allocation failed\n", cfg->rank);
+            delete eng;
+            return false;
+        }
+        return true;
+    }
+#endif
 
     // Lossless Z2B-MXFP8 for the large-N dense decode tensors (0 ULP vs MXFP8, fewer bytes per decode step). Only
     // with pack_v6, where the MXFP8 slabs can be released; any tensor that cannot be compressed and verified stays
@@ -1708,6 +1756,10 @@ struct EngineInit {
 #if KIMI_TURBO_PREFILL_DYNK
         local_d.config_flags |= kimi::startup_prefill_dynk_flag(eng->turbo != nullptr);
 #endif
+#if KIMI_TURBO_DECODE_DYNK
+        // The effective policy and threshold enter the NVMe fingerprint only under --turbo.
+        local_d.switch_flags |= kimi::startup_decode_dynk_flags(eng->turbo != nullptr);
+#endif
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
         if (eng->l2_counts) local_d.switch_flags |= kimi::kStartupSwitchL2PrefetchCheck;
 #endif
@@ -1754,6 +1806,10 @@ struct EngineInit {
 #if KIMI_TURBO_CMS_WIDE
         // --turbo BF16-wire c_ms call shape (rows per call, grid): other collectives, same output bits.
         if (eng->cms_bf16) local_d.config_flags |= kimi::kStartupConfigTurboCmsWide;
+#endif
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+        if (eng->turbo && (eng->edv_max_u || kimi::decode_dynk::kEnabled))
+            local_d.switch_flags |= kimi::kStartupSwitchEdvSpecial;
 #endif
 #if KIMI_TURBO_BATCH_EDV
         // --turbo batched Foveated-EDV: other draft-row outputs and a per-layer filter launch in batched steps.
@@ -1825,10 +1881,27 @@ struct EngineInit {
     KimiFastStatus exchange_startup_digest() {
         if (!eng->has_ctrl) return KIMI_FAST_OK;
 #if KIMI_PREFILL_DSA_THRESH
-        auto st = kimi::exchange_dispatch_digest(local_d, kimi::compiled_dispatch_record,
+        KimiFastStatus st = kimi::exchange_dispatch_digest(local_d, kimi::compiled_dispatch_record,
             [&](const char* name, const auto& record, auto diff) { return exchange_startup_record(name, record, diff); });
 #else
-        auto st = exchange_startup_record("digest", local_d, kimi::startup_digest_print_diff);
+        KimiFastStatus st = exchange_startup_record("digest", local_d, kimi::startup_digest_print_diff);
+#endif
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+        if (st == KIMI_FAST_OK && (local_d.switch_flags & kimi::kStartupSwitchEdvSpecial)) {
+            // Confirm membership exactly before serving, even for ID lists with the same cache hash.
+            uint32_t bitmap[(KIMI_VOCAB + 31u) / 32u]{};
+            for (uint32_t id : eng->edv_special_ids) bitmap[id / 32u] |= 1u << (id % 32u);
+            st = exchange_startup_record("EDV control tokens", bitmap,
+                [](FILE* f, const char* prefix, const auto& local, const auto& root) {
+                    for (size_t i = 0; i < std::size(local); ++i) {
+                        if (local[i] != root[i]) {
+                            std::fprintf(f, "%s EDV control IDs %zu..%zu: local=%08x root=%08x\n",
+                                         prefix, i * 32, i * 32 + 31, local[i], root[i]);
+                            break;
+                        }
+                    }
+                });
+        }
 #endif
         // The digest just agreed on dspark_irls_variant, so either every rank sends the short prior or none does.
         if (st == KIMI_FAST_OK && (local_d.dspark_irls_variant & kimi::kStartupIrlsShortPrior) != 0u) {
@@ -1986,6 +2059,10 @@ struct EngineInit {
             // Canonical KIMIV807 fingerprint input (masks and their rationale: startup_digest_fingerprint_input).
             // Full unmasked local_d is checked across ranks under KIMI_V8_DIGEST_MAGIC ("KIMIV818").
             kimi::StartupDigestCacheKey key{};
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+            if (local_d.switch_flags & kimi::kStartupSwitchEdvSpecial)
+                key.edv_special_hash = kimi::edv_special_hash(eng->edv_special_ids);
+#endif
             key.kv_pool_tokens = cache_pool_tokens;
             key.spec_budget_B  = cache_budget;
             key.spec_depth_D   = cache_depth;
@@ -2569,7 +2646,11 @@ struct EngineInit {
 // Shared body of kimi_fast_init and kimi_fast_init_v2. The engine never interprets KimiFastConfig padding;
 // versioned options are validated before initialization.
 static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t enable_turbo, bool kv_admission_cap,
-                                          KimiFastHandle** out_handle) {
+                                          KimiFastHandle** out_handle
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+                                          , const uint32_t* ids = nullptr, uint32_t count = 0u
+#endif
+                                          ) {
     kimi::KimiEngine* eng = nullptr;
     try {
         if (!cfg || !out_handle || cfg->world_size == 0 || cfg->world_size > KIMI_TP_RANKS ||
@@ -2583,8 +2664,17 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
             return KIMI_FAST_ERR_INVALID_ARG;
         }
 #endif
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+        if (enable_turbo && (kimi::turbo_edv_max_u() || kimi::decode_dynk::kEnabled) && !ids) {
+            std::fprintf(stderr, "[kimi_fast] guarded turbo routing requires tokenizer special IDs at init\n");
+            return KIMI_FAST_ERR_INVALID_ARG;
+        }
+#endif
         eng = new (std::nothrow) kimi::KimiEngine();
         if (!eng) return KIMI_FAST_ERR_OOM;
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+        if (count) eng->edv_special_ids.assign(ids, ids + count);
+#endif
         eng->cfg = *cfg;
         eng->kv_admission_cap = kv_admission_cap;
         EngineInit init{eng, cfg, enable_turbo};
@@ -2642,6 +2732,17 @@ extern "C" {
 KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_handle) {
     return kimi_fast_init_impl(cfg, 0u, false, out_handle);
 }
+
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t cap, const uint32_t* ids,
+                                         uint32_t count, KimiFastHandle** out_handle) {
+    if (cap > 1u || !ids || count > KIMI_VOCAB) return KIMI_FAST_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ids[i] >= KIMI_VOCAB || (i && ids[i - 1] >= ids[i])) return KIMI_FAST_ERR_INVALID_ARG;
+    }
+    return kimi_fast_init_impl(cfg, 1u, cap != 0u, out_handle, ids, count);
+}
+#endif
 
 KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
                                  KimiFastHandle** out_handle) {
@@ -3569,7 +3670,7 @@ static bool verify_drafts(const kimi::KimiEngine* eng, const KimiStepState* host
 static void begin_c1_verify(kimi::KimiEngine* eng, const KimiStepState* host_state, bool scheduler_backed) {
     eng->touch_c1_draft_work();
     if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
-    eng->last_verify_edv = false;
+    eng->last_verify_tree_filtered = false;
     eng->pending_c1_irls.valid = false;
     eng->pending_c1_sam.valid = false;
     eng->c1_irls = eng->irls_table.select(kimi::kIrlsPerSeq, scheduler_backed, host_state->seq_id);
@@ -3662,8 +3763,11 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         return KIMI_FAST_ERR_CUDA;
     }
     // --turbo Foveated-EDV: arm the MoE filter with the tree's path_prob for a speculative verify, else disarm.
-    // last_verify_edv tells the caller that accepted draft rows (rows >= 1) of this verify are EDV-filtered.
-    eng->last_verify_edv = run_dspark_spec && eng->d_edv_path_prob != nullptr && eng->edv_max_u > 0u;
+    eng->last_verify_tree_filtered = run_dspark_spec && eng->d_edv_path_prob != nullptr && eng->edv_max_u > 0u;
+#if KIMI_TURBO_DECODE_DYNK
+    if (eng->turbo && eff_state.active_rows >= 2u && (eff_state.flags & 2u))
+        eng->last_verify_tree_filtered = true;
+#endif
     if (!eng->upload_step_state(eff_state, run_dspark_spec ? draft_tree.path_prob : nullptr)) {
         return KIMI_FAST_ERR_CUDA;
     }
@@ -6016,22 +6120,22 @@ struct C1DecodeStep {
         comm_t[0] = m.next_input_token;
         for (uint32_t i = 1u; i < n_acc; i++) comm_t[i] = acc_toks[i - 1u];
 
-        // --turbo Foveated-EDV: committing any draft row (n_acc > 1) of an EDV-armed verify makes this sequence's
+        // Committing any draft row of an EDV- or dynamic-K-filtered verify makes this sequence's
         // KV pages and KDA state depend on its draft tree, so it stops publishing to the exact prefix caches (RAM
-        // radix and NVMe) before the commit below could register a block. Row 0 alone is exact: a straddling
+        // radix and NVMe) before the commit below could register a block. This conservative policy includes guarded draft rows. A straddling
         // commit whose first slice holds only row 0 still registers that block boundary. n_acc and the arming are
         // identical on every rank, so the radix caches stay in lockstep.
-        const bool edv_taint = eng->last_verify_edv && n_acc > 1u;
+        const bool tree_taint = eng->last_verify_tree_filtered && n_acc > 1u;
 #if KIMI_DSPARK_CTX_WITH_TIP
-        const bool first_edv = edv_taint && sched_v7_seq_prefix_publish_allowed(eng->sched, sid);
+        const bool first_tree_taint = tree_taint && sched_v7_seq_prefix_publish_allowed(eng->sched, sid);
 #endif
-        auto taint_edv = [&]() -> int32_t {
-            if (!edv_taint || sched_v7_seq_prefix_publish_allowed(eng->sched, sid) == 0u) return KIMI_BATCH_OK;
+        auto taint_tree = [&]() -> int32_t {
+            if (!tree_taint || sched_v7_seq_prefix_publish_allowed(eng->sched, sid) == 0u) return KIMI_BATCH_OK;
             return sched_v7_seq_disable_prefix_publish(eng->sched, sid) == SCHED_OK ? KIMI_BATCH_OK
                                                                                    : KIMI_BATCH_ERR_STATE;
         };
         if (!(may_straddle && eng->has_pending_tree_commit && k_to_blk < n_acc && k_to_blk <= 1u)) {
-            const int32_t trc = taint_edv();
+            const int32_t trc = taint_tree();
             if (trc != KIMI_BATCH_OK) return fail_c1_post_verify(eng, trc);
         }
 
@@ -6176,7 +6280,7 @@ struct C1DecodeStep {
                 }
                 int32_t rc1 = commit_sched_slice(prev_pos, comm_t, k_to_blk, comm_t[k_to_blk], true, sh_path);
                 if (rc1 != KIMI_BATCH_OK) return fail_c1_post_verify(eng, rc1);
-                const int32_t trc = taint_edv();  // no-op if already tainted above (k_to_blk >= 2)
+                const int32_t trc = taint_tree();  // no-op if already tainted above (k_to_blk >= 2)
                 if (trc != KIMI_BATCH_OK) return fail_c1_post_verify(eng, trc);
                 if (exec_commit_local(eng, acc_path + k_to_blk, n_acc - k_to_blk, !used_sharded_dyn, false, true, false) != KIMI_FAST_OK) {
                     return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
@@ -6230,7 +6334,7 @@ struct C1DecodeStep {
         eng->c1_prime.advance(allow_dspark, prev_pos, n_acc);
 #if KIMI_DSPARK_CTX_WITH_TIP
         if (allow_dspark_step) eng->note_draft_tip(sid, prev_pos + n_acc);
-        if (first_edv) {
+        if (first_tree_taint) {
             if (int rc = save_c1_draft_tip(eng)) return fail_c1_post_verify(eng, rc);
             if (allow_dspark_step) eng->note_draft_tip(sid, prev_pos + n_acc);
         }
@@ -7218,6 +7322,9 @@ int32_t exec_batch_step_local(kimi::KimiEngine* eng, const uint32_t* ids, uint32
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
+    eng->decode_dynk_report("release");
+#endif
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
     if (!eng->l2_check_report(true)) return KIMI_BATCH_ERR_CUDA;
 #endif
@@ -8175,6 +8282,9 @@ void kimi_fast_free(KimiFastHandle* h) {
                              (unsigned long long)eng->pf_forced_redos, (unsigned long long)eng->pf_merged_passes,
                              int(KIMI_PREFILL_ONE_PASS_FORCE_REDO));
             }
+#endif
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
+            eng->decode_dynk_report("shutdown");
 #endif
             if (eng->cfg.rank == 0 && eng->has_ctrl) {
                 CtrlCmd bye{CTRL_SHUTDOWN, 0u, 0u, 0u};

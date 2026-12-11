@@ -7,6 +7,14 @@
 #define KIMI_SHORT_SUFFIX_DECODE_PASS 0
 #endif
 
+// In turbo EDV and decode dynamic K, pin every expert for a control token and its direct children.
+#ifndef KIMI_TURBO_EDV_SPECIAL_GUARD
+#define KIMI_TURBO_EDV_SPECIAL_GUARD 0
+#endif
+#if KIMI_TURBO_EDV_SPECIAL_GUARD != 0 && KIMI_TURBO_EDV_SPECIAL_GUARD != 1
+#error "KIMI_TURBO_EDV_SPECIAL_GUARD must be 0 or 1"
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -126,6 +134,7 @@ typedef struct KimiStepState {
     uint32_t bonus_token;                     // Output: next anchor token sampled on device
     uint32_t dspark_branches;                 // 1..3 for multi-pass Beam-Tree DSpark
     uint32_t flags;                           // bit0: greedy, bit1: tree_mode, bit2: run_dspark
+                                              // device bits 16..31: guarded EDV / decode dynamic K exact-row mask
     uint64_t kv_block_table_ptr;              // Device pointer to paged KV block table
     uint64_t rdma_ctl_ptr;                    // Device pointer to dual-rail IB-verbs control ring
 } KimiStepState;
@@ -173,6 +182,12 @@ typedef struct KimiFastInitOptions {
 // Callers that need --turbo must resolve this symbol and fail when it is missing (older library).
 KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
                                  KimiFastHandle** out_handle);
+
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+// Turbo init with the tokenizer's sorted, distinct special IDs. Copies the list before returning.
+KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t kv_admission_cap,
+                                         const uint32_t* ids, uint32_t count, KimiFastHandle** out_handle);
+#endif
 
 // Launches the single static CUDA graph for M in 1..16 verify (+ optional DSpark).
 // Supports host-one-step-ahead: returns immediately after updating StepState & launching graph.

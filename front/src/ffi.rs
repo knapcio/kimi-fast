@@ -1,3 +1,4 @@
+use crate::tokenizer::{IncrementalTokenize, KimiTokenizer};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -301,6 +302,9 @@ impl EngineCaps {
 }
 
 type FnInit = unsafe extern "C" fn(*const KimiFastConfig, *mut *mut KimiFastHandle) -> c_int;
+type FnInitEdv = unsafe extern "C" fn(
+    *const KimiFastConfig, u32, *const u32, u32, *mut *mut KimiFastHandle,
+) -> c_int;
 type FnInitV2 = unsafe extern "C" fn(
     *const KimiFastConfig,
     *const KimiFastInitOptions,
@@ -613,15 +617,32 @@ impl KimiFastLib {
         Err("kimi-serve requires Unix dlopen".into())
     }
 
+    fn edv_initializer(&self) -> Option<FnInitEdv> {
+        #[cfg(unix)]
+        if !self._dl.0.is_null() {
+            // Safety: the optional symbol has the signature declared in kimi_fast.h.
+            let p = unsafe { dlsym(self._dl.0, c"kimi_fast_init_edv_special".as_ptr()) };
+            return (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, FnInitEdv>(p) });
+        }
+        None
+    }
+
     /// Uses legacy init unless the caller requests versioned options.
     fn init_handle(
         &self,
         cfg: &KimiFastConfig,
         enable_turbo: bool,
         kv_admission_cap: bool,
+        edv: Option<(FnInitEdv, &[u32])>,
     ) -> Result<*mut KimiFastHandle, String> {
         let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
-        let (name, rc) = if enable_turbo || kv_admission_cap {
+        let (name, rc) = if let Some((init, ids)) = edv {
+            let count = u32::try_from(ids.len()).map_err(|_| "too many tokenizer special IDs")?;
+            // Safety: the native initializer copies the borrowed slice during this call.
+            ("kimi_fast_init_edv_special", unsafe {
+                init(cfg, kv_admission_cap.into(), ids.as_ptr(), count, &mut handle)
+            })
+        } else if enable_turbo || kv_admission_cap {
             let init_v2 = (self.resolve_init_v2)(self._dl.0).ok_or_else(|| {
                 let flag = if kv_admission_cap { "--kv-admission-cap" } else { "--turbo" };
                 format!("{flag} requires a libkimi_fast that exports kimi_fast_init_v2")
@@ -1916,11 +1937,31 @@ impl FastEngine {
         enable_turbo: bool,
         kv_admission_cap: bool,
     ) -> Result<Self, String> {
+        Self::open_for_serving(lib, p, enable_turbo, kv_admission_cap, IncrementalTokenize::Off)
+            .map(|(engine, _)| engine)
+    }
+
+    /// Guarded turbo engines need every rank's tokenizer before startup agreement.
+    /// Return it for reuse by the HTTP server on rank zero.
+    pub fn open_for_serving(
+        lib: KimiFastLib,
+        p: &InitParams<'_>,
+        enable_turbo: bool,
+        kv_admission_cap: bool,
+        mode: IncrementalTokenize,
+    ) -> Result<(Self, Option<KimiTokenizer>), String> {
+        let init = if enable_turbo { lib.edv_initializer() } else { None };
+        let tokenizer = init
+            .map(|_| KimiTokenizer::open_dir_with_mode(p.pack_path, mode))
+            .transpose()?;
+        let ids = tokenizer.as_ref().map(KimiTokenizer::edv_special_ids);
+        let edv = init.zip(ids.as_deref());
         let force_single = std::env::var("KIMI_SERVE_SINGLE_STREAM")
             .ok()
             .as_deref()
             == Some("1");
-        Self::open_mode(lib, p, enable_turbo, kv_admission_cap, force_single)
+        let engine = Self::open_mode(lib, p, enable_turbo, kv_admission_cap, force_single, edv)?;
+        Ok((engine, tokenizer))
     }
 
     fn open_mode(
@@ -1929,6 +1970,7 @@ impl FastEngine {
         enable_turbo: bool,
         kv_admission_cap: bool,
         force_single: bool,
+        edv: Option<(FnInitEdv, &[u32])>,
     ) -> Result<Self, String> {
         let pack_c =
             CString::new(p.pack_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
@@ -1948,7 +1990,7 @@ impl FastEngine {
             peers: peers_c.as_ptr(),
         };
 
-        let handle = lib.init_handle(&cfg, enable_turbo, kv_admission_cap)?;
+        let handle = lib.init_handle(&cfg, enable_turbo, kv_admission_cap, edv)?;
 
         // Fail-closed capability negotiation via `kimi_fast_query_caps`.
         // Batched mode & stochastic sampling require a valid `abi_version == 1` caps response.
@@ -3162,7 +3204,7 @@ mod tests {
                 spec_len: 4,
                 tree_budget: None,
             };
-            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false, false)
+            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false, false, None)
                 .expect("batched open");
             assert!(batched.supports_batching());
             assert_eq!(batched.caps.max_concurrency, 8);
@@ -3172,7 +3214,7 @@ mod tests {
             // A forced single-stream engine (and a follower rank) serve greedily, one at a time.
             for (rank, force_single) in [(0, true), (1, false)] {
                 let engine =
-                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, false, force_single)
+                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, false, force_single, None)
                         .expect("single-stream open");
                 assert!(!engine.supports_batching());
                 assert_eq!(engine.caps.max_concurrency, 1);
@@ -3191,9 +3233,9 @@ mod tests {
                     max_context: 1_048_576,
                     ..params(0)
                 };
-                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, false, true).unwrap();
+                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, false, true, None).unwrap();
                 assert_eq!(engine.caps.max_context_tokens, want, "world_size={world_size}");
-                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false).unwrap();
+                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false, None).unwrap();
                 assert_eq!(batched.caps.max_context_tokens, 1_048_576);
             }
         }

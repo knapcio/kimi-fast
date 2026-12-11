@@ -491,7 +491,7 @@ in `v1.5.2`. The Makefile describes every switch; where each one is agreed betwe
 | `KIMI_C1_RESIDUAL_FUSED` | one-stream sharded pass fuses the attention and dense-FFN residual adds into the all-reduce epilogues (`src/c1_residual_fusion.h`) | yes | — |
 | `KIMI_C1_SHORT_UNFUSED` | short one-stream FP32 steps (up to `12` rows, `2,048` tokens) fold the top-16 experts before the all-reduce (`include/kimi_kernels.cuh`) | yes | — |
 | `KIMI_DSPARK_SHORTLIST_MERGE` | the drafter merges the ranks' sorted shortlists after the all-gather (`include/kimi_dspark_shortlist.h`) | yes | — |
-| `KIMI_PREFILL_DSA_THRESH` | sharded prefill switches to two-stage DSA above 8,192 tokens and enables shard or slab pruning above 32,768 keys | yes | `switch_flags` bit `16`, threshold record |
+| `KIMI_PREFILL_DSA_THRESH` | sharded prefill switches to two-stage DSA above 8,192 tokens and enables shard or slab pruning above 32,768 keys | yes | `switch_flags` bit `27` (geometry agreement bit `28`), threshold record |
 | `KIMI_DSA_GLOBAL_THRESHOLD` | sharded DSA prefill selects in two stages with a certified seed floor (`prefill_v7/dsa_threshold.h`) | yes | readiness vote |
 | `KIMI_LONGCTX_CTRL_SLIM` | one-stream sharded DSA sends scores and slots; the KV gather uses at most two rounds and one tail launch (`src/longctx_ctrl.h`) | yes | readiness vote |
 | `KIMI_MLA_LOCAL_MIRROR` | each rank keeps a local copy of the committed MLA rows of one sequence of `2,304` to `16,384` tokens, so the one-stream pass needs no gather; `432 MiB` per rank (`src/mla_local_mirror.h`) | yes | `switch_flags` bit `1`; bounds in `mla_mirror_window` |

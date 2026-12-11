@@ -8,6 +8,7 @@
 #include "kimi_fast.h"
 #include "kimi_moe_layout.cuh"
 #include "kimi_turbo_tc.h"
+#include "kimi_decode_dynk.h"
 
 // Short single-sequence FP32 decode can stage its top-16 fold before the routed all-reduce.
 #ifndef KIMI_C1_SHORT_UNFUSED
@@ -655,6 +656,7 @@ __host__ __device__ __forceinline__ float moe_edv_renorm_gate(float g, float kep
 // picks become id 0xFFFFFFFF / gate 0 and kept draft-row gates are sanitized (moe_edv_sanitize_gate) and, with
 // edv_renorm, renormalized (moe_edv_renorm_gate); without it they keep their sanitized router value (the dropped
 // mass is simply lost). Row 0 stays bit-identical to full top-16. edv_max_u must stay below 2^31.
+// Turbo dynamic K filters tree draft rows after EDV. Statistics count actual surviving picks and unique experts.
 void launch_moe_group_dispatch(
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]
@@ -667,7 +669,14 @@ void launch_moe_group_dispatch(
     const __nv_bfloat16* x_latent = nullptr,   // [M, 3584], required when moe_dec_prewht_on(wht)
     const float* edv_path_prob = nullptr,      // opt-in --turbo Foveated-EDV: device [16] path_prob
     uint32_t edv_max_u = 0u,                   // ... unique-expert cap; 0 / nullptr = default dispatch
-    bool edv_renorm = true);                   // ... rescale kept draft-row gates to the original row sum
+    bool edv_renorm = true                     // ... rescale kept draft-row gates to the original row sum
+#if KIMI_TURBO_DECODE_DYNK
+    , bool dynk = false
+#if KIMI_TURBO_DECODE_DYNK_STATS
+    , unsigned long long* dynk_counts = nullptr
+#endif
+#endif
+    );
 
 // Extract the MoeDecodeWht magnitude record of all 896 experts of one layer (block b0 of gate_su,
 // up_su and down_sv). Meaningful only for the sides whose sign verification passed.
@@ -730,6 +739,9 @@ void launch_moe_dec_prewht_rows(
 constexpr uint32_t KIMI_MOE_EDV_MAX_SEGS = KIMI_MOE_WIDE_ROWS / 2u;  // armed streams have >= 2 rows
 // Per-step device table of the armed streams (uploaded with the step, read by every MoE layer of it).
 struct MoeEdvSegments {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    uint16_t exact_rows[KIMI_MOE_EDV_MAX_SEGS];       // segment-relative bits
+#endif
     uint32_t n_seg;                                   // armed streams, <= KIMI_MOE_EDV_MAX_SEGS
     uint32_t row_start[KIMI_MOE_EDV_MAX_SEGS];        // the stream's root row
     uint32_t row_count[KIMI_MOE_EDV_MAX_SEGS];        // its rows, 2..KIMI_MAX_DECODE_M

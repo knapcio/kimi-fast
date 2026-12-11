@@ -66,6 +66,18 @@ impl KimiTokenizer {
         Ok(tok)
     }
 
+    pub(crate) fn edv_special_ids(&self) -> Vec<u32> {
+        // Tokenizers can register the chat delimiters as ordinary added tokens.
+        let mut ids = self.special_ids.clone();
+        ids.extend_from_slice(&self.stop_ids);
+        ids.extend([OPEN, crate::chat::CLOSE, crate::chat::SEP, END_OF_MSG]
+            .iter()
+            .filter_map(|s| self.inner.token_to_id(s)));
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     fn from_tokenizer(inner: tokenizers::Tokenizer) -> Self {
         let mut stop_ids = Vec::new();
         for tok in [
