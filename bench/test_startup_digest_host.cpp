@@ -1288,6 +1288,12 @@ static void test_switch_bits() {
         ((KIMI_PREFILL_SUPERCHUNK) ? (1u << 24) : 0u) | ((KIMI_PACKED_PREFILL) ? (1u << 25) : 0u) |
         ((KIMI_REPL_HEAD_DEMOTE) ? (1u << 26) : 0u) | ((KIMI_PARTIAL_TIP_CACHE) ? (1u << 27) : 0u) |
         ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u) | ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? (1u << 30) : 0u);
+    for (uint32_t mask = 0; mask < 8; ++mask) {
+        const uint32_t bits = mask << 26;
+        const uint32_t cap = SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP;
+        CHECK(SCHED_V7_POLICY_VERSION(1, bits | cap) == SCHED_V7_POLICY_VERSION(1, bits) + cap + 2u,
+              "ordered admission policy revision for mask %u", mask);
+    }
     for (uint32_t mask = 1; mask < 8; ++mask) {
         const uint32_t bits = mask << 26;
         CHECK(SCHED_V7_POLICY_VERSION(1, bits) == bits + 114u &&

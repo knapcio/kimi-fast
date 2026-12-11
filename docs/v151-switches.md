@@ -104,7 +104,7 @@ pair of switches gives a distinct version.
 | 26 | `KIMI_REPL_HEAD_DEMOTE` (default 1) |
 | 27 | `KIMI_PARTIAL_TIP_CACHE` (default 1) |
 | 28 | `KIMI_COALESCE_COLD_PREFIX` (default 1) |
-| 29 | run-time KV admission cap (`--kv-admission-cap`) |
+| 29 | run-time KV admission cap (`--kv-admission-cap`), adds 2 to the base for the ordered allocation quote |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
 | 31 | free |
 

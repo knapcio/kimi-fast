@@ -109,10 +109,11 @@ struct PartialTip {
 };
 #endif
 
-struct PinVisit {
-    const PrefixNode* node;
-    uint32_t remaining;
+// Mutable view of one radix node during an admission quote, indexed by physical KV page.
+struct QuoteNode {
+    uint32_t children;       // SCHED_INVALID_SLOT once evicted
     uint32_t pins;
+    uint32_t publish_at;     // first logical page allocated after this block can be published
 };
 
 struct PrefixTreeCache {
@@ -121,8 +122,9 @@ struct PrefixTreeCache {
     bool has_tip_pin_marks = false;
 #endif
     // Admission scratch, sized at initialization for a full radix tree.
-    std::vector<uint8_t> known_pins;
-    std::vector<PinVisit> pin_visits;
+    std::vector<QuoteNode> quote_nodes;
+    std::vector<uint32_t> quote_free;
+    std::vector<std::pair<const PrefixNode*, uint32_t>> quote_paths;
     uint64_t next_node_id = 1;
     uint64_t tick = 0;
     uint64_t last_thinned_node_id = 0;

@@ -278,8 +278,7 @@ typedef struct SchedEngine SchedEngine;
 // ============================================================================
 // 1. Engine & Ownership Lifecycle
 // ============================================================================
-// SCHED_V7_DECISION_POLICY_VERSION of the linked scheduler, with SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP added when the
-// run-time KV admission cap is on (kv_admission_cap != 0).
+// SCHED_V7_DECISION_POLICY_VERSION of the linked scheduler, including the admission bit and quote revision when the cap is on.
 uint32_t sched_v7_decision_policy_version(uint32_t kv_admission_cap);
 SchedConfig sched_v7_default_config(uint32_t kv_precision);
 SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysicalPlan* out_plan);

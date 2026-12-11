@@ -149,7 +149,10 @@
 
 // Cache placement, admission and overlap dispatch use base 114 / 115 when any serving switch is enabled.
 #define SCHED_V7_CACHE_POLICIES (SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE | SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX)
-#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) (((wide_copy_gate) ? 14u : 15u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + (bits))
+// The ordered lifetime quote changes admission decisions only on ranks running with the cap.
+#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) \
+    (((wide_copy_gate) ? 14u : 15u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + \
+     (((bits) & SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP) ? 2u : 0u) + (bits))
 #define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
 
 #ifdef __cplusplus
