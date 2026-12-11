@@ -6,6 +6,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_TOKENS: usize = 4096;
 const MAX_IMAGES: usize = 8;
+const MAX_IMAGE_BYTES: usize = 8 << 20;
+const MAX_SIDE: usize = 32768;
+const MAX_ASPECT_RATIO: usize = 1024;
+const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 // Decode at most one source raster at a time. A patch permit covers one merged
 // token (4 * 588 floats) and travels with its storage through engine admission.
@@ -16,17 +20,40 @@ static PATCHES: LazyLock<Arc<Semaphore>> =
 pub(crate) async fn prepare_request(
     mut messages: Vec<ChatMessage>,
 ) -> Result<Result<(Vec<ChatMessage>, Vec<Image>), String>, tokio::task::JoinError> {
-    let mut patches = PATCHES
-        .clone()
-        .acquire_many_owned(MAX_TOKENS as u32)
-        .await
-        .unwrap();
-    let decode = DECODE.acquire().await.unwrap();
+    let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+    let Ok(Ok(header_slot)) = tokio::time::timeout_at(deadline, DECODE.acquire()).await else {
+        return Ok(Err("image validation queue is full".into()));
+    };
+    let validated = tokio::task::spawn_blocking(move || {
+        let _slot = header_slot;
+        let sources = validate(&mut messages)?;
+        Ok((messages, sources))
+    })
+    .await?;
+    let (messages, sources) = match validated {
+        Ok(request) => request,
+        Err(err) => return Ok(Err(err)),
+    };
+    let tokens = sources.iter().map(|src| src.plan.tokens()).sum::<usize>();
+    let Ok(Ok(mut patches)) =
+        tokio::time::timeout_at(deadline, PATCHES.clone().acquire_many_owned(tokens as u32)).await
+    else {
+        return Ok(Err("image patch storage is busy".into()));
+    };
+    let Ok(Ok(decode)) = tokio::time::timeout_at(deadline, DECODE.acquire()).await else {
+        return Ok(Err("image decode queue is full".into()));
+    };
     tokio::task::spawn_blocking(move || {
         let _decode = decode;
-        let mut images = prepare(&mut messages)?;
-        for im in &mut images {
-            im.memory = Some(patches.split(im.tokens()).expect("validated patch budget"));
+        let mut images = Vec::with_capacity(sources.len());
+        for source in sources {
+            let mut image = source.decode()?;
+            image.memory = Some(
+                patches
+                    .split(image.tokens())
+                    .expect("validated patch budget"),
+            );
+            images.push(image);
         }
         Ok((messages, images))
     })
@@ -78,7 +105,31 @@ pub(crate) fn matches_prompt(images: &[Image], ids: &[u32]) -> bool {
     media.next().is_none()
 }
 
-pub(crate) fn prepare(messages: &mut [ChatMessage]) -> Result<Vec<Image>, String> {
+struct Source {
+    bytes: Vec<u8>,
+    plan: ResizePlan,
+    png: bool,
+}
+
+impl Source {
+    fn decode(self) -> Result<Image, String> {
+        if self.png {
+            decode_png(&self.bytes, self.plan)
+        } else {
+            jpeg::decode(&self.bytes, self.plan)
+        }
+    }
+}
+
+#[cfg(test)]
+fn prepare(messages: &mut [ChatMessage]) -> Result<Vec<Image>, String> {
+    validate(messages)?
+        .into_iter()
+        .map(Source::decode)
+        .collect()
+}
+
+fn validate(messages: &mut [ChatMessage]) -> Result<Vec<Source>, String> {
     let mut budget = Budget {
         pixels: MAX_PIXELS,
         tokens: MAX_TOKENS,
@@ -105,25 +156,65 @@ pub(crate) fn prepare(messages: &mut [ChatMessage]) -> Result<Vec<Image>, String
             let (kind, payload) = url
                 .split_once(',')
                 .ok_or("image_url requires a base64 PNG or JPEG data URL")?;
-            let decode = match kind {
-                "data:image/png;base64" => decode_png,
-                "data:image/jpeg;base64" => jpeg::decode,
+            let png = match kind {
+                "data:image/png;base64" => true,
+                "data:image/jpeg;base64" => false,
                 _ => return Err(
                     "image_url requires a base64 PNG or JPEG data URL; remote URLs are unsupported"
                         .into(),
                 ),
             };
-            let bytes = base64::decode(payload).map_err(|_| "invalid base64 image")?;
-            let (image, width, height) = decode(&bytes, &mut budget)?;
+            let bytes = image_bytes(payload)?;
+            let (width, height) = if png {
+                kimi_png::dimensions(&bytes, MAX_SIDE as u32)?
+            } else {
+                jpeg::dimensions(&bytes)?
+            };
+            let plan = budget.charge(width, height)?;
             *part = ContentPart::PreparedImage {
                 width,
                 height,
-                tokens: image.tokens(),
+                tokens: plan.tokens(),
             };
-            images.push(image);
+            images.push(Source { bytes, plan, png });
         }
     }
     Ok(images)
+}
+
+fn image_bytes(payload: &str) -> Result<Vec<u8>, String> {
+    // base64 0.13 accepts unpadded and partially padded final quanta.
+    if payload.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        return Err("compressed image exceeds 8 MiB".into());
+    }
+    if payload.len() % 4 != 0 {
+        return Err("invalid base64 image padding".into());
+    }
+    let padding = if payload.ends_with("==") {
+        2
+    } else {
+        usize::from(payload.ends_with('='))
+    };
+    if payload.len() / 4 * 3 - padding > MAX_IMAGE_BYTES {
+        return Err("compressed image exceeds 8 MiB".into());
+    }
+    base64::decode(payload).map_err(|_| "invalid base64 image".into())
+}
+
+#[derive(Debug)]
+struct ResizePlan {
+    w: usize,
+    h: usize,
+    nw: usize,
+    nh: usize,
+    gh: usize,
+    gw: usize,
+}
+
+impl ResizePlan {
+    fn tokens(&self) -> usize {
+        self.gh * self.gw / 4
+    }
 }
 
 struct Budget {
@@ -132,11 +223,14 @@ struct Budget {
 }
 
 impl Budget {
-    fn charge(&mut self, w: usize, h: usize) -> Result<(usize, usize, usize, usize), String> {
+    fn charge(&mut self, w: usize, h: usize) -> Result<ResizePlan, String> {
         let pixels = w
             .checked_mul(h)
             .filter(|&n| n > 0 && n <= self.pixels)
             .ok_or("image request exceeds 16777216 source pixels")?;
+        if w.max(h) > MAX_SIDE || w.max(h) > w.min(h) * MAX_ASPECT_RATIO {
+            return Err("image exceeds source side or aspect ratio limit".into());
+        }
         let (nw, nh, gh, gw) = resize_plan(w, h);
         let tokens = gh * gw / 4;
         if tokens > self.tokens {
@@ -144,7 +238,14 @@ impl Budget {
         }
         self.pixels -= pixels;
         self.tokens -= tokens;
-        Ok((nw, nh, gh, gw))
+        Ok(ResizePlan {
+            w,
+            h,
+            nw,
+            nh,
+            gh,
+            gw,
+        })
     }
 }
 
@@ -159,14 +260,16 @@ fn resize_plan(w: usize, h: usize) -> (usize, usize, usize, usize) {
     (nw, nh, nh.div_ceil(28) * 2, nw.div_ceil(28) * 2)
 }
 
-fn decode_png(data: &[u8], budget: &mut Budget) -> Result<(Image, usize, usize), String> {
-    if data.len() < 33 || &data[..8] != b"\x89PNG\r\n\x1a\n" || &data[12..16] != b"IHDR" {
-        return Err("invalid PNG header".into());
-    }
-    let width = u32::from_be_bytes(data[16..20].try_into().unwrap());
-    let height = u32::from_be_bytes(data[20..24].try_into().unwrap());
-    let (w, h) = (width as usize, height as usize);
-    let (nw, nh, gh, gw) = budget.charge(w, h)?;
+fn decode_png(data: &[u8], plan: ResizePlan) -> Result<Image, String> {
+    let ResizePlan {
+        w,
+        h,
+        nw,
+        nh,
+        gh,
+        gw,
+    } = plan;
+    let (width, height) = (w as u32, h as u32);
     let (depth, color) = (data[24], data[25]);
     let gray16 = color == 0 && depth == 16;
     let mut gray_key;
@@ -199,7 +302,7 @@ fn decode_png(data: &[u8], budget: &mut Budget) -> Result<(Image, usize, usize),
             p[3] = if p[0] == key { 0 } else { 255 };
         }
     }
-    Ok((patchify(&rgba, nw, nh, gh, gw), w, h))
+    Ok(patchify(&rgba, nw, nh, gh, gw))
 }
 
 // Pillow's separable bicubic filter quantizes coefficients to signed 22-bit fixed point
@@ -405,18 +508,51 @@ mod tests {
         )));
         tokio::pin!(request);
         assert!(futures_util::poll!(&mut request).is_pending());
-        assert_eq!(PATCHES.available_permits(), MAX_TOKENS);
+        assert_eq!(PATCHES.available_permits(), 2 * MAX_TOKENS);
         drop(held);
         let (_, images) = request.await.unwrap().unwrap();
         assert_eq!(DECODE.available_permits(), 1);
         assert_eq!(PATCHES.available_permits(), 2 * MAX_TOKENS - 1);
         drop(images);
-        assert!(
-            prepare_request(messages("data:image/png;base64,?".into()))
-                .await
-                .unwrap()
-                .is_err()
+        // Two queued maximum-size image requests still own their patch storage.
+        let full = format!(
+            "data:image/png;base64,{}",
+            base64::encode(include_bytes!(
+                "../tests/fixtures/vision/full-patch-budget.png"
+            ))
         );
+        let first = prepare_request(messages(full.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        let second = prepare_request(messages(full)).await.unwrap().unwrap();
+        assert_eq!(first.1[0].tokens(), MAX_TOKENS);
+        assert_eq!(PATCHES.available_permits(), 0);
+        let valid = format!("data:image/png;base64,{}", base64::encode(data));
+        let waiting = tokio::spawn(prepare_request(messages(valid)));
+        for (invalid, expected) in [
+            ("data:image/png;base64,????", "invalid base64"),
+            ("https://invalid.example/photo.png", "data URL"),
+            ("data:image/png;base64,AAAA", "invalid PNG header"),
+        ] {
+            let err = tokio::time::timeout(
+                ADMISSION_WAIT / 2,
+                prepare_request(messages(invalid.into())),
+            )
+            .await
+            .expect("validation waited for patch storage")
+            .unwrap()
+            .unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
+        let err = tokio::time::timeout(2 * ADMISSION_WAIT, waiting)
+            .await
+            .expect("unbounded admission wait")
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("patch storage"), "{err}");
+        drop((first, second));
         assert_eq!(PATCHES.available_permits(), 2 * MAX_TOKENS);
     }
 
@@ -518,14 +654,15 @@ mod tests {
     #[test]
     fn jpeg_keeps_original_orientation() {
         let data = include_bytes!("../tests/fixtures/vision/exif_rot6_800x400.jpg");
-        match jpeg::decode(
-            data,
-            &mut Budget {
-                pixels: MAX_PIXELS,
-                tokens: MAX_TOKENS,
-            },
-        ) {
-            Ok((image, w, h)) => {
+        match jpeg::dimensions(data) {
+            Ok((w, h)) => {
+                let plan = Budget {
+                    pixels: MAX_PIXELS,
+                    tokens: MAX_TOKENS,
+                }
+                .charge(w, h)
+                .unwrap();
+                let image = jpeg::decode(data, plan).unwrap();
                 assert_eq!((w, h, image.gh, image.gw), (800, 400, 30, 58));
                 assert_eq!(patch_crc(&image.patches), 0x1c7bca19);
             }
@@ -540,6 +677,8 @@ mod tests {
             tokens: MAX_TOKENS,
         };
         assert!(budget.charge(0, 1).is_err());
+        assert!(budget.charge(1, 8192).unwrap_err().contains("aspect ratio"));
+        assert!(budget.charge(16_777_216, 1).is_err());
         assert!(budget.charge(usize::MAX, 2).is_err());
         assert!(
             budget

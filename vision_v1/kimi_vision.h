@@ -89,6 +89,9 @@ struct PackVisionSummary {
 // Validates a pack_v6 file's header, manifest, SEC_VISION section XXH64, and all 168 tensor descriptors & checksums.
 bool verify_vision_pack_host(const char* pack_path, PackVisionSummary* out_summary, std::string* err_out = nullptr);
 
+// Verify the standalone serving pack before reserving RAM. Returns zero on failure.
+uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out);
+
 // Loads SEC_VISION from a pack_v6 file (verifying every XXH64 checksum) into a single GPU allocation.
 bool load_vision_pack_cuda(const char* pack_path, VisionWeights& out, cudaStream_t stream = nullptr,
                            std::string* err_out = nullptr);

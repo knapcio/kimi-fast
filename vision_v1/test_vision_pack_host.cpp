@@ -157,6 +157,8 @@ void test_loader_rejects_malformed_packs() {
         make_base(base_sz, s, {td});
         CHECK(!kimi_vision::verify_vision_pack_host(tmp.c_str(), nullptr, &err), "must reject wrapped tensor offset");
     }
+    CHECK(kimi_vision::verified_vision_pack_bytes(tmp.c_str(), UINT64_MAX, &err) == 0,
+          "corrupt pack must reserve zero bytes");
     std::remove(tmp.c_str());
 }
 
@@ -173,6 +175,10 @@ int main(int argc, char** argv) {
               "verify_vision_pack_host(%s) failed: %s", argv[1], err.c_str());
         CHECK(sum.num_tensors == kimi_vision::VisionConfig::kExpectedTensors,
               "unexpected tensor count %u", sum.num_tensors);
+        CHECK(kimi_vision::verified_vision_pack_bytes(argv[1], UINT64_MAX, &err) >= sum.logical_bytes,
+              "standalone pack must reserve its verified weights");
+        CHECK(kimi_vision::verified_vision_pack_bytes(argv[1], sum.logical_bytes - 1, &err) == 0,
+              "oversized pack must reserve zero bytes");
         std::printf("PASS: verified SEC_VISION pack %s (%u tensors, %.2f MiB, xxh64=0x%016llx)\n",
                     argv[1], sum.num_tensors, double(sum.logical_bytes) / (1024.0 * 1024.0),
                     (unsigned long long)sum.section_xxh64);

@@ -3,6 +3,7 @@
 // Behind compile-time switch KIMI_VISION (default 0). Text-only prompts (num_embeds == 0) execute
 // zero extra kernels and zero collectives, staying 100% bit-identical to KIMI_VISION=0 builds.
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -43,6 +44,15 @@ struct InjectDesc {
     ChunkInjectPlan* scratch = nullptr;  // reserved for this sequence on each rank
 #endif
 };
+
+// The position-less descriptor is validated by v7's single-chunk scan fallback.
+inline bool chunk_needs_injection(const InjectDesc& desc, uint32_t start_pos, uint32_t rows) {
+    if (!desc.num_embeds || !rows) return false;
+    if (!desc.h_positions) return true;
+    const auto end = desc.h_positions + desc.num_embeds;
+    const auto first = std::lower_bound(desc.h_positions, end, start_pos);
+    return first != end && *first - start_pos < rows;
+}
 
 struct ChunkInjectLayout {
     bool     pingpong_active = false;

@@ -20,16 +20,11 @@ static void decode_error(png_structp png, png_const_charp msg) {
     png_longjmp(png, 1);
 }
 
-static void ignore_warning(png_structp png, png_const_charp msg) {
-    (void)png;
-    (void)msg;
-}
-
 // Decode IDAT (the default image of an APNG). Preserve unscaled grayscale16
 // samples and perform only channel expansion on the 8-bit RGBA path.
 int kimi_png_read(const uint8_t *data, size_t len, uint32_t w, uint32_t h,
                   int gray16, uint8_t *dst, size_t bytes, int *gray_key) {
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, decode_error, ignore_warning);
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, decode_error, decode_error);
     if (!png) return 0;
     png_infop info = png_create_info_struct(png);
     if (!info) {
@@ -52,6 +47,10 @@ int kimi_png_read(const uint8_t *data, size_t len, uint32_t w, uint32_t h,
     const int color = png_get_color_type(png, info);
     if (png_get_image_width(png, info) != w || png_get_image_height(png, info) != h ||
         gray16 != (color == PNG_COLOR_TYPE_GRAY && depth == 16)) png_error(png, "IHDR mismatch");
+    if (!dst) {
+        png_destroy_read_struct(&png, &info, NULL);
+        return 1;
+    }
     png_color_16p key = NULL;
     int transparent = png_get_tRNS(png, info, NULL, NULL, &key) != 0;
     if (key && color == PNG_COLOR_TYPE_GRAY) *gray_key = key->gray & 255;
@@ -70,6 +69,7 @@ int kimi_png_read(const uint8_t *data, size_t len, uint32_t w, uint32_t h,
     for (int pass = 0; pass < passes; ++pass)
         for (uint32_t y = 0; y < h; ++y) png_read_row(png, dst + y * stride, NULL);
     png_read_end(png, NULL);
+    if (src.left) png_error(png, "data after IEND");
     png_destroy_read_struct(&png, &info, NULL);
     return 1;
 }

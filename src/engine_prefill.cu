@@ -1671,7 +1671,7 @@ struct ShardedPrefillStep {
 #endif
                 if (prep_rc == KIMI_BATCH_OK && !sh_use_v7) {
 #if KIMI_VISION
-                    if (engine.pending_vision_inject.num_embeds > 0u) {
+                    if (kimi::vision::chunk_needs_injection(engine.pending_vision_inject, start_pos, M)) {
                         prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
                     } else
 #endif

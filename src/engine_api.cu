@@ -645,7 +645,9 @@ struct EngineInit {
             try {
                 vision_pack = vision_pack.empty() ? std::string(cfg->pack_path) + "/vision.kimi"
                     : vision_pack.substr(0, vision_pack.rfind('/') + 1) + "vision.kimi";
-                vision_bytes = eng->vision.reservation(vision_pack);
+                uint64_t available = 0;
+                if (host_mem_available_bytes(available) == cudaSuccess)
+                    vision_bytes = eng->vision.reservation(vision_pack, available);
             } catch (const std::exception&) { vision_bytes = 0; }
         }
         return !eng->has_ctrl || (cfg->rank
@@ -3906,14 +3908,14 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     return KIMI_FAST_OK;
 }
 
-static bool use_chunk_prefill(const kimi::KimiEngine* eng, uint32_t rows
+static bool use_chunk_prefill(const kimi::KimiEngine* eng, [[maybe_unused]] uint32_t start_pos, uint32_t rows
 #if KIMI_TURBO_PREFILL_DYNK
                               , uint32_t prompt_remaining
 #endif
                               ) {
     bool bulk = rows > 8u;
 #if KIMI_VISION
-    if (eng->pending_vision_inject.num_embeds > 0u) bulk = true;
+    bulk = bulk || kimi::vision::chunk_needs_injection(eng->pending_vision_inject, start_pos, rows);
 #endif
 #if KIMI_TURBO_PREFILL_DYNK
     bulk |= kimi::prefill_dynk::eligible_rows(eng->turbo != nullptr, rows, prompt_remaining) != 0u;
@@ -3977,7 +3979,7 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
 
     // Use blazing-fast v7/v5 Chunked Prefill for all real prompts (> 8 tokens)
     // whenever not in loopback mode (comm_v5 prefill owner-reduce requires real mesh or world=1)!
-    const bool can_chunk_prefill = use_chunk_prefill(eng, num_tokens
+    const bool can_chunk_prefill = use_chunk_prefill(eng, start_pos, num_tokens
 #if KIMI_TURBO_PREFILL_DYNK
                                                     , prompt_remaining
 #endif
@@ -4009,7 +4011,8 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
     }
 #endif
 #if KIMI_VISION
-    if (eng->pending_vision_inject.num_embeds > 0u) return KIMI_FAST_ERR_INVALID_ARG;
+    if (kimi::vision::chunk_needs_injection(eng->pending_vision_inject, start_pos, num_tokens))
+        return KIMI_FAST_ERR_INVALID_ARG;
 #endif
     if (can_chunk_prefill) {
         auto tp0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4847,13 +4850,13 @@ int32_t c1_map_sched_err(SchedStatus st) {
 }
 
 // Workspace of a replicated-path C=1 chunk, agreed on every rank before any reservation.
-int32_t c1_ensure_replicated_ws(kimi::KimiEngine* eng, uint32_t chunk
+int32_t c1_ensure_replicated_ws(kimi::KimiEngine* eng, uint32_t start_pos, uint32_t chunk
 #if KIMI_TURBO_PREFILL_DYNK
                                 , uint32_t prompt_remaining
 #endif
                                 ) {
     int32_t ws_rc = KIMI_BATCH_OK;
-    if (use_chunk_prefill(eng, chunk
+    if (use_chunk_prefill(eng, start_pos, chunk
 #if KIMI_TURBO_PREFILL_DYNK
                           , prompt_remaining
 #endif
@@ -5513,11 +5516,19 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         }
 #endif
 #if KIMI_SHORT_SUFFIX_DECODE_PASS
-        const uint32_t suffix = eng->rdma_enabled && eng->graphs_captured
+        uint32_t suffix = 0u;
+        if (eng->rdma_enabled && eng->graphs_captured) {
+            auto candidate = pass;
+            suffix = kimi::plan_short_suffix(candidate, can_ctx_pf, m.prefill_pos, n_prompt);
 #if KIMI_VISION
-            && eng->pending_vision_inject.num_embeds == 0u
+            if (kimi::vision::chunk_needs_injection(eng->pending_vision_inject, m.prefill_pos, suffix)) {
+                suffix = 0u;
+            } else
 #endif
-            ? kimi::plan_short_suffix(pass, can_ctx_pf, m.prefill_pos, n_prompt) : 0u;
+            {
+                pass = candidate;
+            }
+        }
 #endif
         // P0 #4: Pre-ensure workspace (and batch_arena + DSA scratch on the sharded path) + cross-rank agreement
         // BEFORE scheduler reserve/forward!
@@ -5532,7 +5543,7 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
         } else
 #endif
         {
-            const int32_t ws_rc = can_ctx_pf ? c1_ensure_replicated_ws(eng, pass.len
+            const int32_t ws_rc = can_ctx_pf ? c1_ensure_replicated_ws(eng, m.prefill_pos, pass.len
 #if KIMI_TURBO_PREFILL_DYNK
                                                                     , n_prompt - m.prefill_pos
 #endif

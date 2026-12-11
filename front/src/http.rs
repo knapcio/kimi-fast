@@ -2011,7 +2011,7 @@ impl<'a> ChatOutputPipeline<'a> {
         Self {
             tok,
             decoder: StreamDecoder::new(tok, true),
-            parser: ResponseParser::new(starts_thinking),
+            parser: ResponseParser::with_stops(starts_thinking, &stops),
             stop_filter: StopFilter::new(stops),
             events: Vec::new(),
             legacy_events: Vec::new(),

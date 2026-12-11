@@ -12,6 +12,15 @@ const END_OF_MSG: &str = "<|end_of_msg|>";
 const OPEN_THINK_HTML: &str = "<think>";
 const CLOSE_THINK_HTML: &str = "</think>";
 
+const CONTENT_MARKERS: &[&str] = &[
+    CLOSE_RESP_XTML,
+    OPEN_TOOLS_XTML,
+    OPEN_THINK_XTML,
+    OPEN_THINK_HTML,
+    CLOSE_MSG_XTML,
+    END_OF_MSG,
+];
+
 const OPEN_CALL_PREFIX: &str = "<|open|>call ";
 const CLOSE_CALL_XTML: &str = "<|close|>call<|sep|>";
 const OPEN_ARG_PREFIX: &str = "<|open|>argument ";
@@ -320,6 +329,7 @@ impl ByteSpanQueue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
+    Preamble(usize),
     Thinking,
     Between,
     Content,
@@ -329,6 +339,7 @@ enum State {
 
 /// Streaming parser for Kimi-K3.1-Pro XTML and standard `<think>` outputs.
 pub struct ResponseParser {
+    stops: Vec<String>,
     state: State,
     buf: String,
     spans: ByteSpanQueue,
@@ -338,11 +349,16 @@ pub struct ResponseParser {
 
 impl ResponseParser {
     pub fn new(starts_thinking: bool) -> Self {
+        Self::with_stops(starts_thinking, &[])
+    }
+
+    pub(crate) fn with_stops(starts_thinking: bool, stops: &[String]) -> Self {
         Self {
+            stops: stops.to_vec(),
             state: if starts_thinking {
                 State::Thinking
             } else {
-                State::Content
+                State::Preamble(0)
             },
             buf: String::new(),
             spans: ByteSpanQueue::default(),
@@ -402,9 +418,63 @@ impl ResponseParser {
         self.spans.first_id()
     }
 
+    // When thinking is disabled the model can still close an implicit think block.
+    // Hold its ambiguous opening prose until a marker, user stop, or EOF settles
+    // the channel. Resume scanning at the last possible partial marker per delta.
+    fn resolve_preamble(
+        &mut self,
+        from: usize,
+        eof: bool,
+        emit: &mut impl FnMut(SpannedParseEvent),
+    ) -> bool {
+        const TRANSITION: &str = "<|close|>think<|sep|><|open|>response<|sep|>";
+        let tail = &self.buf[from..];
+        let structural = find_earliest(tail, CONTENT_MARKERS);
+        let opening = find_earliest(tail, &[TRANSITION, OPEN_RESP_XTML]);
+        let marker = structural.into_iter().chain(opening).min_by_key(|&(pos, _)| pos);
+        let plain = match marker {
+            Some((pos, _)) => pos,
+            None if eof => tail.len(),
+            None => safe_prefix_len(tail, CONTENT_MARKERS)
+                .min(safe_prefix_len(tail, &[TRANSITION, OPEN_RESP_XTML])),
+        };
+        let end = from + plain;
+        let stopped = self.stops.iter().any(|stop| {
+            let mut lo = from.saturating_sub(stop.len());
+            while !self.buf.is_char_boundary(lo) {
+                lo -= 1;
+            }
+            self.buf[lo..end].contains(stop)
+        });
+        if !stopped && let Some((_, len)) = marker {
+            let tag = &self.buf[end..end + len];
+            if tag == TRANSITION {
+                if end > 0 {
+                    emit(SpannedParseEvent {
+                        event: ParseEvent::Reasoning(self.buf[..end].to_owned()),
+                        spans: Vec::new(),
+                    });
+                }
+                self.consume(end + len);
+            } else if end == 0 && tag == OPEN_RESP_XTML {
+                self.consume(len);
+            }
+        } else if !stopped && !eof {
+            self.state = State::Preamble(end);
+            return false;
+        }
+        self.state = State::Content;
+        true
+    }
+
     fn drain_into(&mut self, eof: bool, mut emit: impl FnMut(SpannedParseEvent)) {
         loop {
             match self.state {
+                State::Preamble(from) => {
+                    if !self.resolve_preamble(from, eof, &mut emit) {
+                        return;
+                    }
+                }
                 State::Done => {
                     self.buf.clear();
                     self.spans.clear();
@@ -492,15 +562,7 @@ impl ResponseParser {
                     self.state = State::Content;
                 }
                 State::Content => {
-                    let markers = [
-                        CLOSE_RESP_XTML,
-                        OPEN_TOOLS_XTML,
-                        OPEN_THINK_XTML,
-                        OPEN_THINK_HTML,
-                        CLOSE_MSG_XTML,
-                        END_OF_MSG,
-                    ];
-                    if let Some((pos, len)) = find_earliest(&self.buf, &markers) {
+                    if let Some((pos, len)) = find_earliest(&self.buf, CONTENT_MARKERS) {
                         if pos > 0 {
                             let spans = self.spans.take_front(pos).collect();
                             emit(SpannedParseEvent {
@@ -524,7 +586,7 @@ impl ResponseParser {
                     let emit_len = if eof {
                         self.buf.len()
                     } else {
-                        safe_prefix_len(&self.buf, &markers)
+                        safe_prefix_len(&self.buf, CONTENT_MARKERS)
                     };
                     if emit_len > 0 {
                         let spans = self.spans.take_front(emit_len).collect();
@@ -1233,6 +1295,21 @@ mod tests {
         }
         p.finish(&mut evs);
         evs
+    }
+
+    #[test]
+    fn disabled_thinking_holds_captured_prose_until_its_channel_is_known() {
+        let raw = include_str!("../tests/fixtures/vision/corners_700x1400_reply.txt");
+        let (preamble, answer) = raw.split_once("<|close|>think<|sep|><|open|>response<|sep|>").unwrap();
+        let mut parser = ResponseParser::new(false);
+        let mut events = Vec::new();
+        parser.push(preamble, &mut events);
+        parser.push(CLOSE_THINK_XTML, &mut events);
+        assert!(events.is_empty());
+        parser.push(OPEN_RESP_XTML, &mut events);
+        parser.push(answer, &mut events);
+        parser.finish(&mut events);
+        assert_eq!(events, [ParseEvent::Reasoning(preamble.into()), ParseEvent::Content(answer.into())]);
     }
 
     #[test]

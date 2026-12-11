@@ -42,6 +42,25 @@ void test_text_only_noop() {
     CHECK(plan.chunk_count == 0u && plan.dst_bank_rows.empty(), "text-only must plan 0 rows");
 }
 
+// The 700x1400 capture has 25x50 merged rows and a 7-token text tail at 1280.
+void test_captured_prefill_tail() {
+    constexpr uint32_t tail = 1280, rows = 1287 - tail;
+    kimi::vision::InjectDesc text{};
+    std::vector<uint32_t> positions(25 * 50);
+    kimi::vision::InjectDesc image{nullptr, positions.data(), uint32_t(positions.size())};
+    // The path must agree for every possible placement of the image before that tail.
+    for (uint32_t begin = 0; begin + positions.size() <= tail; ++begin) {
+        for (uint32_t i = 0; i < positions.size(); ++i) positions[i] = begin + i;
+        CHECK(kimi::vision::chunk_needs_injection(image, begin, rows), "short image chunk needs v7");
+        CHECK(!kimi::vision::chunk_needs_injection(image, begin, 0), "empty chunk");
+        CHECK(kimi::vision::chunk_needs_injection(image, tail, rows) ==
+              kimi::vision::chunk_needs_injection(text, tail, rows), "text tail must use text dispatch");
+    }
+    positions.back() = tail;
+    CHECK(kimi::vision::chunk_needs_injection(image, tail, rows), "image at first row of tail");
+    CHECK(!kimi::vision::chunk_needs_injection(image, tail + 1, rows - 1), "tail after image");
+}
+
 void test_three_layouts_exact_partition() {
     constexpr uint32_t kRanks = 6u;
     constexpr uint32_t M = 3820u;
@@ -182,6 +201,7 @@ void test_multichunk_and_validation() {
 
 int main() {
     test_text_only_noop();
+    test_captured_prefill_tail();
     test_three_layouts_exact_partition();
     test_multichunk_and_validation();
     std::printf("PASS: test_vision_inject_host\n");

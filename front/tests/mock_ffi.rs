@@ -1081,6 +1081,7 @@ struct UsageReply {
     completion: usize,
     finish: String,
     content: String,
+    reasoning: String,
     entries: Vec<Value>,
 }
 
@@ -1134,6 +1135,7 @@ async fn usage_reply(
             reply.finish = reason.to_owned();
         }
         let message = &choice[if stream { "delta" } else { "message" }];
+        reply.reasoning.push_str(message["reasoning_content"].as_str().unwrap_or_default());
         reply
             .content
             .push_str(message["content"].as_str().unwrap_or_default());
@@ -1142,6 +1144,34 @@ async fn usage_reply(
         }
     }
     reply
+}
+
+#[tokio::test]
+async fn thinking_disabled_replays_captured_preamble_in_json_and_sse() {
+    // One Unicode scalar per mock token splits both transition markers across SSE updates.
+    let raw = include_str!("fixtures/vision/corners_700x1400_reply.txt");
+    let (reasoning, answer) = raw.split_once("<|close|>think<|sep|><|open|>response<|sep|>").unwrap();
+    let mut vocab = serde_json::Map::from_iter([("<unk>".to_owned(), json!(0))]);
+    let ids: Vec<_> = raw.chars().map(|ch| {
+        let next = vocab.len() as u32;
+        vocab.entry(ch.to_string()).or_insert(json!(next)).as_u64().unwrap() as u32
+    }).collect();
+    let tokenizer = KimiTokenizer::from_bytes(&serde_json::to_vec(&json!({
+        "version": "1.0", "model": {"type":"WordLevel", "unk_token":"<unk>", "vocab":vocab},
+        "decoder": {"type":"Fuse"}
+    })).unwrap()).unwrap();
+    let tmp = std::env::temp_dir().join(format!("kimi_implicit_think_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let path = compile_mock_batch_lib(&tmp, &ids, 3);
+    let state = usage_test_state(KimiFastLib::load(Some(&path)).unwrap(), &tmp, tokenizer);
+    for stream in [false, true] {
+        let reply = usage_reply(&state, ids.len(), stream, None).await;
+        assert_eq!(reply.reasoning, reasoning);
+        assert_eq!(reply.content, answer);
+        assert_eq!(reply.entries.len(), answer.chars().count());
+    }
+    drop(state);
+    std::fs::remove_dir_all(tmp).unwrap();
 }
 
 #[tokio::test]
@@ -2311,6 +2341,31 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
             } else {
                 assert_eq!(status, StatusCode::BAD_REQUEST);
                 assert!(body.contains("text-only"));
+            }
+        }
+        #[cfg(feature = "KIMI_VISION")]
+        if enabled && !single {
+            let grid = include_bytes!("fixtures/vision/grid3x3_840x840.png");
+            let mut trailing = grid.to_vec();
+            trailing.push(0);
+            let mut unpadded = base64::encode(grid);
+            assert!(unpadded.ends_with("=="));
+            unpadded.pop();
+            for (payload, error) in [
+                (base64::encode(include_bytes!("fixtures/vision/excess-idat.png")), "invalid PNG"),
+                (base64::encode(trailing), "invalid PNG"),
+                (base64::encode(include_bytes!("fixtures/vision/overlong-side.png")), "source dimensions"),
+                (unpadded, "padding"),
+                ("A".repeat((8_usize << 20).div_ceil(3) * 4), "compressed image"),
+            ] {
+                let req = json!({"messages":[{"role":"user","content":[{"type":"image_url",
+                    "image_url":{"url":format!("data:image/png;base64,{payload}")}}]}]});
+                let (status, body) = read_body(dispatch(Method::POST, "/v1/chat/completions",
+                    &serde_json::to_vec(&req).unwrap(), state.clone()).await).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                let body: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert!(body["error"]["message"].as_str().unwrap().contains(error), "{body}");
             }
         }
         let remote = json!({"messages":[{"role":"user","content":[{"type":"image_url",

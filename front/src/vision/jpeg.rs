@@ -1,4 +1,4 @@
-use super::{Budget, Image, patchify, resize};
+use super::{Image, ResizePlan, patchify, resize};
 use crate::ffi::DlHandle;
 use std::ffi::{c_int, c_ulong, c_void};
 use std::sync::OnceLock;
@@ -66,7 +66,7 @@ impl Drop for Decoder<'_> {
     }
 }
 
-pub(super) fn decode(data: &[u8], budget: &mut Budget) -> Result<(Image, usize, usize), String> {
+fn decoder() -> Result<Decoder<'static>, String> {
     static LIB: OnceLock<Option<TurboJpeg>> = OnceLock::new();
     let lib = LIB
         .get_or_init(TurboJpeg::load)
@@ -76,13 +76,17 @@ pub(super) fn decode(data: &[u8], budget: &mut Budget) -> Result<(Image, usize, 
     if handle.is_null() {
         return Err("cannot initialize JPEG decoder".into());
     }
-    let decoder = Decoder(lib, handle);
+    Ok(Decoder(lib, handle))
+}
+
+pub(super) fn dimensions(data: &[u8]) -> Result<(usize, usize), String> {
+    let Decoder(lib, handle) = &decoder()?;
     let (mut width, mut height, mut subsampling, mut color) = (0, 0, 0, 0);
     let size = c_ulong::try_from(data.len()).map_err(|_| "JPEG too large")?;
     // Header and decode operate on the same immutable compressed bytes. A zero pitch uses packed RGBA.
     if unsafe {
         (lib.header)(
-            decoder.1,
+            *handle,
             data.as_ptr(),
             size,
             &mut width,
@@ -99,20 +103,31 @@ pub(super) fn decode(data: &[u8], budget: &mut Budget) -> Result<(Image, usize, 
     if !(0..=2).contains(&color) {
         return Err("JPEG requires grayscale, RGB or YCbCr color".into());
     }
-    let (w, h) = (width as usize, height as usize);
-    let (nw, nh, gh, gw) = budget.charge(w, h)?;
+    Ok((width as usize, height as usize))
+}
+
+pub(super) fn decode(data: &[u8], plan: ResizePlan) -> Result<Image, String> {
+    let Decoder(lib, handle) = &decoder()?;
+    let ResizePlan {
+        w,
+        h,
+        nw,
+        nh,
+        gh,
+        gw,
+    } = plan;
     let mut rgba = vec![[0u8; 4]; w * h];
     const TJPF_RGBA: c_int = 7;
     const FLAGS: c_int = 4096 | 8192 | 32768; // accurate IDCT, stop on warning, limit progressive scans
     if unsafe {
         (lib.decode)(
-            decoder.1,
+            *handle,
             data.as_ptr(),
-            size,
+            data.len() as c_ulong,
             rgba.as_mut_ptr().cast(),
-            width,
+            w as c_int,
             0,
-            height,
+            h as c_int,
             TJPF_RGBA,
             FLAGS,
         )
@@ -121,5 +136,5 @@ pub(super) fn decode(data: &[u8], budget: &mut Budget) -> Result<(Image, usize, 
         return Err("invalid or unsupported JPEG".into());
     }
     let rgba = resize(rgba, w, h, nw, nh, false, false);
-    Ok((patchify(&rgba, nw, nh, gh, gw), w, h))
+    Ok(patchify(&rgba, nw, nh, gh, gw))
 }

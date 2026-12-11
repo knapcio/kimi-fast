@@ -40,10 +40,18 @@ struct ServingTower {
         return input_bytes + output_bytes + kimi_vision::VisionEncoder::workspace_bytes(largest);
     }
 
-    static uint64_t reservation(const std::string& path) {
+    static uint64_t reservation(const std::string& path, uint64_t available) {
         struct stat st{};
         if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) return 0;
-        return uint64_t(st.st_size) + workspace_bytes();
+        std::string err;
+        // Upload needs both the host copy and the weight slab. Apply that bound
+        // before the verifier allocates from any untrusted file geometry.
+        const auto bytes = kimi_vision::verified_vision_pack_bytes(path.c_str(), available / 2, &err);
+        if (!bytes) {
+            std::fprintf(stderr, "[vision] pack validation failed: %s\n", err.c_str());
+            return 0;
+        }
+        return bytes + workspace_bytes();
     }
 
     bool load(const std::string& path, uint64_t plan_room, uint64_t available, cudaStream_t stream) {

@@ -40,22 +40,9 @@ void prefix_hash_block(const uint32_t* tokens_256, uint64_t* out_lo, uint64_t* o
     *out_hi = h1;
 }
 
-#if KIMI_VISION
-static constexpr uint32_t kSchedVisionPlaceholderId = 163605u;
-static inline bool block_has_vision_placeholder(const uint32_t* blk_tokens) {
-    for (uint32_t i = 0u; i < SCHED_PAGE_TOKENS; i++) {
-        if (blk_tokens[i] == kSchedVisionPlaceholderId) return true;
-    }
-    return false;
-}
-#endif
-
 static PrefixNode* find_exact_child(
     const PrefixTreeCache& cache, uint64_t parent_id, const uint32_t* block_tokens, uint64_t model_prec_id)
 {
-#if KIMI_VISION
-    if (block_has_vision_placeholder(block_tokens)) return nullptr;
-#endif
     uint64_t hlo = 0, hhi = 0;
     prefix_hash_block(block_tokens, &hlo, &hhi);
     PrefixBlockKey key{parent_id, hlo, hhi, model_prec_id};
@@ -1024,19 +1011,6 @@ void prefix_cache_register_completed_blocks(
         return cnt;
     };
 
-#if KIMI_VISION
-    // Stop prefix publication at the first block containing <|media_pad|> (163605) so two prompts
-    // with identical placeholder token IDs but different image pixels can never share cached KV/KDA state.
-    for (uint32_t b = seq.prefix_cached_blocks; b < completed_blocks; b++) {
-        if (b >= seq.kv_pages.size() || size_t(b + 1u) * SCHED_PAGE_TOKENS > seq.tokens.size()) break;
-        if (block_has_vision_placeholder(seq.tokens.data() + size_t(b) * SCHED_PAGE_TOKENS)) {
-            completed_blocks = b;
-            seq.no_prefix_publish = true;
-            break;
-        }
-    }
-    if (completed_blocks <= seq.prefix_cached_blocks) return;
-#endif
     bool allow_kda_ckpt = (max_prefix_kda > 0u);
     if (allow_kda_ckpt && !eng->kda_pool.in_prefix_cache[kda_slot_at_block_end]) {
         // A full cache makes room only for a checkpoint this registration will store: republishing a tip that is

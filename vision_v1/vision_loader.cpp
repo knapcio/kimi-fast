@@ -134,12 +134,14 @@ static std::vector<ExpectedTensor> make_expected_tensors() {
 }
 
 struct ParsedVisionPack {
+    uint64_t file_bytes = 0;
     kimi_v6::PackV6SectionDesc sec{};
     std::vector<uint8_t>       payload;
     std::unordered_map<std::string, uint64_t> offsets;
 };
 
-static bool read_and_verify_pack(const char* pack_path, ParsedVisionPack& out, std::string* err_out) {
+static bool read_and_verify_pack(const char* pack_path, ParsedVisionPack& out, std::string* err_out,
+                                 uint64_t max_file_bytes = UINT64_MAX) {
     if (!pack_path || !pack_path[0]) return fail(err_out, "empty pack_path");
     std::ifstream f(pack_path, std::ios::binary | std::ios::ate);
     if (!f) return fail(err_out, std::string("failed to open ") + pack_path);
@@ -148,6 +150,7 @@ static bool read_and_verify_pack(const char* pack_path, ParsedVisionPack& out, s
         return fail(err_out, "file smaller than 4 KiB PackV6 header");
     }
     const uint64_t fsize = static_cast<uint64_t>(fsize_off);
+    if (fsize > max_file_bytes) return fail(err_out, "vision pack exceeds available memory");
     f.seekg(0, std::ios::beg);
 
     kimi_v6::PackV6Header hdr{};
@@ -258,10 +261,16 @@ static bool read_and_verify_pack(const char* pack_path, ParsedVisionPack& out, s
         if (got_xxh != td.xxh64) return fail(err_out, "tensor XXH64 mismatch for " + exp.name);
         out.offsets.emplace(exp.name, td.offset_in_section);
     }
+    out.file_bytes = fsize;
     return true;
 }
 
 }  // namespace
+
+uint64_t verified_vision_pack_bytes(const char* path, uint64_t max_file_bytes, std::string* err_out) {
+    ParsedVisionPack parsed{};
+    return read_and_verify_pack(path, parsed, err_out, max_file_bytes) ? parsed.file_bytes : 0;
+}
 
 bool verify_vision_pack_host(const char* pack_path, PackVisionSummary* out_summary, std::string* err_out) {
     ParsedVisionPack parsed{};
