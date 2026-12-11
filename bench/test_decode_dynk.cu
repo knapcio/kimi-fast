@@ -1,19 +1,4 @@
-// test_decode_dynk.cu — --turbo decode dynamic K in the C=1 MoE dispatch (KIMI_TURBO_DECODE_DYNK=1 builds).
-//
-// One GPU, one synthetic MoE layer (exact rank*.kimi expert blob layout, random trellis codes, sign-invariant scales,
-// Pre/Post-WHT factored as live), launch_moe_group_dispatch + FC1 + Down as record_moe_ffn_tail runs them. Both modes
-// are exercised (the build compiles one kernel instantiation per mode; the engine launches KIMI_TURBO_DECODE_DYNK_MODE):
-//   1. Exactness: the rewritten topk_ids / topk_gates equal a host reference of the filter (rank, fixed butterfly
-//      sums, keep rule, renormalization) bit for bit, with and without Foveated-EDV (cap 36; dynamic K then runs on
-//      the picks EDV kept, so the reference is applied to the EDV-only launch's picks); the device counters equal the
-//      reference's kept-count histogram and union; mode 1 leaves row 0 bit-identical (picks and MoE output) and does
-//      nothing without the tree flag or at M = 1; dynk_mode 0 is bit-identical to the launch without the switch's
-//      arguments; repeated launches are bit-identical.
-//   2. Report per mode, per routing sharpness (synthetic sigmoid top-16, 3 contexts each) and M = 4 / 8 / 16 rows,
-//      without and with EDV: row 0 identical to full top-16 (mode 1), draft-row relative L2 vs full top-16 (mean /
-//      max), mean experts kept per filtered row, and the unique-expert union read by the grouped dispatch.
-// The outputs are this rank's TP6 slice of the routed MoE sum. Sets CUDA_MODULE_LOADING=EAGER and
-// CUDA_DEVICE_MAX_CONNECTIONS=32 itself (the one-GPU harness settings).
+// Single-GPU C=1 grouped dispatch, FC1 and Down on synthetic TP6 weights and routing.
 #include "kimi_kernels.cuh"
 #include "kimi_moe_decode_wht.h"
 
@@ -35,6 +20,9 @@ int main() {
     return 77;
 }
 #else
+
+#include "../src/kernels_moe_trellis.cu"
+#include "decode_dynk_reference.h"
 
 using namespace kimi;
 
@@ -60,6 +48,10 @@ static int g_fail = 0;
 
 namespace {
 
+using dynk_test::Routing;
+using dynk_test::reference;
+using dynk_test::unique_experts;
+
 constexpr uint32_t W    = KIMI_ROUTED_HIDDEN;
 constexpr uint32_t K    = KIMI_TOP_K;
 constexpr uint32_t E    = KIMI_EXPERTS;
@@ -70,10 +62,18 @@ constexpr uint64_t OFF_SC = 3ull * KIMI_EXPERT_CODES_BYTES;
 constexpr uint32_t SC_GSU = 0u, SC_GSV = 3584u, SC_USU = 4096u, SC_USV = 7680u, SC_DSU = 8192u, SC_DSV = 8704u;
 constexpr uint32_t DROP = 0xFFFFFFFFu;
 constexpr uint32_t EDV_CAP = 36u;  // the --turbo default (KIMI_TURBO_EDV_MAX_U)
-constexpr uint32_t NC = decode_dynk::kCounters;
+constexpr size_t FLUSH_BYTES = 96ull << 20;
+__global__ void flush_l2(const uint4* p, uint32_t* sink) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t sum = 0u;
+    for (uint32_t i = tid; i < FLUSH_BYTES / sizeof(uint4); i += blockDim.x * gridDim.x) {
+        const uint4 v = __ldcg(p + i);
+        sum ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    sink[tid] = sum;
+}
 
 uint16_t f2h(float f) { __half h = __float2half_rn(f); uint16_t b; std::memcpy(&b, &h, 2); return b; }
-uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 
 __global__ void fill_codes_kernel(uint8_t* blob) {
     constexpr uint64_t V4_PER_EXPERT = 3ull * KIMI_EXPERT_CODES_BYTES / 16ull;
@@ -130,32 +130,55 @@ struct Bufs {
     float* out = nullptr;
     KimiStepState* state = nullptr;
     float* pp = nullptr;
+    uint4* flush = nullptr;
+    uint32_t* sink = nullptr;
+    cudaEvent_t start{}, stop{};
+#if KIMI_TURBO_DECODE_DYNK_STATS
     unsigned long long* counts = nullptr;
+#endif
     cudaStream_t st = nullptr;
 };
 
-struct Routing {
-    std::vector<uint32_t> ids;  // [16 * 16], rows >= M ignored
-    std::vector<float> g;
-};
+enum class Rule { Off, Gate, Union };
 
 struct Launch {
-    uint32_t M = 1u;
-    bool tree = true;      // KimiStepState flags bit 1 (tree verify)
-    bool edv = false;      // Foveated-EDV armed (cap EDV_CAP, chain path_prob 0.75^r)
-    uint32_t dynk = 0u;    // dynk_mode: 0 off, 1, 2
-    bool legacy = false;   // launch without the dynk arguments at all
-    uint32_t bound = 0u;   // launch bound (0: M)
+    uint32_t M;
+    bool tree;
+    bool edv;
+    Rule rule;
+    uint32_t bound;
 };
 
-struct Result {
-    std::vector<float> out;    // [M, W]
-    std::vector<uint32_t> ids; // [256] after dispatch
-    std::vector<float> g;
-    unsigned long long c[NC] = {};
+struct Result : Routing {
+    uint32_t groups = 0u;
+    std::vector<float> out;
+#if KIMI_TURBO_DECODE_DYNK_STATS
+    unsigned long long c[decode_dynk::kCounters]{};
+#endif
 };
 
-Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch& L) {
+// All three percentages instantiate the serving kernel. The configured union-aware arm also goes
+// through the public launcher to cover the engine entry point.
+template <uint32_t Pct, bool Aware>
+void dispatch(const Bufs& b, const MoeDecodeWht* w, const Launch& L) {
+    const bool edv = L.edv && L.bound >= 2u;
+    const bool pre = moe_dec_prewht_on(w);
+    const uint32_t grid = pre ? 1u + (L.bound * 28u + 7u) / 8u : 1u;
+    auto launch = launch_dispatch_dynk<false, Pct, Aware>;
+#if KIMI_TURBO_FC1_BTAB
+    if (moe_dec_fc1_mode(w, true, L.bound * K).packed_fc1) launch = launch_dispatch_dynk<true, Pct, Aware>;
+#endif
+    launch(edv, true, grid, b.st, b.ids, b.gates, b.groups, b.ng, b.state,
+        L.bound, pre ? b.x : nullptr, pre ? w->sign_in_mask : nullptr, pre ? w->x_wht : nullptr,
+        edv ? b.pp : nullptr, EDV_CAP
+#if KIMI_TURBO_DECODE_DYNK_STATS
+        , b.counts
+#endif
+        );
+}
+
+template <uint32_t Pct>
+Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch& L, float* us = nullptr) {
     CK(cudaMemcpyAsync(b.ids, R.ids.data(), NP * 4u, cudaMemcpyHostToDevice, b.st));
     CK(cudaMemcpyAsync(b.gates, R.g.data(), NP * 4u, cudaMemcpyHostToDevice, b.st));
     KimiStepState s{};
@@ -168,112 +191,66 @@ Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch&
         for (uint32_t i = 1; i < MAXM; i++) pp[i] = pp[i - 1] * 0.75f;
     }
     CK(cudaMemcpyAsync(b.pp, pp, sizeof(pp), cudaMemcpyHostToDevice, b.st));
-    CK(cudaMemsetAsync(b.counts, 0, NC * sizeof(unsigned long long), b.st));
-    CK(cudaMemsetAsync(b.out, 0xFF, size_t(MAXM) * W * 4u, b.st));  // NaN canary
-    const uint32_t em = L.bound ? L.bound : L.M;
-    const uint32_t mg = std::min<uint32_t>(256u, em * K);
-    const float* epp = L.edv ? b.pp : nullptr;
-    const uint32_t cap = L.edv ? EDV_CAP : 0u;
-    if (L.legacy) {
-        launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, w, b.x, epp, cap, true);
-    } else {
-        launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, w, b.x, epp, cap, true, L.dynk,
-                                  b.counts);
+#if KIMI_TURBO_DECODE_DYNK_STATS
+    CK(cudaMemsetAsync(b.counts, 0, sizeof(Result{}.c), b.st));
+#endif
+    CK(cudaMemsetAsync(b.out, 0xff, size_t(MAXM) * W * 4u, b.st));
+    const uint32_t em = L.bound, mg = em * K;
+#if KIMI_TURBO_FC1_BTAB
+    const auto fc1_mode = moe_dec_fc1_mode(w, true, mg);
+#else
+    const auto fc1_mode = w;
+#endif
+    if (us) {
+        flush_l2<<<192, 256, 0, b.st>>>(b.flush, b.sink);
+        CK(cudaEventRecord(b.start, b.st));
     }
-    launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, mg, b.btab, b.st, w, MoeLayout::Full, b.partials, em);
+    if (L.rule == Rule::Off || (L.rule == Rule::Union && Pct == decode_dynk::kPct)) {
+        launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, fc1_mode, b.x, L.edv ? b.pp : nullptr,
+                                  L.edv ? EDV_CAP : 0u, true, L.rule != Rule::Off
+#if KIMI_TURBO_DECODE_DYNK_STATS
+                                  , b.counts
+#endif
+                                  );
+    } else if (L.rule == Rule::Union) {
+        dispatch<Pct, true>(b, w, L);
+    } else {
+        dispatch<Pct, false>(b, w, L);
+    }
+    launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, mg, b.btab, b.st, fc1_mode, MoeLayout::Full, b.partials, em);
     launch_moe_tp6_k1p5_down_quadob(b.btab, b.blob, b.groups, b.ng, mg, b.out, b.st, b.partials, b.state, em, b.ids,
                                     false, w);
     CK(cudaGetLastError());
+    if (us) {
+        CK(cudaEventRecord(b.stop, b.st));
+        CK(cudaEventSynchronize(b.stop));
+        CK(cudaEventElapsedTime(us, b.start, b.stop));
+        *us *= 1000.0f;
+        return {};
+    }
     CK(cudaStreamSynchronize(b.st));
     Result r;
+    CK(cudaMemcpy(&r.groups, b.ng, sizeof(r.groups), cudaMemcpyDeviceToHost));
     r.out.resize(size_t(L.M) * W);
     r.ids.resize(NP);
     r.g.resize(NP);
     CK(cudaMemcpy(r.out.data(), b.out, r.out.size() * 4u, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(r.ids.data(), b.ids, NP * 4u, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(r.g.data(), b.gates, NP * 4u, cudaMemcpyDeviceToHost));
+#if KIMI_TURBO_DECODE_DYNK_STATS
     CK(cudaMemcpy(r.c, b.counts, sizeof(r.c), cudaMemcpyDeviceToHost));
+#endif
     return r;
 }
 
-// ---- Host reference of moe_decode_dynk_filter (same arithmetic order) ----
-// __shfl_down_sync(width 16) tree with distances 8, 4, 2, 1: lane 0's value.
-float bsum(const float* in) {
-    float v[16];
-    std::memcpy(v, in, sizeof(v));
-    for (uint32_t d = 8u; d > 0u; d >>= 1u) {
-        float n[16];
-        for (uint32_t k = 0; k < 16u; k++) n[k] = v[k] + (k + d < 16u ? v[k + d] : v[k]);
-        std::memcpy(v, n, sizeof(v));
-    }
-    return v[0];
-}
-
-struct HostOut {
-    std::vector<uint32_t> ids;
-    std::vector<float> g;
-    unsigned long long hist[3] = {};
-};
-
-HostOut dynk_host(uint32_t mode, uint32_t M, bool tree, const std::vector<uint32_t>& ids_in,
-                  const std::vector<float>& g_in) {
-    HostOut o;
-    o.ids = ids_in;
-    o.g = g_in;
-    for (uint32_t r = 0; r < M; r++) {
-        if (!decode_dynk::row_filtered(mode, r, M, tree)) continue;
-        bool live[16], bad = false;
-        float gv[16], m4[16], m8[16];
-        uint32_t rank[16];
-        for (uint32_t k = 0; k < K; k++) {
-            const uint32_t t = r * K + k;
-            live[k] = o.ids[t] < E;
-            bad = bad || (live[k] && !(std::isfinite(o.g[t]) && o.g[t] >= 0.0f));
-            gv[k] = live[k] ? o.g[t] : 0.0f;
-        }
-        for (uint32_t k = 0; k < K; k++) {
-            uint32_t n = 0u;
-            const uint32_t ek = o.ids[r * K + k];
-            for (uint32_t i = 0; i < K; i++) {
-                const uint32_t ei = live[i] ? o.ids[r * K + i] : DROP;
-                n += (ei < E && (gv[i] > gv[k] || (gv[i] == gv[k] && (ei < ek || (ei == ek && i < k))))) ? 1u : 0u;
-            }
-            rank[k] = n;
-            m4[k] = rank[k] < 4u ? gv[k] : 0.0f;
-            m8[k] = rank[k] < 8u ? gv[k] : 0.0f;
-        }
-        const float total = bsum(gv), mass4 = bsum(m4), mass8 = bsum(m8);
-        const uint32_t keep = (!bad && total > 0.0f && std::isfinite(total))
-                                  ? decode_dynk::keep_count(mode, mass4, mass8, total) : 16u;
-        o.hist[decode_dynk::keep_counter(keep)]++;
-        if (keep == 16u) continue;
-        const float kept = keep == 4u ? mass4 : mass8;
-        for (uint32_t k = 0; k < K; k++) {
-            const uint32_t t = r * K + k;
-            if (!live[k]) continue;
-            if (rank[k] < keep) {
-                o.g[t] = (kept == total) ? o.g[t] : (o.g[t] / kept) * total;
-            } else {
-                o.ids[t] = DROP;
-                o.g[t] = 0.0f;
-            }
-        }
-    }
-    return o;
-}
-
-uint32_t unique_experts(const std::vector<uint32_t>& ids, uint32_t M) {
-    std::vector<uint8_t> seen(E, 0);
-    uint32_t u = 0;
-    for (uint32_t t = 0; t < M * K; t++) if (ids[t] < E && !seen[ids[t]]) { seen[ids[t]] = 1; u++; }
-    return u;
-}
-
+#if KIMI_TURBO_DECODE_DYNK_STATS
 uint32_t row_live(const std::vector<uint32_t>& ids, uint32_t r) {
     uint32_t n = 0u;
     for (uint32_t k = 0; k < K; k++) n += ids[r * K + k] < E ? 1u : 0u;
     return n;
 }
+
+#endif
 
 // Sigmoid top-16 routing for M rows of one context: logits = -4 + scale * (rho * base + sqrt(1 - rho^2) * z_r),
 // gates = the top-16 sigmoid scores normalized to sum 1, sorted descending. A larger scale concentrates the mass.
@@ -312,142 +289,167 @@ double rel_l2(const std::vector<float>& ref, const std::vector<float>& got, uint
     return rr > 0.0 ? std::sqrt(dd / rr) : 0.0;
 }
 
-uint32_t pick_diff(const Result& got, const HostOut& want, uint32_t M) {
-    uint32_t bad = 0u;
-    for (uint32_t t = 0; t < M * K; t++) bad += (got.ids[t] != want.ids[t] || fbits(got.g[t]) != fbits(want.g[t]));
-    return bad;
-}
-
-// ---------------------------------------------------------------- 1: exactness
-void exactness(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
-    uint32_t cases = 0u, cut = 0u;
-    for (uint32_t mode : {1u, 2u}) {
-        for (float scale : {1.5f, 3.0f, 6.0f}) {
-            for (uint32_t M : {1u, 2u, 5u, 8u, 16u}) {
-                const Routing R = make_routing(rng, M, 0.6f, scale);
-                for (bool edv : {false, true}) {
-                    for (uint32_t bound : {0u, MAXM}) {
-                        Launch base{M, true, edv, 0u, false, bound};
-                        const Result ref = run(b, w, R, base);  // EDV only (or nothing): the filter's input
-                        Launch L = base;
-                        L.dynk = mode;
-                        const Result got = run(b, w, R, L);
-                        const HostOut want = dynk_host(mode, M, true, ref.ids, ref.g);
-                        cases++;
-                        const uint32_t bad = pick_diff(got, want, M);
-                        EXPECT(bad == 0u, "mode %u scale %.1f M=%u edv=%d bound=%u: %u picks differ from the reference",
-                               mode, scale, M, int(edv), bound, bad);
-                        const bool active = mode == 2u || M >= 2u;
-                        const unsigned long long u = unique_experts(want.ids, M);
-                        EXPECT(got.c[0] == want.hist[0] && got.c[1] == want.hist[1] && got.c[2] == want.hist[2] &&
-                                   got.c[decode_dynk::kCountUnion] == (active ? u : 0ull) &&
-                                   got.c[decode_dynk::kCountLaunches] == (active ? 1ull : 0ull),
-                               "mode %u M=%u edv=%d: counters %llu/%llu/%llu u=%llu n=%llu, expected %llu/%llu/%llu "
-                               "u=%llu", mode, M, int(edv), got.c[0], got.c[1], got.c[2], got.c[3], got.c[4],
-                               want.hist[0], want.hist[1], want.hist[2], active ? u : 0ull);
-                        if (mode == 1u) {
-                            bool row0 = rows_equal(ref.out, got.out, 0u);
-                            for (uint32_t k = 0; k < K; k++)
-                                row0 = row0 && got.ids[k] == ref.ids[k] && fbits(got.g[k]) == fbits(ref.g[k]);
-                            EXPECT(row0, "mode 1 M=%u edv=%d: row 0 not bit-identical", M, int(edv));
-                        }
-                        if (unique_experts(got.ids, M) < unique_experts(ref.ids, M)) cut++;
-                        for (uint32_t r = 0; r < M; r++) {
-                            double s0 = 0.0, s1 = 0.0;
-                            for (uint32_t k = 0; k < K; k++) { s0 += ref.g[r * K + k]; s1 += got.g[r * K + k]; }
-                            EXPECT(std::fabs(s1 - s0) <= 1e-5 * std::max(1.0, s0), "mode %u M=%u row %u: gate sum %.8f "
-                                   "vs %.8f", mode, M, r, s1, s0);
-                        }
-                        bool fin = true;
-                        for (float v : got.out) fin = fin && std::isfinite(v);
-                        EXPECT(fin, "mode %u M=%u: non-finite output", mode, M);
-                        if (scale == 3.0f && M == 8u && bound == 0u) {
-                            const Result again = run(b, w, R, L);
-                            EXPECT(again.ids == got.ids && std::memcmp(again.out.data(), got.out.data(),
-                                                                       got.out.size() * 4u) == 0,
-                                   "mode %u edv=%d: not bit-deterministic", mode, int(edv));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    std::printf("  host-reference exactness: %u cases (%u with a smaller union), counters, gate sums, mode-1 row 0 "
-                "0-ULP\n", cases, cut);
-
-    // No-op cases: bit-identical to the launch without the switch's arguments.
-    const Routing R = make_routing(rng, MAXM, 0.6f, 6.0f);
-    for (uint32_t M : {1u, 6u, 16u}) {
-        for (bool edv : {false, true}) {
-            const Result legacy = run(b, w, R, Launch{M, true, edv, 0u, true, 0u});
-            const Result off = run(b, w, R, Launch{M, true, edv, 0u, false, 0u});
-            EXPECT(legacy.ids == off.ids && std::memcmp(legacy.out.data(), off.out.data(), off.out.size() * 4u) == 0 &&
-                       off.c[0] + off.c[1] + off.c[2] + off.c[3] + off.c[4] == 0ull,
-                   "M=%u edv=%d: dynk_mode 0 differs from the default launch", M, int(edv));
-            const Result flat = run(b, w, R, Launch{M, false, edv, 1u, false, 0u});
-            const Result plain = run(b, w, R, Launch{M, false, edv, 0u, false, 0u});
-            EXPECT(flat.ids == plain.ids &&
-                       std::memcmp(flat.out.data(), plain.out.data(), plain.out.size() * 4u) == 0,
-                   "M=%u edv=%d: mode 1 without the tree flag changed the step", M, int(edv));
-        }
-    }
-    const Result m1 = run(b, w, R, Launch{1u, true, false, 1u, false, 0u});
-    const Result m0 = run(b, w, R, Launch{1u, true, false, 0u, false, 0u});
-    EXPECT(m1.ids == m0.ids && rows_equal(m0.out, m1.out, 0u), "mode 1 at M = 1 changed the step");
-    std::printf("  no-op cases (dynk_mode 0, mode 1 without tree flag or at M = 1): bit-identical\n");
-}
-
-// ---------------------------------------------------------------- 2: report
-struct Acc {
-    double rel_sum = 0.0, rel_max = 0.0;
-    uint32_t rel_n = 0u, row0_bad = 0u, row0_n = 0u;
-    double kept_sum = 0.0, union_full = 0.0, union_got = 0.0;
-    uint32_t kept_n = 0u, runs = 0u;
+struct Metrics {
+    uint32_t experts = 0u, groups = 0u;
+    double mean_mass = 1.0, min_mass = 1.0, rel_max = 0.0;
 };
 
-void report(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
-    std::printf("  %-4s %-5s %-4s %-3s | %-12s | %-21s | %-9s | %-15s\n", "mode", "scale", "M", "edv", "row 0 0-ULP",
-                "draft rel_L2 mean/max", "kept/row", "union full->dyn");
-    for (uint32_t mode : {1u, 2u}) {
-        for (float scale : {1.5f, 3.0f, 6.0f}) {
-            for (uint32_t M : {4u, 8u, 16u}) {
-                for (bool edv : {false, true}) {
-                    Acc a;
-                    for (uint32_t ctx = 0; ctx < 3u; ctx++) {
-                        const Routing R = make_routing(rng, M, 0.6f, scale);
-                        const Result full = run(b, w, R, Launch{M, true, false, 0u, false, 0u});
-                        const Result base = run(b, w, R, Launch{M, true, edv, 0u, false, 0u});
-                        const Result got = run(b, w, R, Launch{M, true, edv, mode, false, 0u});
-                        a.runs++;
-                        a.row0_n++;
-                        a.row0_bad += rows_equal(full.out, got.out, 0u) ? 0u : 1u;
-                        for (uint32_t r = 1; r < M; r++) {
-                            const double x = rel_l2(full.out, got.out, r);
-                            a.rel_sum += x;
-                            a.rel_max = std::max(a.rel_max, x);
-                            a.rel_n++;
-                        }
-                        for (uint32_t r = 0; r < M; r++) {
-                            if (!decode_dynk::row_filtered(mode, r, M, true)) continue;
-                            a.kept_sum += row_live(got.ids, r);
-                            a.kept_n++;
-                        }
-                        a.union_full += unique_experts(base.ids, M);
-                        a.union_got += unique_experts(got.ids, M);
-                    }
-                    if (mode == 1u) EXPECT(a.row0_bad == 0u, "mode 1 scale %.1f M=%u edv=%d: row 0 differs", scale, M,
-                                           int(edv));
-                    char row0[16];
-                    std::snprintf(row0, sizeof(row0), "%u/%u", a.row0_n - a.row0_bad, a.row0_n);
-                    std::printf("  %-4u %-5.1f %-4u %-3s | %-12s | %9.4f / %9.4f | %9.2f | %6.1f -> %6.1f\n", mode,
-                                scale, M, edv ? "on" : "off", row0, a.rel_n ? a.rel_sum / a.rel_n : 0.0, a.rel_max,
-                                a.kept_n ? a.kept_sum / a.kept_n : 0.0, a.union_full / a.runs, a.union_got / a.runs);
-                }
+template <uint32_t pct>
+Metrics check(const Bufs& b, const MoeDecodeWht* w, const Result& base, const Result& got, const Launch& L) {
+    const bool active = L.rule != Rule::Off && L.tree && L.M >= 2u;
+    const Routing want = active ? reference(base, L.M, pct, L.rule == Rule::Union) : Routing{base.ids, base.g};
+    EXPECT(want.ids == got.ids && std::memcmp(want.g.data(), got.g.data(), NP * sizeof(float)) == 0,
+           "reference picks M=%u bound=%u pct=%u rule=%d", L.M, L.bound, pct, int(L.rule));
+    EXPECT(rows_equal(base.out, got.out, 0u), "root output M=%u pct=%u", L.M, pct);
+    Launch replay = L;
+    replay.edv = false;
+    replay.rule = Rule::Off;
+    const auto expected = active ? run<pct>(b, w, want, replay).out : base.out;
+    for (uint32_t r = 0u; r < L.M; ++r)
+        EXPECT(rows_equal(expected, got.out, r), "MoE output M=%u row=%u pct=%u rule=%d", L.M, r, pct, int(L.rule));
+    Metrics m;
+    m.experts = unique_experts(got.ids, L.M);
+    m.groups = dynk_test::group_count(got.ids, L.M);
+    EXPECT(m.groups == got.groups, "dispatch group count M=%u", L.M);
+    double sum = 0.0;
+    for (uint32_t r = 1; r < L.M; ++r) {
+        double kept = 0.0, total = 0.0, renorm = 0.0;
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t i = r * K + k;
+            if (base.ids[i] < E) total += base.g[i];
+            if (got.ids[i] < E) {
+                kept += base.g[i];
+                renorm += got.g[i];
+            }
+        }
+        const double frac = total > 0.0 ? kept / total : 1.0;
+        EXPECT(frac + 1e-6 >= pct / 100.0 && std::fabs(renorm - total) <= 1e-5, "retained mass M=%u r=%u", L.M, r);
+        m.min_mass = std::min(m.min_mass, frac);
+        sum += frac;
+        m.rel_max = std::max(m.rel_max, rel_l2(base.out, got.out, r));
+    }
+    if (L.M > 1u) m.mean_mass = sum / (L.M - 1u);
+    EXPECT(std::all_of(got.out.begin(), got.out.end(), [](float v){return std::isfinite(v);}), "nonfinite MoE output");
+#if KIMI_TURBO_DECODE_DYNK_STATS
+    uint32_t picks = 0u;
+    for (uint32_t r = 1; r < L.M; ++r) picks += row_live(got.ids, r);
+    EXPECT(got.c[decode_dynk::kCountLaunches] == unsigned(active) &&
+           got.c[decode_dynk::kCountRows] == (active ? L.M - 1u : 0u) &&
+           got.c[decode_dynk::kCountPicks] == (active ? picks : 0u) &&
+           got.c[decode_dynk::kCountUnion] == (active ? m.experts : 0u), "device counters");
+#endif
+    return m;
+}
+
+template <uint32_t Pct>
+void check_edv_cap(const Bufs& b, const MoeDecodeWht* w) {
+    // All 48 experts are distinct. EDV pins the root and slot zero of each draft.
+    // Row 1 has the higher path probability. Row 2 wins its remaining places in expert-ID order.
+    Routing input{std::vector<uint32_t>(NP, DROP), std::vector<float>(NP)};
+    for (uint32_t i = 0; i < 3u * K; ++i) {
+        input.ids[i] = i;
+        input.g[i] = 1.0f / K;
+    }
+    Launch L{3u, true, true, Rule::Off, MAXM};
+    const Result base = run<Pct>(b, w, input, L);
+    for (uint32_t i = 0; i < 3u * K; ++i) {
+        const uint32_t expected_id = i < 36u ? i : DROP;
+        const float expected_gate = i < 32u ? 1.0f / K : (i < 36u ? 0.25f : 0.0f);
+        EXPECT(base.ids[i] == expected_id && base.g[i] == expected_gate, "EDV survivor slot=%u", i);
+    }
+    for (Rule rule : {Rule::Gate, Rule::Union}) {
+        L.rule = rule;
+        check<Pct>(b, w, base, run<Pct>(b, w, input, L), L);
+    }
+}
+
+void check_group_fallback(const Bufs& b, const MoeDecodeWht* w) {
+    const Routing input = dynk_test::top_four_routes(9u);
+    Launch L{9u, true, true, Rule::Off, 9u};
+    const Result base = run<85u>(b, w, input, L);
+    L.rule = Rule::Gate;
+    const Result gate = run<85u>(b, w, input, L);
+    check<85u>(b, w, base, gate, L);
+    L.rule = Rule::Union;
+    const Result aware = run<85u>(b, w, input, L);
+    const Metrics cost = check<85u>(b, w, base, aware, L);
+    EXPECT(gate.groups == 20u && cost.groups == 20u && cost.experts == 20u &&
+           aware.ids == gate.ids && aware.g == gate.g, "nine-row group fallback at 85%%");
+}
+
+template <uint32_t Pct>
+void exactness(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
+    check_edv_cap<Pct>(b, w);
+    check_group_fallback(b, w);
+    if constexpr (Pct != 75u) {
+        const Routing input = dynk_test::overlap_routes(3u);
+        Launch L{3u, true, true, Rule::Off, 3u};
+        const Result base = run<75u>(b, w, input, L);
+        L.rule = Rule::Union;
+        EXPECT(check<75u>(b, w, base, run<75u>(b, w, input, L), L).experts == 29u,
+               "three-row union at 75%%");
+    }
+    if constexpr (Pct >= 75u && Pct <= 85u) {
+        const Routing R = dynk_test::top_four_routes();
+        Launch L{2u, true, true, Rule::Off, 2u};
+        const Result base = run<Pct>(b, w, R, L);
+        L.rule = Rule::Gate;
+        EXPECT(check<Pct>(b, w, base, run<Pct>(b, w, R, L), L).experts == 20u, "expected gate-only top four");
+        L.rule = Rule::Union;
+        EXPECT(check<Pct>(b, w, base, run<Pct>(b, w, R, L), L).experts == 19u, "expected root picks outside the top four");
+    }
+    for (uint32_t M : {1u, 2u, 3u, 5u, 8u, 15u, 16u}) {
+        const Routing R = M == 2u || M == 3u ? dynk_test::overlap_routes(M) : make_routing(rng, M, 0.6f, 3.0f);
+        for (bool edv : {false, true}) for (bool tree : {false, true}) {
+            Launch L{M, tree, edv, Rule::Off, MAXM};
+            const Result base = run<Pct>(b, w, R, L);
+            L.rule = Rule::Gate;
+            const auto gate = check<Pct>(b, w, base, run<Pct>(b, w, R, L), L);
+            L.rule = Rule::Union;
+            const Result got = run<Pct>(b, w, R, L);
+            const auto aware = check<Pct>(b, w, base, got, L);
+            EXPECT(aware.experts <= gate.experts && aware.groups <= gate.groups, "dispatch work increased");
+            if (tree && M == 2u && Pct >= 75u && Pct <= 85u)
+                EXPECT(gate.experts == 17u && aware.experts == 16u, "expected to eliminate the private expert");
+            if (tree && M == 3u && Pct >= 75u && Pct <= 85u) {
+                const uint32_t shared_only = (Pct * 15u + 85u) / 86u;
+                const uint32_t with_private = 2u + ((Pct - 14u) * 15u + 85u) / 86u;
+                EXPECT(gate.experts == 33u && aware.experts == 16u + std::min(shared_only, with_private),
+                       "three-row union pct=%u", Pct);
+            }
+            if (tree && M == 8u) {
+                const Result again = run<Pct>(b, w, R, L);
+                EXPECT(again.ids == got.ids && !std::memcmp(again.g.data(), got.g.data(), NP * sizeof(float)) &&
+                       !std::memcmp(again.out.data(), got.out.data(), got.out.size() * sizeof(float)), "repeatability");
             }
         }
     }
-    std::printf("  (union full: the dispatch without dynamic K, i.e. top-16 or EDV's cap; draft rel_L2 vs full top-16 "
-                "without EDV; row 0 of mode 2 is filtered too)\n");
+}
+
+template <uint32_t Pct>
+void report(const Bufs& b, const MoeDecodeWht* w, const Routing& R, uint32_t M, float scale) {
+    Launch L{M, true, true, Rule::Off, M};
+    const Result base = run<Pct>(b, w, R, L);
+    L.rule = Rule::Gate;
+    const Metrics gate = check<Pct>(b, w, base, run<Pct>(b, w, R, L), L);
+    L.rule = Rule::Union;
+    const Metrics aware = check<Pct>(b, w, base, run<Pct>(b, w, R, L), L);
+    EXPECT(aware.experts <= gate.experts && aware.groups <= gate.groups, "dispatch work grew M=%u pct=%u", M, Pct);
+    const Rule rules[] = {Rule::Off, Rule::Gate, Rule::Union};
+    float times[3][15];
+    for (uint32_t it = 0; it < 18u; ++it) for (uint32_t j = 0; j < 3u; ++j) {
+        const uint32_t arm = (it + j) % 3u;
+        L.rule = rules[arm];
+        float us;
+        run<Pct>(b, w, R, L, &us);
+        if (it >= 3u) times[arm][it - 3u] = us;
+    }
+    for (auto& arm : times) std::sort(arm, arm + 15);
+    std::printf("M=%2u scale=%.1f pct=%u U(off/gate/union)=%u/%u/%u groups=%u/%u/%u mass_mean(gate/union)=%.5f/%.5f "
+                "mass_min=%.5f/%.5f rel_L2_max=%.5f/%.5f us(off/gate/union)=%.2f/%.2f/%.2f\n",
+                M, scale, Pct, unique_experts(base.ids, M), gate.experts, aware.experts, base.groups, gate.groups, aware.groups,
+                gate.mean_mass, aware.mean_mass, gate.min_mass, aware.min_mass, gate.rel_max, aware.rel_max,
+                times[0][7], times[1][7], times[2][7]);
 }
 
 }  // namespace
@@ -456,8 +458,6 @@ int main() {
     // One-GPU harness settings, before the first CUDA call.
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 1);
-    std::printf("=== --turbo decode dynamic K (build mode %u, threshold %u%%; modes 1 and 2 tested) ===\n",
-                decode_dynk::kMode, decode_dynk::kPct);
     std::mt19937 rng(20261211u);
     Bufs b;
     CK(cudaStreamCreateWithFlags(&b.st, cudaStreamNonBlocking));
@@ -473,7 +473,14 @@ int main() {
     CK(cudaMalloc(&b.state, sizeof(KimiStepState)));
     CK(cudaMemset(b.state, 0, sizeof(KimiStepState)));
     CK(cudaMalloc(&b.pp, MAXM * 4u));
-    CK(cudaMalloc(&b.counts, NC * sizeof(unsigned long long)));
+#if KIMI_TURBO_DECODE_DYNK_STATS
+    CK(cudaMalloc(&b.counts, sizeof(Result{}.c)));
+#endif
+    CK(cudaEventCreate(&b.start));
+    CK(cudaEventCreate(&b.stop));
+    CK(cudaMalloc(&b.flush, FLUSH_BYTES));
+    CK(cudaMemset(b.flush, 0x5a, FLUSH_BYTES));
+    CK(cudaMalloc(&b.sink, 192u * 256u * sizeof(uint32_t)));
 
     const std::vector<uint16_t> sc = make_scales(rng);
     fill_codes_kernel<<<1024, 256>>>(b.blob);
@@ -491,14 +498,31 @@ int main() {
     MoeDecodeWhtTable t;
     const uint8_t* blobs[1] = {b.blob};
     EXPECT(t.build(blobs, 1u, true, true, b.st), "synthetic layer: WHT table build failed");
-    std::printf("[1] exactness (baseline per-expert WHT and Pre/Post-WHT factored)\n");
-    for (const MoeDecodeWht* w : {static_cast<const MoeDecodeWht*>(nullptr), t.get(0u)}) exactness(b, w, rng);
-    std::printf("[2] quality / union report (Pre/Post-WHT factored, as live; 3 contexts per cell)\n");
-    report(b, t.get(0u), rng);
+    if (g_fail) return 1;
+    const MoeDecodeWht* w = t.get(0u);
+#ifdef KIMI_HAS_PREFILL_V7
+    EXPECT(moe_dec_prewht_on(w) && moe_dec_postwht_mask(w), "synthetic layer must verify both WHT sides");
+    if (g_fail) return 1;
+#endif
+    exactness<decode_dynk::kPct>(b, nullptr, rng);
+    if (w) exactness<decode_dynk::kPct>(b, w, rng);
+    for (uint32_t M = 1u; M <= MAXM; ++M) {
+        for (float scale : {1.5f, 3.0f, 6.0f}) {
+            const Routing R = make_routing(rng, M, 0.6f, scale);
+            report<75u>(b, w, R, M, scale);
+            report<80u>(b, w, R, M, scale);
+            report<85u>(b, w, R, M, scale);
+        }
+    }
     t.release();
 
     cudaFree(b.blob); cudaFree(b.x); cudaFree(b.ids); cudaFree(b.gates); cudaFree(b.groups); cudaFree(b.ng);
-    cudaFree(b.btab); cudaFree(b.partials); cudaFree(b.out); cudaFree(b.state); cudaFree(b.pp); cudaFree(b.counts);
+    cudaFree(b.btab); cudaFree(b.partials); cudaFree(b.out); cudaFree(b.state); cudaFree(b.pp);
+#if KIMI_TURBO_DECODE_DYNK_STATS
+    cudaFree(b.counts);
+#endif
+    cudaFree(b.flush); cudaFree(b.sink);
+    cudaEventDestroy(b.start); cudaEventDestroy(b.stop);
     cudaStreamDestroy(b.st);
     std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
     return g_fail ? 1 : 0;

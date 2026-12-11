@@ -656,11 +656,7 @@ __host__ __device__ __forceinline__ float moe_edv_renorm_gate(float g, float kep
 // picks become id 0xFFFFFFFF / gate 0 and kept draft-row gates are sanitized (moe_edv_sanitize_gate) and, with
 // edv_renorm, renormalized (moe_edv_renorm_gate); without it they keep their sanitized router value (the dropped
 // mass is simply lost). Row 0 stays bit-identical to full top-16. edv_max_u must stay below 2^31.
-// KIMI_TURBO_DECODE_DYNK builds (kimi_decode_dynk.h): dynk_mode 1 / 2 (the caller passes decode_dynk::launch_mode)
-// then cuts each filtered row to 4 / 8 / 16 experts by its gate mass, AFTER the EDV filter, on the picks EDV kept
-// (so the union read is at most EDV's), rewriting topk_ids / topk_gates the same way; dynk_counts (device
-// [decode_dynk::kCounters], may be null) accumulates the kept-count histogram and the union size. dynk_mode 0 launches
-// the default (or EDV) kernel of a build without the switch.
+// Turbo dynamic K filters tree draft rows after EDV. Statistics count actual surviving picks and unique experts.
 void launch_moe_group_dispatch(
     const uint32_t* topk_ids,        // [M, 16]
     const float* topk_gates,         // [M, 16]
@@ -675,8 +671,10 @@ void launch_moe_group_dispatch(
     uint32_t edv_max_u = 0u,                   // ... unique-expert cap; 0 / nullptr = default dispatch
     bool edv_renorm = true                     // ... rescale kept draft-row gates to the original row sum
 #if KIMI_TURBO_DECODE_DYNK
-    , uint32_t dynk_mode = 0u                  // --turbo decode dynamic K: 0 off, 1 draft rows, 2 all rows
+    , bool dynk = false
+#if KIMI_TURBO_DECODE_DYNK_STATS
     , unsigned long long* dynk_counts = nullptr
+#endif
 #endif
     );
 

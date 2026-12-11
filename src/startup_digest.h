@@ -267,33 +267,25 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
-// work/a151-n8-decode-dynk, --turbo decode dynamic K (include/kimi_decode_dynk.h):
-//   bit 16       KIMI_TURBO_DECODE_DYNK compiled (set with or without --turbo: startup-only)
-//   bits 17..18  its effective mode with --turbo (1 draft rows, 2 all rows; 0 without --turbo): fingerprint
-//   bits 19..25  its effective threshold in percent (mode 1: KIMI_TURBO_DECODE_DYNK_PCT; 0 in mode 2, whose fixed 7/8
-//                rule the mode names): fingerprint. Decode rows keep other experts, so committed decode KV / KDA
-//                state differs; --turbo NVMe entries of each (mode, threshold) are keyed apart, and default mode
-//                (all effective bits 0) keeps sharing the plain build's entries.
+// Bit 16 records compilation. Under --turbo, bits 17..18 identify the union-aware policy (3),
+// and bits 19..25 encode its mass threshold. Both fields enter the NVMe fingerprint.
 constexpr uint32_t kStartupSwitchTurboDecodeDynk          = 1u << 16;
-constexpr uint32_t kStartupSwitchTurboDecodeDynkModeShift = 17u;
-constexpr uint32_t kStartupSwitchTurboDecodeDynkModeMask  = 3u << kStartupSwitchTurboDecodeDynkModeShift;
+constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyShift = 17u;
+constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyMask  = 3u << kStartupSwitchTurboDecodeDynkPolicyShift;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPctShift  = 19u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPctMask   = 0x7Fu << kStartupSwitchTurboDecodeDynkPctShift;
-constexpr uint32_t startup_decode_dynk_bits(bool compiled, uint32_t mode, uint32_t pct, bool turbo) {
+constexpr uint32_t startup_decode_dynk_bits(bool compiled, uint32_t pct, bool turbo) {
     if (!compiled) return 0u;
-    const uint32_t eff = turbo ? (((mode & 3u) << kStartupSwitchTurboDecodeDynkModeShift) |
-                                  (((mode == 1u ? pct : 0u) & 0x7Fu) << kStartupSwitchTurboDecodeDynkPctShift))
-                               : 0u;
-    return kStartupSwitchTurboDecodeDynk | eff;
+    const uint32_t pct_bits = (pct << kStartupSwitchTurboDecodeDynkPctShift) & kStartupSwitchTurboDecodeDynkPctMask;
+    return kStartupSwitchTurboDecodeDynk | (turbo ? ((3u << kStartupSwitchTurboDecodeDynkPolicyShift) | pct_bits) : 0u);
 }
-// This build's bits (KIMI_TURBO_DECODE_DYNK, _MODE, _PCT).
 constexpr uint32_t startup_decode_dynk_flags(bool turbo) {
-    return startup_decode_dynk_bits(decode_dynk::kEnabled, decode_dynk::kMode, decode_dynk::kPct, turbo);
+    return startup_decode_dynk_bits(decode_dynk::kEnabled, decode_dynk::kPct, turbo);
 }
 constexpr uint32_t kStartupSwitchFingerprintMask     = kStartupSwitchMlaRankPartialLse | kStartupSwitchShortSuffixDecode |
                                                        kStartupSwitchPartialTip | kStartupSwitchLoneDecoder |
                                                        kStartupSwitchNearTailCkpt |
-                                                       kStartupSwitchTurboDecodeDynkModeMask |
+                                                       kStartupSwitchTurboDecodeDynkPolicyMask |
                                                        kStartupSwitchTurboDecodeDynkPctMask;
 
 constexpr uint32_t startup_router_row_flags(bool compact, bool check) {
@@ -313,7 +305,7 @@ constexpr uint32_t kStartupSwitchBits[] = {
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 // Multi-bit switch_flags fields (each a value, not a set of switches).
-constexpr uint32_t kStartupSwitchFields[] = {kStartupSwitchTurboDecodeDynkModeMask, kStartupSwitchTurboDecodeDynkPctMask};
+constexpr uint32_t kStartupSwitchFields[] = {kStartupSwitchTurboDecodeDynkPolicyMask, kStartupSwitchTurboDecodeDynkPctMask};
 constexpr uint32_t startup_or_bits(const uint32_t* bits, size_t n) {
     uint32_t all = 0u;
     for (size_t i = 0; i < n; i++) all |= bits[i];

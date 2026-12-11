@@ -95,9 +95,8 @@ bool KimiEngine::l2_check_report(bool release, bool launched) {
 }
 #endif
 
-#if KIMI_TURBO_DECODE_DYNK
-// --turbo decode dynamic K counters (rank-invariant, so rank 0's are the cluster's): row-layers that took the rule
-// by kept experts, their mean, and the mean expert union of the filtered MoE launches. Rank 0 only, no collective.
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
+// Rank 0 reports the actual surviving picks per draft row and distinct experts per filtered layer.
 void KimiEngine::decode_dynk_report(const char* when) {
     if (cfg.rank != 0u || !d_dynk_counts) return;
     unsigned long long c[decode_dynk::kCounters]{};
@@ -106,12 +105,9 @@ void KimiEngine::decode_dynk_report(const char* when) {
         std::fprintf(stderr, "[turbo r0] decode dynamic K counters unreadable (%s)\n", when);
         return;
     }
-    const unsigned long long k4 = c[decode_dynk::kCountKeep4], k8 = c[decode_dynk::kCountKeep8];
-    const unsigned long long k16 = c[decode_dynk::kCountKeep16], rows = k4 + k8 + k16;
-    const unsigned long long launches = c[decode_dynk::kCountLaunches];
-    std::fprintf(stderr, "[turbo r0] decode dynamic K (%s): row-layers k4=%llu k8=%llu k16=%llu mean_kept=%.2f "
-                 "launches=%llu mean_union=%.1f\n", when, k4, k8, k16,
-                 rows ? double(4ull * k4 + 8ull * k8 + 16ull * k16) / double(rows) : 0.0, launches,
+    const auto rows = c[decode_dynk::kCountRows], launches = c[decode_dynk::kCountLaunches];
+    std::fprintf(stderr, "[turbo r0] decode dynamic K (%s): rows=%llu mean_kept=%.2f launches=%llu mean_union=%.1f\n",
+                 when, rows, rows ? double(c[decode_dynk::kCountPicks]) / double(rows) : 0.0, launches,
                  launches ? double(c[decode_dynk::kCountUnion]) / double(launches) : 0.0);
 }
 #endif
@@ -231,7 +227,7 @@ KimiEngine::~KimiEngine() {
 #if KIMI_TURBO_BATCH_EDV
     if (d_edv_segs) cudaFree(d_edv_segs);
 #endif
-#if KIMI_TURBO_DECODE_DYNK
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
     if (d_dynk_counts) cudaFree(d_dynk_counts);
 #endif
 #if KIMI_C1_RESIDUAL_FUSED_CHECK
@@ -1029,12 +1025,18 @@ struct EngineInit {
         }
 #endif
 #if KIMI_TURBO_DECODE_DYNK
+        if (cfg->rank == 0u) {
+            std::fprintf(stderr, "[turbo r0] decode dynamic K ON: C=1 draft rows keep >= %u%% post-EDV mass on layers 9..84\n",
+                         kimi::decode_dynk::kPct);
+        }
+#if KIMI_TURBO_DECODE_DYNK_STATS
         if (!enable_decode_dynk()) return KIMI_FAST_ERR_OOM;
+#endif
 #endif
         return KIMI_FAST_OK;
     }
 
-#if KIMI_TURBO_DECODE_DYNK
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
     // --turbo decode dynamic K: the counters the C=1 MoE dispatch accumulates (decode_dynk::kCounters, zeroed).
     bool enable_decode_dynk() {
         const size_t bytes = kimi::decode_dynk::kCounters * sizeof(unsigned long long);
@@ -1042,17 +1044,6 @@ struct EngineInit {
             std::fprintf(stderr, "[kimi_fast r%u] --turbo decode dynamic-K counter allocation failed\n", cfg->rank);
             delete eng;
             return false;
-        }
-        if (cfg->rank == 0u) {
-            if (kimi::decode_dynk::kMode == 1u) {
-                std::fprintf(stderr, "[turbo r0] decode dynamic K ON (KIMI_TURBO_DECODE_DYNK=1, mode 1, lossy draft rows): "
-                             "C=1 tree-verify draft rows keep 4 / 8 experts carrying >= %u%% of the top-16 gate mass on "
-                             "layers 9..84, after Foveated-EDV; row 0 exact\n", kimi::decode_dynk::kPct);
-            } else {
-                std::fprintf(stderr, "[turbo r0] decode dynamic K ON (KIMI_TURBO_DECODE_DYNK=1, mode 2, lossy): every C=1 "
-                             "decode / verify row keeps 4 / 8 experts carrying >= 7/8 of the top-16 gate mass on layers "
-                             "9..84, after Foveated-EDV\n");
-            }
         }
         return true;
     }
@@ -1741,7 +1732,7 @@ struct EngineInit {
         local_d.config_flags |= kimi::startup_prefill_dynk_flag(eng->turbo != nullptr);
 #endif
 #if KIMI_TURBO_DECODE_DYNK
-        // Compiled bit always; mode and threshold only with --turbo (NVMe fingerprint).
+        // The effective policy and threshold enter the NVMe fingerprint only under --turbo.
         local_d.switch_flags |= kimi::startup_decode_dynk_flags(eng->turbo != nullptr);
 #endif
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
@@ -3542,7 +3533,7 @@ static bool verify_drafts(const kimi::KimiEngine* eng, const KimiStepState* host
 static void begin_c1_verify(kimi::KimiEngine* eng, const KimiStepState* host_state, bool scheduler_backed) {
     eng->touch_c1_draft_work();
     if (eng->cfg.rank == 0u) eng->last_step_logprobs.clear();
-    eng->last_verify_edv = false;
+    eng->last_verify_tree_filtered = false;
     eng->pending_c1_irls.valid = false;
     eng->pending_c1_sam.valid = false;
     eng->c1_irls = eng->irls_table.select(kimi::kIrlsPerSeq, scheduler_backed, host_state->seq_id);
@@ -3635,8 +3626,11 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         return KIMI_FAST_ERR_CUDA;
     }
     // --turbo Foveated-EDV: arm the MoE filter with the tree's path_prob for a speculative verify, else disarm.
-    // last_verify_edv tells the caller that accepted draft rows (rows >= 1) of this verify are EDV-filtered.
-    eng->last_verify_edv = run_dspark_spec && eng->d_edv_path_prob != nullptr && eng->edv_max_u > 0u;
+    eng->last_verify_tree_filtered = run_dspark_spec && eng->d_edv_path_prob != nullptr && eng->edv_max_u > 0u;
+#if KIMI_TURBO_DECODE_DYNK
+    if (eng->turbo && eff_state.active_rows >= 2u && (eff_state.flags & 2u))
+        eng->last_verify_tree_filtered = true;
+#endif
     if (!eng->upload_step_state(eff_state, run_dspark_spec ? draft_tree.path_prob : nullptr)) {
         return KIMI_FAST_ERR_CUDA;
     }
@@ -6015,22 +6009,22 @@ struct C1DecodeStep {
         comm_t[0] = m.next_input_token;
         for (uint32_t i = 1u; i < n_acc; i++) comm_t[i] = acc_toks[i - 1u];
 
-        // --turbo Foveated-EDV: committing any draft row (n_acc > 1) of an EDV-armed verify makes this sequence's
+        // Committing any draft row of an EDV- or dynamic-K-filtered verify makes this sequence's
         // KV pages and KDA state depend on its draft tree, so it stops publishing to the exact prefix caches (RAM
         // radix and NVMe) before the commit below could register a block. Row 0 alone is exact: a straddling
         // commit whose first slice holds only row 0 still registers that block boundary. n_acc and the arming are
         // identical on every rank, so the radix caches stay in lockstep.
-        const bool edv_taint = eng->last_verify_edv && n_acc > 1u;
+        const bool tree_taint = eng->last_verify_tree_filtered && n_acc > 1u;
 #if KIMI_DSPARK_CTX_WITH_TIP
-        const bool first_edv = edv_taint && sched_v7_seq_prefix_publish_allowed(eng->sched, sid);
+        const bool first_tree_taint = tree_taint && sched_v7_seq_prefix_publish_allowed(eng->sched, sid);
 #endif
-        auto taint_edv = [&]() -> int32_t {
-            if (!edv_taint || sched_v7_seq_prefix_publish_allowed(eng->sched, sid) == 0u) return KIMI_BATCH_OK;
+        auto taint_tree = [&]() -> int32_t {
+            if (!tree_taint || sched_v7_seq_prefix_publish_allowed(eng->sched, sid) == 0u) return KIMI_BATCH_OK;
             return sched_v7_seq_disable_prefix_publish(eng->sched, sid) == SCHED_OK ? KIMI_BATCH_OK
                                                                                    : KIMI_BATCH_ERR_STATE;
         };
         if (!(may_straddle && eng->has_pending_tree_commit && k_to_blk < n_acc && k_to_blk <= 1u)) {
-            const int32_t trc = taint_edv();
+            const int32_t trc = taint_tree();
             if (trc != KIMI_BATCH_OK) return fail_c1_post_verify(eng, trc);
         }
 
@@ -6175,7 +6169,7 @@ struct C1DecodeStep {
                 }
                 int32_t rc1 = commit_sched_slice(prev_pos, comm_t, k_to_blk, comm_t[k_to_blk], true, sh_path);
                 if (rc1 != KIMI_BATCH_OK) return fail_c1_post_verify(eng, rc1);
-                const int32_t trc = taint_edv();  // no-op if already tainted above (k_to_blk >= 2)
+                const int32_t trc = taint_tree();  // no-op if already tainted above (k_to_blk >= 2)
                 if (trc != KIMI_BATCH_OK) return fail_c1_post_verify(eng, trc);
                 if (exec_commit_local(eng, acc_path + k_to_blk, n_acc - k_to_blk, !used_sharded_dyn, false, true, false) != KIMI_FAST_OK) {
                     return fail_c1_post_verify(eng, KIMI_BATCH_ERR_CUDA);
@@ -6229,7 +6223,7 @@ struct C1DecodeStep {
         eng->c1_prime.advance(allow_dspark, prev_pos, n_acc);
 #if KIMI_DSPARK_CTX_WITH_TIP
         if (allow_dspark_step) eng->note_draft_tip(sid, prev_pos + n_acc);
-        if (first_edv) {
+        if (first_tree_taint) {
             if (int rc = save_c1_draft_tip(eng)) return fail_c1_post_verify(eng, rc);
             if (allow_dspark_step) eng->note_draft_tip(sid, prev_pos + n_acc);
         }
@@ -7136,7 +7130,7 @@ int32_t exec_batch_step_local(
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
-#if KIMI_TURBO_DECODE_DYNK
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
     eng->decode_dynk_report("release");
 #endif
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
@@ -8091,7 +8085,7 @@ void kimi_fast_free(KimiFastHandle* h) {
                              int(KIMI_PREFILL_ONE_PASS_FORCE_REDO));
             }
 #endif
-#if KIMI_TURBO_DECODE_DYNK
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
             eng->decode_dynk_report("shutdown");
 #endif
             if (eng->cfg.rank == 0 && eng->has_ctrl) {

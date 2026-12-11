@@ -20,7 +20,7 @@
 //      a bit) and keeps its fingerprint property.
 //   4d. switch_flags: every package switch outside config_flags has its own bit; the wire-only switches keep the
 //      fingerprint, the arithmetic ones (kStartupSwitchFingerprintMask) each move it, also together. The multi-bit
-//      fields (KIMI_TURBO_DECODE_DYNK mode / threshold) overlap nothing; each (mode, threshold) under --turbo keys its
+//      fields (KIMI_TURBO_DECODE_DYNK policy / threshold) overlap nothing; each (policy, threshold) under --turbo keys its
 //      own NVMe entries while the compiled bit alone keeps the default-mode key.
 //   5. Mismatch report: names exactly the differing fields.
 //   6. Switch tables: every build switch with a StartupDigest bit has its own bit (no overlap with another switch or
@@ -473,43 +473,35 @@ void test_turbo_prefill_dynk() {
           "incorrect retained mass boundary");
 }
 
-// --turbo decode dynamic K (switch_flags bit 16 compiled, bits 17..18 mode and 19..25 threshold effective): default
-// mode keeps the plain build's NVMe key, every --turbo (mode, threshold) gets its own, and this build's flags match.
+// Effective policy and threshold key committed decode state. Retired policies used tags 1 and 2.
 void test_turbo_decode_dynk() {
-    std::printf("[TEST] --turbo decode dynamic K: compiled bit, effective mode / threshold, NVMe fingerprint\n");
     const StartupDigest base = all_off_build_digest();
     StartupDigest plain = base;
-    plain.switch_flags |= kimi::startup_decode_dynk_bits(true, 1u, 85u, false);
+    plain.switch_flags |= kimi::startup_decode_dynk_bits(true, 85u, false);
     CHECK(plain.switch_flags == (base.switch_flags | kimi::kStartupSwitchTurboDecodeDynk) &&
-              std::memcmp(&plain, &base, sizeof(base)) != 0 && same_fingerprint_input(plain, base),
-          "compiled bit without --turbo: startup-only");
-    CHECK(kimi::startup_decode_dynk_bits(false, 2u, 85u, true) == 0u, "a build without the switch sets bits");
+          same_fingerprint_input(plain, base), "compiled bit without turbo is startup-only");
+    CHECK(kimi::startup_decode_dynk_bits(false, 85u, true) == 0u, "disabled build sets bits");
     StartupDigest turbo = base;
     turbo.sched_ready |= 1u << 15;
     std::vector<uint32_t> crcs = {fingerprint_crc(turbo)};
-    for (uint32_t mode : {1u, 2u}) {
-        for (uint32_t pct : {85u, 80u, 100u}) {
-            if (mode == 2u && pct != 85u) continue;  // mode 2 has the fixed 7/8 rule: no threshold bits
+    for (uint32_t policy : {1u, 2u, 3u}) {
+        for (uint32_t pct : {75u, 80u, 85u}) {
+            if (policy == 2u && pct != 85u) continue;
+            const uint32_t bits = kimi::kStartupSwitchTurboDecodeDynk | (policy << 17u) |
+                                  ((policy == 2u ? 0u : pct) << 19u);
             StartupDigest d = turbo;
-            d.switch_flags |= kimi::startup_decode_dynk_bits(true, mode, pct, true);
-            const uint32_t eff = d.switch_flags & (kimi::kStartupSwitchTurboDecodeDynkModeMask |
-                                                   kimi::kStartupSwitchTurboDecodeDynkPctMask);
-            CHECK(eff == ((mode << 17u) | ((mode == 1u ? pct : 0u) << 19u)), "mode %u pct %u: bits 0x%08x", mode, pct,
-                  eff);
-            const StartupDigest fp = kimi::startup_digest_fingerprint_input(d, default_cache_key());
-            CHECK((fp.mla_mirror_window & eff) == eff && (fp.mla_mirror_window & kimi::kStartupSwitchTurboDecodeDynk) == 0u,
-                  "mode %u pct %u: fingerprint copy", mode, pct);
+            d.switch_flags |= bits;
+            if (policy == 3u) CHECK(kimi::startup_decode_dynk_bits(true, pct, true) == bits, "union policy bits");
             crcs.push_back(fingerprint_crc(d));
         }
     }
-    for (uint32_t i = 0u; i < crcs.size(); i++) {
-        for (uint32_t j = 0u; j < i; j++) CHECK(crcs[i] != crcs[j], "decode dynamic-K variants %u and %u share a key", i, j);
+    for (size_t i = 0; i < crcs.size(); ++i)
+        for (size_t j = 0; j < i; ++j) CHECK(crcs[i] != crcs[j], "decode policies share a cache key");
+    for (bool active : {false, true}) {
+        CHECK(kimi::startup_decode_dynk_flags(active) ==
+              kimi::startup_decode_dynk_bits(KIMI_TURBO_DECODE_DYNK != 0, kimi::decode_dynk::kPct, active),
+              "this build's dyn-K flags");
     }
-    const uint32_t mine = kimi::startup_decode_dynk_flags(true);
-    CHECK(mine == kimi::startup_decode_dynk_bits(KIMI_TURBO_DECODE_DYNK != 0, KIMI_TURBO_DECODE_DYNK_MODE,
-                                                 KIMI_TURBO_DECODE_DYNK_PCT, true) &&
-              kimi::startup_decode_dynk_flags(false) == (KIMI_TURBO_DECODE_DYNK ? kimi::kStartupSwitchTurboDecodeDynk : 0u),
-          "this build's flags 0x%08x", mine);
 }
 
 void test_prefill_alpha_digest() {

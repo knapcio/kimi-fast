@@ -842,10 +842,6 @@ static_assert(KIMI_PREFILL_ONE_PASS_FORCE_REDO >= 0 && KIMI_PREFILL_ONE_PASS_FOR
 #if KIMI_PREFILL_ONE_PASS_FORCE_REDO && !KIMI_PREFILL_ONE_PASS
 #error "KIMI_PREFILL_ONE_PASS_FORCE_REDO needs KIMI_PREFILL_ONE_PASS=1"
 #endif
-// Mode 2 filters every row of a C=1 decode pass; a short-suffix pass runs prompt rows through it.
-#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_MODE == 2 && KIMI_SHORT_SUFFIX_DECODE_PASS
-#error "KIMI_TURBO_DECODE_DYNK_MODE=2 cannot be combined with KIMI_SHORT_SUFFIX_DECODE_PASS (prompt rows stay exact)"
-#endif
 
 #ifdef KIMI_HAS_PREFILL_V7
 struct KimiEngine;
@@ -1211,7 +1207,7 @@ struct KimiEngine {
     // current batched step, uploaded with its step metadata; every MoE layer of the step filters them.
     MoeEdvSegments* d_edv_segs = nullptr;
 #endif
-#if KIMI_TURBO_DECODE_DYNK
+#if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
     // --turbo decode dynamic K (null without --turbo): device [decode_dynk::kCounters], cumulative since boot.
     unsigned long long* d_dynk_counts = nullptr;
     void decode_dynk_report(const char* when);  // rank 0 logs the counters (stream sync + copy)
@@ -1220,9 +1216,9 @@ struct KimiEngine {
     // (kimi_comm_v5_ar_bf16w_routed_norm_quant_fused); false keeps the default FP32 wire and kernels.
     bool           cms_bf16 = false;
     bool           edv_armed = false;
-    // Set by exec_verify_local: the last verify ran with the EDV filter armed, so its accepted draft rows (rows >= 1)
+    // Set by exec_verify_local: the last verify used EDV or dynamic K, so its accepted draft rows (rows >= 1)
     // are lossy. The C=1 batch commit then calls sched_v7_seq_disable_prefix_publish before committing n_acc > 1.
-    bool           last_verify_edv = false;
+    bool           last_verify_tree_filtered = false;
     uint32_t*      d_out_tokens = nullptr;
     uint32_t*      h_pinned_tokens = nullptr;
     uint32_t*      h_pinned_depths = nullptr;

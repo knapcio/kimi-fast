@@ -194,12 +194,11 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        and NVMe share only blocks before that tail; default 0 = not compiled; StartupDigest config_flags bit 15 (with
 #        --turbo), use_prefill_v7 bit 3 of the NVMe fingerprint copy; include/kimi_prefill_dynk.h,
 #        test_prefill_v7 test 16)
-#   make 'EXTRA_CXXFLAGS=-DKIMI_TURBO_DECODE_DYNK=1 -DKIMI_TURBO_DECODE_DYNK_MODE=1' (--turbo only, lossy: C=1 decode /
-#        verify MoE on layers 9..84 keeps 4 or 8 experts per row when they carry enough of the top-16 gate mass,
-#        renormalized, after Foveated-EDV on the picks it kept; MODE=1 draft rows only (>= KIMI_TURBO_DECODE_DYNK_PCT %,
-#        default 85), MODE=2 every row (>= 7/8); batched steps unchanged; default 0 = not compiled; StartupDigest
-#        switch_flags bit 16 (compiled), bits 17..18 / 19..25 mode / threshold with --turbo in the NVMe fingerprint;
-#        include/kimi_decode_dynk.h, build/test_decode_dynk, build/host/test_decode_dynk)
+#   make 'EXTRA_CXXFLAGS=-DKIMI_TURBO_DECODE_DYNK=1 -DKIMI_TURBO_DECODE_DYNK_PCT=85' (default off, --turbo only)
+#        C=1 tree-verify draft rows on layers 9..84 reuse experts across rows after EDV. Minimum retained mass is
+#        an integer percent (default 85, sweep 75 / 80 / 85). Row 0 stays exact. Startup switch_flags bit 16 marks
+#        compilation. Under --turbo the NVMe key includes policy 3 in bits 17..18 and the threshold in bits 19..25.
+#        Add -DKIMI_TURBO_DECODE_DYNK_STATS=1 for cumulative kept-pick and union reports at release/shutdown (default 0).
 #   make EXTRA_CXXFLAGS=-DKIMI_DSA_GLOBAL_THRESHOLD=0 (two-stage sharded DSA prefill: certified seed floor and compact
 #        top-k exchange; byte-identical selection, default 1; mixed builds use their common startup capabilities;
 #        prefill_v7/dsa_threshold.h, test_prefill_v7 24. Add -DKIMI_DSA_GLOBAL_THRESHOLD_CHECK=1 for rank-0 totals of
@@ -578,10 +577,10 @@ build/test_fc1_btab_ab: bench/test_fc1_btab_ab.cu src/kernels_moe_trellis.cu src
 build/test_edv_moe: bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_edv_moe.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
 
-# --turbo decode dynamic K (KIMI_TURBO_DECODE_DYNK=1 builds; exits 77 otherwise): host-reference exactness of both
-# modes with and without Foveated-EDV, counters, mode-1 row 0 0-ULP, no-op parity; quality / union report.
-build/test_decode_dynk: bench/test_decode_dynk.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) | build
-	$(NVCC) $(NVCCFLAGS) bench/test_decode_dynk.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
+# One-GPU gate-only / union-aware threshold sweep (75/80/85), post-EDV mass, exact root and cold layer timing.
+DYNK_TEST_LIBS := $(if $(call kimi_switch_on,KIMI_TURBO_DECODE_DYNK),src/moe_decode_wht.o $(PREFILL_V7_LIB))
+build/test_decode_dynk: bench/test_decode_dynk.cu bench/decode_dynk_reference.h include/kimi_decode_dynk.h src/kernels_moe_trellis.cu src/moe_fc1_btab.cuh $(DYNK_TEST_LIBS) $(FLAGS_STAMP) | build
+	$(NVCC) $(NVCCFLAGS) -Isrc $< $(DYNK_TEST_LIBS) $(LDFLAGS) -o $@
 
 build/test_superchunk_tp6: bench/test_superchunk_tp6.cu sched_v7/sched_internal.h $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) $< $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
@@ -884,8 +883,8 @@ ifneq ($(call kimi_switch_on,KIMI_L2_PF_WIDE),)
 test-host: test-host-l2-prefetch
 endif
 
-# --turbo decode dynamic-K rule (always built with the switch on; mode / threshold from EXTRA_CXXFLAGS).
-build/host/test_decode_dynk: bench/test_decode_dynk_host.cpp include/kimi_decode_dynk.h include/kimi_prefill_dynk.h $(FLAGS_STAMP) | build
+# --turbo decode dynamic-K rule (always built with the switch on; threshold from EXTRA_CXXFLAGS).
+build/host/test_decode_dynk: bench/test_decode_dynk_host.cpp bench/decode_dynk_reference.h include/kimi_fast.h include/kimi_decode_dynk.h include/kimi_prefill_dynk.h $(FLAGS_STAMP) | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_TURBO_DECODE_DYNK=%,$(EXTRA_CXXFLAGS)) -DKIMI_TURBO_DECODE_DYNK=1 $< -o $@
 

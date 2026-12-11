@@ -41,7 +41,10 @@ void launch_moe_group_dispatch(
     MoeFc1Mode mode, const __nv_bfloat16* x_latent,
     const float* edv_path_prob = nullptr, uint32_t edv_max_u = 0u, bool edv_renorm = true
 #if KIMI_TURBO_DECODE_DYNK
-    , uint32_t dynk_mode = 0u, unsigned long long* dynk_counts = nullptr
+    , bool dynk = false
+#if KIMI_TURBO_DECODE_DYNK_STATS
+    , unsigned long long* dynk_counts = nullptr
+#endif
 #endif
     );
 
