@@ -988,6 +988,37 @@ void test_reclaim_replica_chain(uint32_t rank, bool device, uint32_t replicas) {
     for (auto page : held) e->kv_pool.release_immediate(page);
 }
 
+void test_matching_leaf_after_free_replica(uint32_t rank, bool device) {
+    auto e = make_engine(4, rank, 9, device, true);
+    CHECK(e);
+    if (!e) return;
+    // A live nine-page prompt holds every shard. Publish checkpoints on blocks 0 and 2.
+    CHECK(run_prefill(e.get(), make_prompt(9 * kPage, 273), 1) != SCHED_INVALID_SEQ);
+    auto prompt = make_prompt(3 * kPage, 274);
+    auto seed = run_prefill(e.get(), {prompt.begin(), prompt.begin() + kPage}, 1);
+    CHECK(seed != SCHED_INVALID_SEQ);
+    if (seed == SCHED_INVALID_SEQ) return;
+    release(e.get(), seed);
+    seed = run_prefill(e.get(), prompt, 1);
+    CHECK(seed != SCHED_INVALID_SEQ);
+    if (seed == SCHED_INVALID_SEQ) return;
+    release(e.get(), seed);
+    CHECK(e->kv_pool.repl_free.size() == 1 && e->kv_pool.free_count() == 1);
+    SchedPrefixMatch pm{};
+    uint32_t sid, slot, need;
+    // One more output would open block 3 after block 1 has already become pinned.
+    CHECK(check_budget(e.get(), prompt, 2) == SCHED_ERR_KV_CAP);
+    CHECK(check_budget(e.get(), prompt, 1) == SCHED_OK);
+    const auto rc = sched_v7_seq_create(e.get(), prompt.data(), prompt.size(), 1, 0, 1, &sid, &pm);
+    CHECK(rc == SCHED_OK && pm.matched_tokens == kPage);
+    if (rc != SCHED_OK) return;
+    for (uint32_t end : {2 * kPage, 3 * kPage}) {
+        CHECK(sched_v7_c1_prepare_step(e.get(), sid, end, 1, 1, &slot, &need, 0) == SCHED_OK);
+        CHECK(sched_v7_c1_finalize_step(e.get(), sid, nullptr, kPage, 1, 1, slot, 0) == SCHED_OK);
+    }
+    CHECK(evictions(e.get()) == 1 && e->seqs[sid].committed_pos == prompt.size());
+}
+
 void test_known_pin_union(uint32_t rank, bool device) {
     auto e = make_engine(0, rank, 5, device, true);
     CHECK(e);
@@ -1522,6 +1553,43 @@ void test_strict_head_budget(uint32_t rank, bool device) {
     }
 }
 
+// Two staged slices cross page boundaries at logical pages 8 and 2 (both prefer owner 2).
+void test_staged_decode_reserves_strict_owner(uint32_t rank, bool device) {
+    auto e = make_engine(0, rank, 18, device);
+    CHECK(e);
+    if (!e) return;
+    uint32_t ids[] = {run_prefill(e.get(), make_prompt(8 * kPage, 271)),
+                      run_prefill(e.get(), make_prompt(2 * kPage, 272))};
+    CHECK(ids[0] < ids[1] && ids[1] != SCHED_INVALID_SEQ);
+    if (ids[1] == SCHED_INVALID_SEQ || ids[0] == SCHED_INVALID_SEQ) return;
+    // Exercise the scheduler placement flag directly. Normal long-prompt prefill
+    // has already populated the head by the time the sequence starts decoding.
+    e->seqs[ids[1]].sharded_heads = true;
+    for (uint32_t r = 0; r < kWorld; ++r)
+        while (e->kv_pool.free_count_for_owner(r) > unsigned(r == 2 || r == 3))
+            e->kv_pool.alloc_page_for_owner(r, true);
+    uint32_t widths[SCHED_MAX_SEQS]{};
+    widths[ids[0]] = widths[ids[1]] = 2;
+    BatchedStepDescriptor batch{};
+    for (bool accept : {false, true}) {
+        CHECK(sched_v7_build_batch_active(e.get(), ids, 2, widths, nullptr, nullptr, 1, 0.7f, &batch, 0) == SCHED_OK);
+        CHECK(batch.num_seqs == 2 && e->kv_pool.free_count() == 0);
+        if (batch.num_seqs != 2) return;
+        SchedSeqCommitReq commits[2]{};
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& slice = batch.seqs[i];
+            auto& cm = commits[slice.seq_id == ids[0] ? 0 : 1];  // flexible slice commits first
+            cm.seq_id = slice.seq_id;
+            cm.accepted_count = unsigned(accept);
+            cm.accepted_rows[0] = slice.row_start;
+            cm.winning_kda_slot = accept ? batch.rows[slice.row_start].kda_out_slot : SCHED_INVALID_SLOT;
+        }
+        CHECK(sched_v7_commit_batch(e.get(), &batch, commits, 2, 0, 0) == SCHED_OK);
+        CHECK(e->kv_pool.free_count() == (accept ? 0u : 2u));
+    }
+    CHECK(e->seqs[ids[0]].kv_pages.back() % kWorld == 3 && e->seqs[ids[1]].kv_pages.back() % kWorld == 2);
+}
+
 void test_last_strict_head_before_tail(uint32_t rank, bool device) {
     auto e = make_engine(0, rank, 30, device, true);
     CHECK(e);
@@ -1557,7 +1625,34 @@ void test_short_peer_head_budget(uint32_t rank, bool device) {
 }
 #endif
 
+void test_disk_restore_partial_submission() {
+    using kimi::sched::DiskRestore;
+    for (bool fence_ok : {true, false}) {
+        // Rank 2 queued MLA before DSA submission failed. Every rank votes before fallback.
+        uint8_t votes[6]{};
+        auto run = [&](uint32_t r, auto vote, auto abort) {
+            return kimi::sched::finish_disk_restore(r != 2, [&] { return r != 2 || fence_ok; }, vote, abort);
+        };
+        for (uint32_t r = 0; r < 6; ++r)
+            run(r, [&](uint8_t local, uint8_t&) { votes[r] = local; return true; }, [] {});
+        for (uint32_t r = 0; r < 6; ++r) {
+            bool writing = r == 2, recycled = false;
+            const auto outcome = kimi::sched::finish_disk_restore(r != 2, [&] {
+                if (fence_ok) writing = false;
+                return !writing;
+            }, [&](uint8_t local, uint8_t& agreed) {
+                CHECK(local == votes[r]);
+                for (auto v : votes) agreed &= v;
+                return true;
+            }, [&] { CHECK(!writing); recycled = true; });
+            CHECK(outcome == (fence_ok ? DiskRestore::miss : DiskRestore::cuda_error));
+            CHECK(recycled == fence_ok);
+        }
+    }
+}
+
 int run_admission_tests(bool device) {
+    test_disk_restore_partial_submission();
 #if KIMI_PARTIAL_TIP_CACHE
     uint8_t peer_vote = 0;
 #endif
@@ -1590,10 +1685,12 @@ int run_admission_tests(bool device) {
         test_strict_head_budget(r, device);
         test_short_peer_head_budget(r, device);
         test_last_strict_head_before_tail(r, device);
+        test_staged_decode_reserves_strict_owner(r, device);
 #endif
         test_republished_page_budget(r, device);
         test_shared_page_budget(r, device);
         test_known_pin_union(r, device);
+        test_matching_leaf_after_free_replica(r, device);
         test_leaf_budget(r, device);
         test_context_budget(r, device);
         test_unknown_pin(r, device);

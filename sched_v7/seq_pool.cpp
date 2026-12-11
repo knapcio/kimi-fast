@@ -345,6 +345,10 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
             kv.retired.push_back(kimi::sched::RetiredKvPage{p, retire_ep});
             kv_queued++;
         }
+        if (seq.pending_decode_page != SCHED_INVALID_SLOT) {
+            kv.retired.push_back({seq.pending_decode_page, retire_ep});
+            ++kv_queued;
+        }
     } catch (const std::bad_alloc&) {
         for (; kda_queued > 0u; kda_queued--) kda.retired.pop_back();
         for (; kv_queued > 0u; kv_queued--) kv.retired.pop_back();
@@ -373,6 +377,10 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
     kimi::sched::prefix_cache_unpin_seq(eng, seq, retire_ep);
     for (uint32_t p : seq.kv_pages) {
         kv.release_safe(p, retire_ep, false, false);
+    }
+    if (seq.pending_decode_page != SCHED_INVALID_SLOT) {
+        kv.release_safe(seq.pending_decode_page, retire_ep, false, false);
+        seq.pending_decode_page = SCHED_INVALID_SLOT;
     }
     seq.kv_pages.clear();
     seq.tokens.clear();

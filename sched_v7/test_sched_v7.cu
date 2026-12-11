@@ -650,14 +650,18 @@ static bool test_atomic_batch_commit_validation() {
         return true;
     };
 
-    // (a) Broken parent chain on s1: [0, 3] skips parent 1!
+    // (a) Broken parent chain on s0: [0, 3] skips parent 1.
     {
-        SchedSeqCommitReq bad[2] = {make_valid_s0(), {}};
-        bad[1].seq_id = s1;
+        SchedSeqCommitReq bad[2]{};
+        bad[0].seq_id = s1;
+        bad[0].accepted_count = 1u;
+        bad[0].accepted_rows[0] = slc1.row_start;
+        bad[0].winning_kda_slot = db.rows[slc1.row_start].kda_out_slot;
+        bad[1].seq_id = s0;
         bad[1].accepted_count = 2u;
-        bad[1].accepted_rows[0] = slc1.row_start + 0u;
-        bad[1].accepted_rows[1] = slc1.row_start + 3u;  // parent is row 1, NOT row 0!
-        bad[1].winning_kda_slot = db.rows[slc1.row_start + 3u].kda_out_slot;
+        bad[1].accepted_rows[0] = slc0.row_start;
+        bad[1].accepted_rows[1] = slc0.row_start + 3u;
+        bad[1].winning_kda_slot = db.rows[slc0.row_start + 3u].kda_out_slot;
         if (sched_v7_commit_batch(eng, &db, bad, 2u, 0u, 0) != SCHED_ERR_INVALID_ARG ||
             !verify_unchanged("broken parent chain")) {
             sched_v7_free(eng);
@@ -670,7 +674,7 @@ static bool test_atomic_batch_commit_validation() {
         bad[1].seq_id = s1;
         bad[1].accepted_count = 1u;
         bad[1].accepted_rows[0] = slc1.row_start + 0u;
-        bad[1].winning_kda_slot = db.rows[slc1.row_start + 1u].kda_out_slot;  // wrong slot!
+        bad[1].winning_kda_slot = db.rows[slc0.row_start].kda_out_slot;  // belongs to the other slice
         if (sched_v7_commit_batch(eng, &db, bad, 2u, 0u, 0) != SCHED_ERR_INVALID_ARG ||
             !verify_unchanged("wrong winning_kda_slot")) {
             sched_v7_free(eng);
@@ -699,21 +703,10 @@ static bool test_atomic_batch_commit_validation() {
             return false;
         }
     }
-    // (e) Upfront KV page exhaustion on s1 (pos 255 -> 257 needs page 1, but kv_phys_pages == 2 is FULL!):
-    //     MUST return SCHED_ERR_ADMISSION and leave s0 100% UNMUTATED!
-    {
-        SchedSeqCommitReq oom[2] = {make_valid_s0(), {}};
-        oom[1].seq_id = s1;
-        oom[1].accepted_count = 2u;  // 255 + 2 = 257 -> needs new page 1!
-        oom[1].accepted_rows[0] = slc1.row_start + 0u;
-        oom[1].accepted_rows[1] = slc1.row_start + 1u;
-        oom[1].accepted_tokens[0] = 201; oom[1].accepted_tokens[1] = 202;
-        oom[1].winning_kda_slot = db.rows[slc1.row_start + 1u].kda_out_slot;
-        if (sched_v7_commit_batch(eng, &db, oom, 2u, 0u, 0) != SCHED_ERR_ADMISSION ||
-            !verify_unchanged("atomic KV admission rollback")) {
-            sched_v7_free(eng);
-            return false;
-        }
+    // (e) Only the root fits on s1's current page. Planning trims the rest before launch.
+    if (slc1.row_count != 1u || !verify_unchanged("trimmed decode plan")) {
+        sched_v7_free(eng);
+        return false;
     }
     // (f) Now commit valid s0 (3 tokens -> pos 253, fits page 0) + valid s1 (1 token -> pos 256, fits page 0)!
     {
@@ -742,7 +735,7 @@ static bool test_atomic_batch_commit_validation() {
                      u.kv_pages_used, u.kda_slots_used, u.seqs_retired_pending);
         return false;
     }
-    std::printf("  [PASS] Test 1b: Atomic batch commit rejected all 5 invalid/OOM cases with 0 partial mutations!\n");
+    std::printf("  [PASS] Test 1b: Invalid commits preserved both roots and planning trimmed the slice to available KV.\n");
     return true;
 }
 
@@ -2470,9 +2463,7 @@ static bool test_replicated_pages() {
     return true;
 }
 
-// A wide logged step plans its pending KDA slot before the commit reserves the
-// next KV page. A transient admission failure must release that slot so the
-// same sequence can be planned and committed once a page is free again.
+// A wide logged step that cannot reserve its next page can retry after a peer releases KV.
 static bool test_wide_admission_rollback() {
     constexpr uint32_t rows = 24;
     SchedConfig cfg = sched_v7_default_config(SCHED_KV_BF16_EXACT);
@@ -2495,7 +2486,7 @@ static bool test_wide_admission_rollback() {
                sched_v7_c1_prepare_step(raw, *sid, length, 1, 0, &slot, &needed, 0) == SCHED_OK &&
                sched_v7_c1_finalize_step(raw, *sid, nullptr, length, 1, 0, slot, 0) == SCHED_OK;
     };
-    // The page-aligned sequence opens its second page at commit; the other holds the rest.
+    // The page-aligned sequence needs a second page. Its peer holds the rest.
     uint32_t sid, hog;
     if (!prefill(SCHED_PAGE_TOKENS, &sid) || !prefill(3u * SCHED_PAGE_TOKENS, &hog) ||
         raw->kv_pool.used_pages != cfg.kv_phys_pages) return false;
@@ -2510,8 +2501,9 @@ static bool test_wide_admission_rollback() {
     const __nv_bfloat16 history_stub{};
     auto step = [&](SchedStatus expected) {
         BatchedStepDescriptor batch{};
-        if (sched_v7_build_batch_active(raw, &sid, 1, counts, trees, candidates, 1, 0.7f, &batch, 0) != SCHED_OK ||
-            !batch.tree_log_decode || batch.num_rows != rows) return false;
+        const auto built = sched_v7_build_batch_active(raw, &sid, 1, counts, trees, candidates, 1, 0.7f, &batch, 0);
+        if (expected == SCHED_ERR_ADMISSION) return built == expected && !batch.num_rows;
+        if (built != SCHED_OK || !batch.tree_log_decode || batch.num_rows != rows) return false;
         SchedSeqCommitReq commit{};
         commit.seq_id = sid;
         commit.accepted_count = rows;
@@ -2522,9 +2514,6 @@ static bool test_wide_admission_rollback() {
         commit.winning_kda_slot = batch.rows[rows - 1].kda_out_slot;
         const SchedStatus status = sched_v7_commit_staged_batch(raw, &batch, &commit, 1, 0, nullptr, &log_stub,
                                                                 &history_stub, 0, 0);
-        // A rejected commit keeps its pending slot until the caller drops the step.
-        if (status == SCHED_ERR_ADMISSION && (raw->seqs[sid].pending_spec_kda_slots.empty() ||
-                                              sched_v7_abandon_batch(raw, &batch, 0) != SCHED_OK)) return false;
         return status == expected;
     };
     if (!step(SCHED_ERR_ADMISSION) || !raw->seqs[sid].pending_spec_kda_slots.empty() ||

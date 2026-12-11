@@ -13,11 +13,14 @@ inline PageRestoreVote page_restore_vote(PageRestore mode, uint32_t tokens, uint
 }
 
 // AND(x) == ~AND(~x) only if every rank supplied the same gather loop bounds.
-template<class Reduce, class Gather>
-bool restore_prepared_pages(const PageRestoreVote& local, Reduce reduce, Gather gather) {
+template<class Reduce, class Gather, class Complete>
+bool restore_prepared_pages(const PageRestoreVote& local, Reduce reduce, Gather gather, Complete complete) {
     PageRestoreVote agreed = local;
     if (!reduce(local, agreed) || !agreed[0] || agreed[1] != ~agreed[2] || agreed[3] != ~agreed[4]) return false;
-    if (agreed[0] == uint32_t(PageRestore::gather)) gather();
+    if (agreed[0] == uint32_t(PageRestore::gather)) {
+        gather();
+        return complete();
+    }
     return true;
 }
 

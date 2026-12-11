@@ -2907,6 +2907,10 @@ bool KimiEngine::sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tok
                 ba.gathered_kv, ba.uu_remap_slots, ba.uu_row_out_cnts, ba.uu_meta,
                 num_tokens, ctx_pools[ml].d_mla_pages);
         }
+    }, [&] {
+        const auto launch = cudaGetLastError();
+        const auto completion = cudaStreamSynchronize(st);
+        return launch == cudaSuccess && completion == cudaSuccess && (!comm || kimi_comm_v5_get_error(comm) == COMM_V5_OK);
     })) return false;
     if (!restore_pages) return true;
     if (sharded_pages) {
@@ -2916,7 +2920,7 @@ bool KimiEngine::sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tok
             ctx_pools[ml].staged_count = ctx_pools[ml].staged_mla_count = ctx_pools[ml].staged_dsa_count = 0;
             dsa_bounds_dirty[ml] = true;
         }
-        return cudaGetLastError() == cudaSuccess;
+        return true;
     }
     __nv_bfloat16* mla_slab = sched_v7_get_mla_kv_slab(sched);
     __nv_bfloat16* dsa_slab = sched_v7_get_dsa_kv_slab(sched);
@@ -5123,6 +5127,7 @@ struct BatchStep {
                 mix(batch.seqs[si].row_start);
                 mix(batch.seqs[si].row_count);
                 mix(batch.seqs[si].is_prefill);
+                if (!batch.seqs[si].is_prefill) mix(batch.rows[batch.seqs[si].row_start].decode_page);
                 mix(engine.batch_seqs[sid].top_logprobs);
                 mix(uint32_t(engine.batch_seqs[sid].dspark_slot + 1));
                 mix(engine.batch_seqs[sid].dspark_pending_n);
@@ -5219,6 +5224,13 @@ struct BatchStep {
         // so det_plan_sync, different from its peers': fail closed before choosing whether to run the plan digest.
         if (sched_v7_fault_status(engine.sched) != SCHED_OK) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "sched_fault");
         det_plan_sync = det_pre_sync || (n_pf > 0u) || reclaimed_retired;
+
+        // Serving drafts and copies stop at page boundaries. A decoder starting a
+        // new page must agree on its reservation (or refusal) before launch.
+        for (uint32_t i = 0; i < n_active && !det_plan_sync; ++i) {
+            const auto& seq = engine.batch_seqs[active_seqs[i]];
+            det_plan_sync = seq.in_decode && seq.committed_pos() % SCHED_PAGE_TOKENS == 0;
+        }
 
         auto build = [&] {
             try {

@@ -186,8 +186,7 @@ namespace {
 struct CommitPlan {
     uint32_t seq_id;
     uint32_t slice_idx;
-    uint32_t new_kv_pages;
-    uint32_t reserved_offset;
+    bool attach_decode_page;
     bool     promotes_kda;
 };
 
@@ -215,6 +214,7 @@ void sched_v7_discard_unlaunched_batch(SchedEngine* eng, const BatchedStepDescri
     // Reverse the reservation order to preserve the free list on a retry.
     for (uint32_t i = batch->num_seqs; i > 0; --i) {
         auto& seq = eng->seqs[batch->seqs[i - 1].seq_id];
+        seq.discard_decode_page(eng->kv_pool);
         for (auto it = seq.pending_spec_kda_slots.rbegin(); it != seq.pending_spec_kda_slots.rend(); ++it)
             if (*it != seq.kda_root_slot) eng->kda_pool.release_immediate(*it, false);
         seq.pending_spec_kda_slots.clear();
@@ -242,6 +242,11 @@ SchedStatus sched_v7_abandon_batch(SchedEngine* eng, const BatchedStepDescriptor
         const uint32_t sid = batch->seqs[si].seq_id;
         if (sid >= eng->cfg.max_seqs) continue;
         auto& seq = eng->seqs[sid];
+        if (seq.pending_decode_page != SCHED_INVALID_SLOT) {
+            if (fenced) eng->kv_pool.release_safe(seq.pending_decode_page, batch->step_epoch);
+            else eng->kv_pool.release_immediate(seq.pending_decode_page);
+            seq.pending_decode_page = SCHED_INVALID_SLOT;
+        }
         for (size_t i = 0; i < seq.pending_spec_kda_slots.size(); ++i) {
             const uint32_t slot = seq.pending_spec_kda_slots[i];
             if (slot == seq.kda_root_slot || slot >= eng->kda_pool.total_slots ||
@@ -291,8 +296,7 @@ static SchedStatus launch_log_commit(SchedEngine* eng, const BatchedStepDescript
 
 static SchedStatus write_accepted_rows(SchedEngine* eng, const BatchedStepDescriptor* batch,
                                        const SchedSeqCommitReq* commits, const CommitPlan* plans,
-                                       uint32_t num_commits, const uint32_t* reserved_pages,
-                                       const SchedStagedKv& kv, cudaStream_t stream) {
+                                       uint32_t num_commits, const SchedStagedKv& kv, cudaStream_t stream) {
     kimi::sched::AcceptedKvRows rows{};
     uint32_t count = 0;
     for (uint32_t ci = 0; ci < num_commits; ++ci) {
@@ -304,8 +308,7 @@ static SchedStatus write_accepted_rows(SchedEngine* eng, const BatchedStepDescri
             const uint32_t pos = seq.committed_pos + k;
             const uint32_t page = pos >> SCHED_PAGE_SHIFT;
             rows.src[count] = cm.accepted_rows[k];
-            rows.page[count] = page < seq.kv_pages.size() ? seq.kv_pages[page] :
-                reserved_pages[pl.reserved_offset + (page - seq.kv_pages.size())];
+            rows.page[count] = page < seq.kv_pages.size() ? seq.kv_pages[page] : seq.pending_decode_page;
             rows.offset[count++] = pos % SCHED_PAGE_TOKENS;
         }
     }
@@ -314,8 +317,7 @@ static SchedStatus write_accepted_rows(SchedEngine* eng, const BatchedStepDescri
 
 static void apply_batch_commits(SchedEngine* eng, const BatchedStepDescriptor* batch,
                                 const SchedSeqCommitReq* commits, const CommitPlan* plans,
-                                uint32_t num_commits, const uint32_t* reserved_pages,
-                                uint32_t insert_prefix_cache) {
+                                uint32_t num_commits, uint32_t insert_prefix_cache) {
     // =========================================================================
     // PHASE 2: Infallible Host State Commit (ZERO early returns — 100% atomic!)
     //   Sub-pass 2a registers completed 256-token prefix blocks across all seqs
@@ -328,12 +330,12 @@ static void apply_batch_commits(SchedEngine* eng, const BatchedStepDescriptor* b
         const auto& slc = batch->seqs[pl.slice_idx];
         auto& seq       = eng->seqs[cm.seq_id];
 
-        // Attach pre-reserved KV pages
-        for (uint32_t k = 0u; k < pl.new_kv_pages; k++) {
-            seq.append_page(reserved_pages[pl.reserved_offset + k]);
-        }
-        if (eng->cfg.allocate_gpu_slabs && pl.new_kv_pages > 0u) {
-            seq.d_page_table_synced = static_cast<uint32_t>(seq.kv_pages.size());
+        if (pl.attach_decode_page) {
+            seq.append_page(seq.pending_decode_page);
+            seq.pending_decode_page = SCHED_INVALID_SLOT;
+            if (eng->cfg.allocate_gpu_slabs) seq.d_page_table_synced = uint32_t(seq.kv_pages.size());
+        } else {
+            seq.discard_decode_page(eng->kv_pool);
         }
 
         // Advance sequence position & register completed 256-token blocks BEFORE retiring
@@ -400,58 +402,6 @@ static void apply_batch_commits(SchedEngine* eng, const BatchedStepDescriptor* b
     }
 }
 
-static SchedStatus reserve_single_decode_page(SchedEngine* eng, kimi::sched::SequenceState& seq,
-                                               cudaStream_t stream) {
-    uint32_t end_pos    = seq.committed_pos + 1u;
-    uint32_t need_pages = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
-    uint32_t cur_pages  = static_cast<uint32_t>(seq.kv_pages.size());
-    if (need_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
-    if (need_pages > cur_pages) {
-        uint32_t need_kv = need_pages - cur_pages;
-        if (!eng->ensure_admission(need_kv, 0u, kimi::sched::repl_head_pages(seq, cur_pages, need_kv))) return SCHED_ERR_ADMISSION;
-        uint32_t reserved[4] = {};
-        std::vector<uint32_t> reserved_heap;
-        uint32_t* rp = (need_kv <= 4u) ? reserved : nullptr;
-        if (!rp) {
-            reserved_heap.resize(need_kv);
-            rp = reserved_heap.data();
-        }
-        bool alloc_ok = true;
-        uint32_t got_kv = 0u;
-        for (uint32_t k = 0u; k < need_kv; k++) {
-            uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, seq, cur_pages + k);
-            if (p == SCHED_INVALID_SLOT) {
-                alloc_ok = false;
-                break;
-            }
-            rp[got_kv++] = p;
-        }
-        if (!alloc_ok) {
-            for (uint32_t k = 0u; k < got_kv; k++) {
-                eng->kv_pool.release_immediate(rp[k], false);
-            }
-            return SCHED_ERR_ADMISSION;
-        }
-        if (eng->cfg.allocate_gpu_slabs) {
-            if (cudaMemcpyAsync(seq.d_page_table + cur_pages, rp,
-                                need_kv * sizeof(uint32_t),
-                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                for (uint32_t k = 0u; k < got_kv; k++) {
-                    eng->kv_pool.release_immediate(rp[k], false);
-                }
-                return SCHED_ERR_CUDA;
-            }
-        }
-        for (uint32_t k = 0u; k < need_kv; k++) {
-            seq.append_page(rp[k]);
-        }
-        if (eng->cfg.allocate_gpu_slabs) {
-            seq.d_page_table_synced = static_cast<uint32_t>(seq.kv_pages.size());
-        }
-    }
-    return SCHED_OK;
-}
-
 static SchedStatus reserve_decode_tokens(
     SchedEngine* eng,
     const std::vector<uint32_t>& active_decode,
@@ -488,6 +438,26 @@ static SchedStatus reserve_decode_tokens(
     return SCHED_OK;
 }
 
+// A winning path opens at most one page. If it is unavailable, the prefix of
+// the proposed tree on the current page can still run, with its original row IDs.
+static uint32_t reserve_decode_rows(SchedEngine* eng, kimi::sched::SequenceState& seq,
+                                    const int32_t* tree, uint32_t count, int32_t* parents, uint32_t* depths) {
+    static_assert(SCHED_MAX_BATCH_ROWS <= SCHED_PAGE_TOKENS);
+    const uint32_t next_page = uint32_t(seq.kv_pages.size());
+    for (uint32_t j = 0; j < count; ++j) {
+        const int32_t prev = int32_t(j) - 1;
+        parents[j] = j && tree ? std::min(tree[j], prev) : prev;
+        depths[j] = parents[j] < 0 ? 0u : depths[parents[j]] + 1;
+        if (((seq.committed_pos + depths[j]) >> SCHED_PAGE_SHIFT) < next_page ||
+            seq.pending_decode_page != SCHED_INVALID_SLOT) continue;
+        if (next_page >= eng->cfg.max_seq_pages ||
+            !eng->ensure_admission(1, 0, kimi::sched::repl_head_pages(seq, next_page, 1))) return j;
+        seq.pending_decode_page = kimi::sched::alloc_seq_page(eng->kv_pool, seq, next_page);
+        if (seq.pending_decode_page == SCHED_INVALID_SLOT) return j;
+    }
+    return count;
+}
+
 SchedStatus build_batch_impl(
     SchedEngine* eng,
     const uint8_t* allowed_mask,
@@ -509,11 +479,19 @@ SchedStatus build_batch_impl(
 
     // Collect active sequences (DECODE prioritized first, then PREFILL for chunked interleaving)
     std::vector<uint32_t> active_decode, active_prefill;
+    [[maybe_unused]] size_t strict_decoders = 0;
     for (uint32_t sid = 0u; sid < eng->cfg.max_seqs; sid++) {
         if (allowed_mask && !allowed_mask[sid]) continue;
         const auto& s = eng->seqs[sid];
-        if (s.state == SCHED_SEQ_DECODE) active_decode.push_back(sid);
-        else if (s.state == SCHED_SEQ_PREFILL) active_prefill.push_back(sid);
+        if (s.state == SCHED_SEQ_DECODE) {
+#if KIMI_REPL_HEAD_DEMOTE
+            if (s.sharded_heads && s.kv_pages.size() < kimi::sched::kHeadPages) {
+                active_decode.insert(active_decode.begin() + strict_decoders++, sid);
+                continue;
+            }
+#endif
+            active_decode.push_back(sid);
+        } else if (s.state == SCHED_SEQ_PREFILL) active_prefill.push_back(sid);
     }
 
     uint32_t C = static_cast<uint32_t>(active_decode.size() + active_prefill.size());
@@ -582,16 +560,17 @@ SchedStatus build_batch_impl(
                                    , 0u, (logged || inplace) ? root : SCHED_INVALID_SLOT
 #endif
                                    )) continue;
+        uint32_t node_depths[SCHED_MAX_BATCH_ROWS]{};
+        int32_t parents[SCHED_MAX_BATCH_ROWS]{};
+        want_nodes = reserve_decode_rows(eng, seq, linear ? nullptr : seq_parents[sid], want_nodes, parents, node_depths);
+        if (!want_nodes) continue;
         const bool use_root = (logged || inplace) && eng->private_root(root);
-        if (use_root && inplace) {
-            // Host token storage was reserved up front. Reserve KV before writing the root.
-            const SchedStatus st = reserve_single_decode_page(eng, seq, stream);
-            if (st == SCHED_ERR_ADMISSION) continue;
-            if (st != SCHED_OK) return st;
-        }
         if (use_root || logged) {
             const uint32_t out = use_root ? root : eng->kda_pool.alloc_slot();
-            if (out == SCHED_INVALID_SLOT) continue;
+            if (out == SCHED_INVALID_SLOT) {
+                seq.discard_decode_page(eng->kv_pool);
+                continue;
+            }
             seq.pending_spec_kda_slots.assign(1u, out);
             seq.pending_spec_kda_gens.assign(1u, eng->kda_pool.generation[out]);
         } else {
@@ -607,6 +586,7 @@ SchedStatus build_batch_impl(
                     }
                     seq.pending_spec_kda_slots.clear();
                     seq.pending_spec_kda_gens.clear();
+                    seq.discard_decode_page(eng->kv_pool);
                     want_nodes = 0u;
                     break;
                 }
@@ -617,15 +597,10 @@ SchedStatus build_batch_impl(
         }
 
         uint32_t r0 = row_cursor;
-        uint32_t node_depths[SCHED_MAX_BATCH_ROWS] = {};
         uint32_t node_masks[SCHED_MAX_BATCH_ROWS]  = {};
 
         for (uint32_t j = 0u; j < want_nodes; j++) {
-            int32_t local_p = (seq_parents && seq_parents[sid]) ? seq_parents[sid][j] : (int32_t(j) - 1);
-            if (j == 0u) local_p = -1;
-            if (local_p >= int32_t(j)) local_p = int32_t(j) - 1;
-
-            node_depths[j] = (local_p < 0) ? 0u : (node_depths[local_p] + 1u);
+            const int32_t local_p = parents[j];
             node_masks[j]  = want_nodes > SCHED_MAX_TREE_PER_SEQ ? 0u :
                 (1u << j) | ((local_p < 0) ? 0u : node_masks[local_p]);
 
@@ -644,6 +619,7 @@ SchedStatus build_batch_impl(
             rd.ancestor_mask    = node_masks[j];
             rd.kv_phys_page     = SCHED_INVALID_SLOT;  // Staged until commit!
             rd.kv_page_off      = 0u;
+            rd.decode_page      = seq.pending_decode_page;
             rd.flags            = (want_nodes > 1u) ? (1u << 1) : 0u;
             rd.kv_page_table_ptr = reinterpret_cast<uint64_t>(seq.d_page_table);
         }
@@ -869,13 +845,11 @@ SchedStatus sched_v7_commit_staged_batch(
     if (num_commits == 0u) return SCHED_OK;
     if (num_commits > eng->cfg.max_seqs) return SCHED_ERR_INVALID_ARG;
 
-    // Poll any completed GPU events first before validating / reserving resources
     eng->reclaim_all(eng->completed_epoch);
+    if (eng->fault != SCHED_OK) return SCHED_ERR_CUDA;
 
     // =========================================================================
-    // PHASE 1: Pure Read-Only Validation & Upfront Resource Reservation
-    //   ZERO sequence state or device root is mutated until EVERY sequence in
-    //   `commits[0..num_commits-1]` passes ALL invariants and reserves its KV!
+    // Validate every commit and its build-time reservation before updating any device root.
     // =========================================================================
     uint32_t slice_for_seq[SCHED_MAX_SEQS];
     for (uint32_t i = 0u; i < SCHED_MAX_SEQS; i++) slice_for_seq[i] = SCHED_INVALID_SEQ;
@@ -892,8 +866,6 @@ SchedStatus sched_v7_commit_staged_batch(
     CommitPlan plans[SCHED_MAX_SEQS] = {};
     bool seen_commit[SCHED_MAX_SEQS] = {};
     bool checkpoint_needs_sync = false;
-    uint32_t total_new_kv_pages = 0u;
-    kimi::sched::HeadDemand head_pages = 0u;
 
     for (uint32_t ci = 0u; ci < num_commits; ci++) {
         const auto& cm = commits[ci];
@@ -961,8 +933,6 @@ SchedStatus sched_v7_commit_staged_batch(
         CommitPlan& pl = plans[ci];
         pl.seq_id          = cm.seq_id;
         pl.slice_idx       = si;
-        pl.new_kv_pages    = 0u;
-        pl.reserved_offset = total_new_kv_pages;
         pl.promotes_kda    = false;
 
         if (cm.accepted_count == 0u) {
@@ -1010,19 +980,16 @@ SchedStatus sched_v7_commit_staged_batch(
         }
         if (!is_valid_pending_slot(cm.winning_kda_slot)) return SCHED_ERR_STATE;
 
-        // Calculate upfront KV pages required for decode sequences
+        // Attach the reserved page only if the winning path reaches it.
         if (!slc.is_prefill) {
             uint32_t end_pos    = seq.committed_pos + cm.accepted_count;
             checkpoint_needs_sync |= (kv || batch->tree_log_decode) && insert_prefix_cache &&
                                      (end_pos >> SCHED_PAGE_SHIFT) != (seq.committed_pos >> SCHED_PAGE_SHIFT);
             uint32_t need_pages = (end_pos + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
-            if (need_pages > eng->cfg.max_seq_pages) return SCHED_ERR_ADMISSION;
-            uint32_t cur_pages  = static_cast<uint32_t>(seq.kv_pages.size());
-            if (need_pages > cur_pages) {
-                pl.new_kv_pages = need_pages - cur_pages;
-                total_new_kv_pages += pl.new_kv_pages;
-                head_pages += kimi::sched::repl_head_pages(seq, cur_pages, pl.new_kv_pages);
-            }
+            pl.attach_decode_page = need_pages > seq.kv_pages.size();
+            if (pl.attach_decode_page && (need_pages != seq.kv_pages.size() + 1 ||
+                                          seq.pending_decode_page == SCHED_INVALID_SLOT ||
+                                          seq.pending_decode_page != batch->rows[slc.row_start].decode_page)) return SCHED_ERR_STATE;
         }
         pl.promotes_kda = true;
     }
@@ -1033,57 +1000,30 @@ SchedStatus sched_v7_commit_staged_batch(
             !reserve_tokens(seq, size_t(seq.committed_pos) + commits[ci].accepted_count)) return SCHED_ERR_OOM;
     }
 
-    // Reserve ALL required new KV pages upfront across ALL sequences in this batch (stack-bounded, zero heap alloc)!
-    constexpr uint32_t kMaxCommitPages = SCHED_MAX_SEQS * 2u;
-    uint32_t reserved_pages[kMaxCommitPages] = {};
-    uint32_t reserved_count = 0u;
-    if (total_new_kv_pages > 0u) {
-        if (total_new_kv_pages > kMaxCommitPages) return SCHED_ERR_STATE;
-        if (!eng->ensure_admission(total_new_kv_pages, 0u, head_pages)) {
-            return SCHED_ERR_ADMISSION;
-        }
-        for (uint32_t ci = 0u; ci < num_commits; ci++) {
-            const auto& pl = plans[ci];
-            if (pl.new_kv_pages == 0u) continue;
-            uint32_t base_blk = static_cast<uint32_t>(eng->seqs[pl.seq_id].kv_pages.size());
-            for (uint32_t k = 0u; k < pl.new_kv_pages; k++) {
-                uint32_t p = kimi::sched::alloc_seq_page(eng->kv_pool, eng->seqs[pl.seq_id], base_blk + k);
-                if (p == SCHED_INVALID_SLOT) {
-                    for (uint32_t r = 0u; r < reserved_count; r++) eng->kv_pool.release_immediate(reserved_pages[r], false);
-                    return SCHED_ERR_ADMISSION;
-                }
-                reserved_pages[reserved_count++] = p;
-            }
-        }
-    }
-
-    // Build pointer-swap arrays & submit GPU updates BEFORE mutating host metadata
+    // Upload winning reservations before publishing host metadata. On a device
+    // error the sequence retains its reservation until retry or fenced retirement.
     if (eng->cfg.allocate_gpu_slabs) {
-        for (uint32_t ci = 0u; ci < num_commits; ci++) {
-            const auto& pl = plans[ci];
-            if (pl.new_kv_pages == 0u) continue;
-            const auto& seq = eng->seqs[pl.seq_id];
-            if (cudaMemcpyAsync(seq.d_page_table + seq.kv_pages.size(),
-                                reserved_pages + pl.reserved_offset,
-                                pl.new_kv_pages * sizeof(uint32_t),
-                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                for (uint32_t r = 0u; r < reserved_count; r++) eng->kv_pool.release_immediate(reserved_pages[r], false);
+        for (uint32_t ci = 0; ci < num_commits; ++ci) {
+            if (!plans[ci].attach_decode_page) continue;
+            const auto& seq = eng->seqs[plans[ci].seq_id];
+            const auto& slice = batch->seqs[plans[ci].slice_idx];
+            if (cudaMemcpyAsync(seq.d_page_table + seq.kv_pages.size(), &batch->rows[slice.row_start].decode_page,
+                                sizeof(uint32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) return SCHED_ERR_CUDA;
+        }
+        auto drain_failed_writes = [&](SchedStatus error) {
+            if (kv && cudaStreamSynchronize(stream) != cudaSuccess) {
+                eng->note_fault(SCHED_ERR_CUDA);
                 return SCHED_ERR_CUDA;
             }
-        }
-        auto rollback_writes = [&](SchedStatus error) {
-            // Submitted KV can still reference reservations even if the KDA launch failed.
-            if (kv && cudaStreamSynchronize(stream) != cudaSuccess) return SCHED_ERR_CUDA;
-            for (uint32_t r = 0u; r < reserved_count; r++) eng->kv_pool.release_immediate(reserved_pages[r]);
             return error;
         };
         if (kv) {
-            auto status = write_accepted_rows(eng, batch, commits, plans, num_commits, reserved_pages, *kv, stream);
-            if (status != SCHED_OK) return rollback_writes(status);
+            auto status = write_accepted_rows(eng, batch, commits, plans, num_commits, *kv, stream);
+            if (status != SCHED_OK) return drain_failed_writes(status);
         }
         if (batch->tree_log_decode) {
             auto status = launch_log_commit(eng, batch, commits, num_commits, logs, histories, stride, stream);
-            if (status != SCHED_OK) return rollback_writes(status);
+            if (status != SCHED_OK) return drain_failed_writes(status);
         } else {
             uint32_t swap_seqs[SCHED_MAX_SEQS], swap_slots[SCHED_MAX_SEQS], count = 0u;
             for (uint32_t ci = 0u; ci < num_commits; ++ci) {
@@ -1095,7 +1035,7 @@ SchedStatus sched_v7_commit_staged_batch(
             }
             if (count) {
                 auto st = sched_v7_launch_pointer_swap_commit(eng, swap_seqs, swap_slots, count, stream);
-                if (st != SCHED_OK) return rollback_writes(st);
+                if (st != SCHED_OK) return drain_failed_writes(st);
             }
         }
         SchedStatus est = eng->record_epoch_event(batch->step_epoch, stream);
@@ -1105,7 +1045,7 @@ SchedStatus sched_v7_commit_staged_batch(
             return SCHED_ERR_CUDA;
     }
 
-    apply_batch_commits(eng, batch, commits, plans, num_commits, reserved_pages, insert_prefix_cache);
+    apply_batch_commits(eng, batch, commits, plans, num_commits, insert_prefix_cache);
     return SCHED_OK;
 }
 

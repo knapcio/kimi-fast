@@ -373,8 +373,11 @@ struct PinPath {
     uint32_t partial_len = 0;
 };
 
+// Other paths overwrite this mark when they too could publish the matching replica.
+constexpr uint8_t incoming_replica_pin = 1 | 8;
+
 PinPath known_path(SchedEngine& eng, KvDemand& demand, uint64_t parent, uint32_t first,
-                   const uint32_t* tokens, size_t known, uint64_t end) {
+                   const uint32_t* tokens, size_t known, uint64_t end, const PrefixNode** matching_heads = nullptr) {
     PinPath path{};
     const uint32_t blocks = uint32_t(end >> SCHED_PAGE_SHIFT);
     const uint32_t known_blocks = uint32_t(std::min<uint64_t>(known >> SCHED_PAGE_SHIFT, blocks));
@@ -384,8 +387,13 @@ PinPath known_path(SchedEngine& eng, KvDemand& demand, uint64_t parent, uint32_t
         const auto* node = find_exact_child(eng.prefix_cache, parent, tokens + size_t(b) * SCHED_PAGE_TOKENS,
                                             eng.cfg.model_precision_id);
         if (!node || node->kv_phys_page == SCHED_INVALID_SLOT) return path;
-        if (node->kv_phys_page & SCHED_PAGE_REPL_BIT)
-            eng.prefix_cache.known_pins[eng.kv_pool.index(node->kv_phys_page)] = 1;
+        if (node->kv_phys_page & SCHED_PAGE_REPL_BIT) {
+            auto& pin = eng.prefix_cache.known_pins[eng.kv_pool.index(node->kv_phys_page)];
+            if (matching_heads && b < kHeadPages) {
+                matching_heads[b] = node;
+                pin = incoming_replica_pin;
+            } else pin = 1;
+        }
         if (reusable_shard(eng, *node) && !eng.prefix_cache.known_pins[node->kv_phys_page]) {
             eng.prefix_cache.known_pins[node->kv_phys_page] = 1;
             ++demand.pins;
@@ -616,7 +624,8 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
 #endif
     std::fill(cache.known_pins.begin(), cache.known_pins.end(), 0);
     PinPath paths[SCHED_MAX_SEQS + 1]{};
-    paths[0] = known_path(eng, demand, 0, 0, prompt, len, end);
+    const PrefixNode* matching_heads[kHeadPages]{};
+    paths[0] = known_path(eng, demand, 0, 0, prompt, len, end, matching_heads);
     const uint32_t hit = lookup ? paths[0].hit : 0;
     demand.add(page_count(end), partial_hit ? attached : hit, sharded_heads);
     size_t count = 1;
@@ -652,6 +661,25 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
         }
         if (immediate && entry.first != paths[0].hit_tip &&
             prefix_cache_repl_leaf_evictable(&eng, entry.second.get(), eng.completed_epoch)) immediate_leaf = true;
+    }
+    // A matching block becomes pinned at publication. At its allocation the block
+    // itself (or a parent exposed by an earlier eviction) can still supply the page.
+    const uint32_t first = partial_hit ? attached : hit;
+    uint64_t peeled = 0;
+    for (uint32_t b = std::min(len / SCHED_PAGE_TOKENS, kHeadPages);
+         eng.repl_head_evict && !sharded_heads && b > first;) {
+        const auto* node = matching_heads[--b];
+        if (!node) continue;
+        if (replicas + delayed_replicas > b - first) break;
+        const auto index = pool.index(node->kv_phys_page);
+        if ((cache.known_pins[index] & incoming_replica_pin) != incoming_replica_pin ||
+            node->pin_count || node->last_use_epoch > eng.completed_epoch || pool.refcount[index] != 1 ||
+            (!node->children.empty() && (node->children.size() != 1 || node->children.front() != peeled))) break;
+#if KIMI_PARTIAL_TIP_CACHE
+        if (node->node_id == plan.replica_leaf) break;
+#endif
+        ++replicas;
+        peeled = node->node_id;
     }
     if (!replicas && immediate_leaf) replicas = 1;
     return fits(demand, reusable, unknown);

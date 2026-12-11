@@ -60,8 +60,9 @@ extern "C" {
 #define KIMI_WIDE_COPY_GATE 1
 #endif
 // 12 / 13: retry refused subsets, fence partial plans, and quote reclaimable replica heads.
+// 14 / 15: reserve staged decode KV during planning, fence restores and credit matching head leaves before publication.
 // Build switches (and the run-time KV admission cap) that change proposals or scheduling decisions add one bit each
-// above bit 7, so a build with all of them off uses 12 / 13: SCHED_V7_DECISION_POLICY_VERSION is defined in
+// above bit 7, so a build with all of them off uses 14 / 15: SCHED_V7_DECISION_POLICY_VERSION is defined in
 // sched_policy_version.h (included above, outside the C linkage block), with the one switch table of all packages.
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
@@ -202,7 +203,10 @@ typedef struct alignas(32) SchedRowDesc {
     uint32_t kv_phys_page;       // Physical 256-token KV page for abs_pos (or SCHED_INVALID_SLOT if staged)
     uint32_t kv_page_off;        // Offset 0..255 inside kv_phys_page
     uint32_t flags;              // bit0: is_prefill, bit1: is_tree_node, bit2: write_kv_direct
-    uint32_t reserved;
+    union {
+        uint32_t reserved;
+        uint32_t decode_page;    // Next page reserved for this decode slice, or SCHED_INVALID_SLOT
+    };
     uint64_t kv_page_table_ptr;  // Device pointer to sequence's logical->physical KV page table
 } SchedRowDesc;
 

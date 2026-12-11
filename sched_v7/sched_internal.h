@@ -475,6 +475,11 @@ struct SequenceState {
 
     // Sequence logical -> physical 256-token KV page table
     std::vector<uint32_t> kv_pages;
+    uint32_t pending_decode_page = SCHED_INVALID_SLOT;  // reserved for a possible winning row on the next page
+    void discard_decode_page(KvPagePool& pool) {
+        if (pending_decode_page != SCHED_INVALID_SLOT) pool.release_immediate(pending_decode_page);
+        pending_decode_page = SCHED_INVALID_SLOT;
+    }
     bool all_pages_replicated = true;
     void append_page(uint32_t page) {
         kv_pages.push_back(page);

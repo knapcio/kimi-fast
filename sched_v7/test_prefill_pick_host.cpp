@@ -338,7 +338,7 @@ static void test_restore_preparation_vote() {
                 for (const auto& peer : votes)
                     for (size_t i = 0; i < agreed.size(); ++i) agreed[i] &= peer[i];
                 return true;
-            }, [&] { CHECK(voted); ++gathers; });
+            }, [&] { CHECK(voted); ++gathers; }, [] { return true; });
             CHECK(ok == (scenario == 0));
         }
         CHECK(reductions == 6 && gathers == (scenario == 0 ? 6u : 0u));
@@ -357,6 +357,25 @@ static void test_refused_slice_fallback() {
             CHECK(bursts == unsigned(budget || status == KIMI_BATCH_ERR_ADMISSION));
         }
     }
+}
+
+static void test_sharded_restore_completion() {
+    using namespace kimi::sched;
+    bool all_ok = true;
+    for (unsigned rank = 0; rank < 6; ++rank) {
+        bool queued = false, fenced = false;
+        uint32_t length = 0;
+        const bool ok = restore_prepared_pages(page_restore_vote(PageRestore::gather, 257, 24),
+            [](const auto&, auto&) { return true; }, [&] { queued = true; }, [&] {
+                CHECK(queued);
+                fenced = true;
+                return rank != 3;  // scatter execution error after the preparation vote
+            });
+        if (ok) length = 257;
+        CHECK(fenced && length == (rank == 3 ? 0u : 257u));
+        all_ok &= ok;
+    }
+    CHECK(!all_ok);
 }
 
 static void test_replicated_restore_failure() {
@@ -378,6 +397,7 @@ int main() {
     test_refused_slice_fallback();
     test_restore_preparation_vote();
     test_replicated_restore_failure();
+    test_sharded_restore_completion();
 #if KIMI_COALESCE_COLD_PREFIX
     uint32_t budget = 3, cursor = 7;
     for (unsigned turn = 0; turn < 3; ++turn) {

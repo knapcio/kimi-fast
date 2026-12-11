@@ -4363,6 +4363,7 @@ int32_t exec_batch_acquire_local(
                 }
                 // Compute chained keys [0..agreed_end-1] and read+CRC-verify [l1_blks..agreed_end-1]
                 // (non-tip blocks pass kda_buf=nullptr, kda_cap=0 -> full CRC32C still verified!)
+                bool fence_ok = true;
                 NvmeBlockKey parent{0ull, 0ull};
                 for (uint32_t b = 0u; b < agreed_end && local_ok; b++) {
                     const uint32_t* tok = prompt_tokens + size_t(b) * SCHED_PAGE_TOKENS;
@@ -4418,27 +4419,25 @@ int32_t exec_batch_acquire_local(
                             break;
                         }
                     }
-                    if ((is_owner || is_tip) && cudaStreamSynchronize(eng->stream_main) != cudaSuccess) {
+                    // The next disk read reuses the host staging buffers. The final block fences at the vote.
+                    if (is_owner && !is_tip && cudaStreamSynchronize(eng->stream_main) != cudaSuccess) {
+                        fence_ok = false;
                         local_ok = 0u;
                         break;
                     }
                 }
-                if (local_ok && cudaStreamSynchronize(eng->stream_main) != cudaSuccess) local_ok = 0u;
-                if (eng->with_sched_fault(KIMI_BATCH_OK) != KIMI_BATCH_OK) local_ok = 0u;  // then the digest fails
-                uint8_t all_ok = local_ok;
-                if (eng->has_ctrl &&
-                    !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local_ok, &all_ok, 1u)) {
-                    sched_v7_prefix_cache_abort_restore(eng->sched, n_res, pages.data(), kda_slot);
-                    return KIMI_BATCH_ERR_RDMA;
-                }
-                if (all_ok) {
-                    if (sched_v7_prefix_cache_commit_restore(
-                            eng->sched, prompt_tokens, l1_blks, agreed_end, pages.data(), kda_slot) != SCHED_OK) {
-                        sched_v7_prefix_cache_abort_restore(eng->sched, n_res, pages.data(), kda_slot);
-                    }
-                } else {
-                    sched_v7_prefix_cache_abort_restore(eng->sched, n_res, pages.data(), kda_slot);
-                }
+                auto abort = [&] { sched_v7_prefix_cache_abort_restore(eng->sched, n_res, pages.data(), kda_slot); };
+                const auto outcome = kimi::sched::finish_disk_restore(
+                    local_ok && eng->with_sched_fault(KIMI_BATCH_OK) == KIMI_BATCH_OK,
+                    [&] { return fence_ok && cudaStreamSynchronize(eng->stream_main) == cudaSuccess; },
+                    [&](uint8_t local, uint8_t& agreed) {
+                        return !eng->has_ctrl || kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local, &agreed, 1u);
+                    }, abort);
+                using kimi::sched::DiskRestore;
+                if (outcome == DiskRestore::cuda_error) return KIMI_BATCH_ERR_CUDA;
+                if (outcome == DiskRestore::comm_error) return KIMI_BATCH_ERR_RDMA;
+                if (outcome == DiskRestore::commit && sched_v7_prefix_cache_commit_restore(
+                        eng->sched, prompt_tokens, l1_blks, agreed_end, pages.data(), kda_slot) != SCHED_OK) abort();
             }
         }
     }
