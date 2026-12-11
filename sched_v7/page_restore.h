@@ -21,4 +21,12 @@ bool restore_prepared_pages(const PageRestoreVote& local, Reduce reduce, Gather 
     return true;
 }
 
+// Check queued copies before publishing the local context length.
+template<class Launch, class Complete, class Publish>
+bool finish_page_copy(Launch launch_ok, Complete complete, Publish publish) {
+    if (!launch_ok() || !complete()) return false;
+    publish();
+    return true;
+}
+
 }  // namespace kimi::sched

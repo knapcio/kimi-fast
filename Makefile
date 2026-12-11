@@ -458,7 +458,7 @@ src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
 src/engine_api.o: src/engine_ctrl.h dspark_tree/d2_sibling.h sched_v7/prefill_pick.h sched_v7/draft_tip.hpp dspark_tree/tip_window.hpp sched_v7/sched_internal.h sched_v7/packed_roots.h sched_v7/prefill_plan.h sched_v7/cold_prefix.h spec_boost_v7/spec_horizon.hpp dspark_tree/dspark_passes.h
 src/engine_decode.o: src/decode_l2_weights.cuh src/decode_pipeline_layout.h src/decode_l2_check.cuh src/decode_l2_replay.cuh
 src/engine_api.o: sched_v7/restore_ancestors.h sched_v7/tip_retry.h
-src/engine_batch.o: sched_v7/page_restore.h src/uu_overlap_probe.h src/uu_union.cuh
+src/engine_batch.o: sched_v7/tip_retry.h sched_v7/page_restore.h src/uu_overlap_probe.h src/uu_union.cuh
 src/engine_batch.o src/kimi_comm_v5_ext.o: src/longctx_collectives.cuh src/longctx_ctrl.h
 src/kimi_prefill_v7_bridge.o: src/moe_rs_overlap.cuh sched_v7/prefill_plan.h prefill_v7/dsa_pack_shard.cuh
 

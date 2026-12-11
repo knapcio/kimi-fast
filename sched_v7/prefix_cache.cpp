@@ -159,7 +159,6 @@ static PartialTip* oldest_ready_tip(SchedEngine* eng, bool replicated_only = fal
     });
 }
 
-#if KIMI_REPL_HEAD_DEMOTE
 // Sequence pins cover whole paths. Count droppable tip pins at their parents and mark
 // the paths we cannot peel yet. Shared ancestors need only one visit per scan.
 static void refresh_tip_pins(SchedEngine& eng) {
@@ -190,7 +189,6 @@ static bool shard_pins_allow_eviction(const PrefixTreeCache& cache, const Prefix
     return cache.has_tip_pin_marks ? node.pin_count == node.ready_tip_pins && !node.unfenced_tip_below
                                    : node.pin_count == 0;
 }
-#endif
 #endif
 
 // Save the verified chain in preallocated scratch for either admission or pinning. With KIMI_REPL_HEAD_DEMOTE the walk
@@ -224,16 +222,21 @@ struct TipPlan {
     bool transfer = false;
     uint32_t shard_owner = SCHED_INVALID_SLOT;  // A copy with no shard owner takes a replica.
     uint64_t replica_leaf = 0;
+    PartialTip* replica_donor = nullptr;
 };
 
-static TipPlan plan_tip(const SchedEngine* eng, PartialTip& tip, uint32_t len) {
+static TipPlan plan_tip(SchedEngine* eng, PartialTip& tip, uint32_t len) {
     TipPlan plan{&tip};
     const auto& pool = eng->kv_pool;
     const bool long_prompt = len > kHeadPages * SCHED_PAGE_TOKENS;
     const bool replicated = (tip.page & SCHED_PAGE_REPL_BIT) != 0;
     const bool wants_replica = replicated && !long_prompt && tip.blocks < kHeadPages;
     if (wants_replica && pool.repl_free.empty() && eng->repl_head_evict && eng->admission_fits(0u, 1u)) {
-        // The source tip pins its parent. Only an unrelated, fenced replica leaf may fund this copy.
+        // Preserve the source while following the normal replica eviction order.
+        plan.replica_donor = oldest_ready_tip_if(eng, [&](const PartialTip& t) {
+            return &t != &tip && (t.page & SCHED_PAGE_REPL_BIT);
+        });
+        if (plan.replica_donor) return plan;
         const PrefixNode* oldest = nullptr;
         for (const auto& entry : eng->prefix_cache.nodes) {
             const auto* node = entry.second.get();
@@ -352,7 +355,7 @@ bool reusable_shard(const SchedEngine& eng, const PrefixNode& node) {
     // Every live attachment pins its entire radix path. An unpinned subtree can be peeled leaf-first;
     // a page whose own last read is outstanding still has to retire after its node is evicted.
     return node.kv_phys_page < eng.kv_pool.sharded_pages &&
-#if KIMI_PARTIAL_TIP_CACHE && KIMI_REPL_HEAD_DEMOTE
+#if KIMI_PARTIAL_TIP_CACHE
            shard_pins_allow_eviction(eng.prefix_cache, node) &&
 #else
            node.pin_count == 0 &&
@@ -376,13 +379,13 @@ PinPath known_path(SchedEngine& eng, KvDemand& demand, uint64_t parent, uint32_t
     const uint32_t blocks = uint32_t(end >> SCHED_PAGE_SHIFT);
     const uint32_t known_blocks = uint32_t(std::min<uint64_t>(known >> SCHED_PAGE_SHIFT, blocks));
     uint32_t hit_limit = known ? uint32_t((known - 1u) >> SCHED_PAGE_SHIFT) : 0u;
-#if KIMI_REPL_HEAD_DEMOTE
     hit_limit = std::min(hit_limit, prefill_dynk::cache_limit(eng.dynk_prefill, known) >> SCHED_PAGE_SHIFT);
-#endif
     for (uint32_t b = first; b < known_blocks; ++b) {
         const auto* node = find_exact_child(eng.prefix_cache, parent, tokens + size_t(b) * SCHED_PAGE_TOKENS,
                                             eng.cfg.model_precision_id);
         if (!node || node->kv_phys_page == SCHED_INVALID_SLOT) return path;
+        if (node->kv_phys_page & SCHED_PAGE_REPL_BIT)
+            eng.prefix_cache.known_pins[eng.kv_pool.index(node->kv_phys_page)] = 1;
         if (reusable_shard(eng, *node) && !eng.prefix_cache.known_pins[node->kv_phys_page]) {
             eng.prefix_cache.known_pins[node->kv_phys_page] = 1;
             ++demand.pins;
@@ -431,6 +434,8 @@ uint32_t unknown_pins(SchedEngine& eng, PinPath path) {
         const auto& node = *visit.node;
         if (visit.remaining == path.remaining && path.partial_len &&
             std::memcmp(node.tokens, path.partial, path.partial_len * sizeof(uint32_t)) != 0) continue;
+        if (node.kv_phys_page & SCHED_PAGE_REPL_BIT)
+            cache.known_pins[eng.kv_pool.index(node.kv_phys_page)] = 1;
         if (reusable_shard(eng, node) && !cache.known_pins[node.kv_phys_page]) ++visit.pins;
         worst = std::max(worst, visit.pins);
         if (visit.remaining > 1) children(node, visit.remaining - 1, visit.pins);
@@ -486,8 +491,8 @@ bool strict_capacity_fits(const KvPagePool& pool, const KvDemand& demand, const 
                           uint64_t unknown_pins, uint64_t replicas, uint32_t restore_start, uint32_t restore_count) {
     for (uint32_t r = 0; r < std::min(pool.world_size, kHeadPages); ++r) {
         const uint32_t strict = demand.placement.strict_for_owner(r, pool.world_size);
-        if (!strict) continue;
         const uint32_t reserve = owner_pages(restore_start, restore_count, r, pool.world_size);
+        if (!strict && !reserve) continue;
         const uint64_t credit = reusable[r] - std::min<uint64_t>(reusable[r], demand.known_owner_pins[r] + unknown_pins);
         const uint64_t available = pool.free_count_for_owner(r) - (r == demand.copy_owner) + credit;
         if (strict + reserve > available) return false;
@@ -503,6 +508,37 @@ bool strict_capacity_fits(const KvPagePool& pool, const KvDemand& demand, const 
     return true;
 }
 #endif
+
+// A blocked descendant protects its ancestors. Sharded descendants must be evicted for
+// shard pressure before replica top-up can peel their parents. Each mark visits a node once.
+constexpr uint8_t needs_shard_eviction = 2, cannot_reclaim = 4;
+void mark_replica_barriers(SchedEngine& eng) {
+    auto& cache = eng.prefix_cache;
+    for (const auto& entry : cache.nodes) {
+        const auto* node = entry.second.get();
+        const auto index = eng.kv_pool.index(node->kv_phys_page);
+        uint8_t barriers = 0;
+        if (!(node->kv_phys_page & SCHED_PAGE_REPL_BIT)) barriers = needs_shard_eviction;
+        if ((cache.known_pins[index] & 1) || node->last_use_epoch > eng.completed_epoch ||
+            eng.kv_pool.refcount[index] != 1) barriers |= cannot_reclaim;
+        uint32_t ready_pins = 0;
+#if KIMI_PARTIAL_TIP_CACHE
+        for (const auto& tip : cache.tips) {
+            if (tip.parent != node->node_id || !tip_evictable(&eng, tip)) continue;
+            ++ready_pins;
+            if (!(tip.page & SCHED_PAGE_REPL_BIT)) barriers |= needs_shard_eviction;
+        }
+#endif
+        if (node->pin_count != ready_pins) barriers |= cannot_reclaim;
+        while (barriers) {
+            auto& marks = cache.known_pins[eng.kv_pool.index(node->kv_phys_page)];
+            barriers &= ~marks;
+            marks |= barriers;
+            if (!node->parent_id || !barriers) break;
+            node = cache.nodes.at(node->parent_id).get();
+        }
+    }
+}
 
 bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint64_t end,
                    uint32_t restore, uint32_t context_limit, bool lookup,
@@ -541,11 +577,15 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
 #if KIMI_REPL_HEAD_DEMOTE
                 demand.copy_owner = plan.shard_owner;
 #endif
-            } else if (!plan.replica_leaf) --replicas;
+            } else if (!plan.replica_leaf && !plan.replica_donor) --replicas;
         }
     }
     for (const auto& tip : eng.prefix_cache.tips) {
-        if (tip.page >= pool.sharded_pages || !tip_evictable(&eng, tip) || (&tip == plan.tip && plan.transfer)) continue;
+        if (!tip_evictable(&eng, tip) || (&tip == plan.tip && plan.transfer) || &tip == plan.replica_donor) continue;
+        if (tip.page & SCHED_PAGE_REPL_BIT) {
+            replicas += eng.repl_head_evict;
+            continue;
+        }
         ++reusable;
 #if KIMI_REPL_HEAD_DEMOTE
         const uint32_t r = tip.page % pool.world_size;
@@ -553,9 +593,10 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
 #endif
     }
 #endif
+    uint64_t delayed_replicas = 0;
     auto fits = [&](const KvDemand& d, uint64_t reclaimable, [[maybe_unused]] uint64_t unknown = 0) {
         const uint64_t heads = d.heads;
-        const uint64_t required = used - reclaimable + d.growth - std::min(heads, replicas) +
+        const uint64_t required = used - reclaimable + d.growth - std::min(heads, replicas + delayed_replicas) +
                                   std::min(d.pins, reclaimable);
         if (required > uint64_t(capacity)) return false;
 #if KIMI_REPL_HEAD_DEMOTE
@@ -570,7 +611,7 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
     if (fits(cold, reusable)) return true;
 
     auto& cache = eng.prefix_cache;
-#if KIMI_PARTIAL_TIP_CACHE && KIMI_REPL_HEAD_DEMOTE
+#if KIMI_PARTIAL_TIP_CACHE
     refresh_tip_pins(eng);
 #endif
     std::fill(cache.known_pins.begin(), cache.known_pins.end(), 0);
@@ -578,30 +619,6 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
     paths[0] = known_path(eng, demand, 0, 0, prompt, len, end);
     const uint32_t hit = lookup ? paths[0].hit : 0;
     demand.add(page_count(end), partial_hit ? attached : hit, sharded_heads);
-    // Creation pins the hit, then immediately allocates one uncached page. All proper ancestors
-    // of the hit have children, so only its tip can stop being an eligible replica leaf.
-    bool reclaim_head = !partial_hit && len && !sharded_heads && hit < kHeadPages && !replicas && eng.repl_head_evict;
-#if KIMI_PARTIAL_TIP_CACHE
-    if (reclaim_head && oldest_ready_tip(&eng, true)) {
-        ++replicas;
-        reclaim_head = false;
-    }
-#endif
-    for (const auto& entry : cache.nodes) {
-        if (reusable_shard(eng, *entry.second)) {
-            ++reusable;
-#if KIMI_REPL_HEAD_DEMOTE
-            const uint32_t r = entry.second->kv_phys_page % pool.world_size;
-            if (r < kHeadPages) ++owner_reusable[r];
-#endif
-        }
-        if (reclaim_head && (!hit || entry.first != paths[0].hit_tip) &&
-            prefix_cache_repl_leaf_evictable(&eng, entry.second.get(), eng.completed_epoch)) {
-            ++replicas;
-            reclaim_head = false;
-        }
-    }
-    if (!fits(demand, reusable)) return false;
     size_t count = 1;
     for (const auto& seq : eng.seqs) {
         if (seq.state == SCHED_SEQ_FREE || seq.state == SCHED_SEQ_RETIRED || seq.no_prefix_publish) continue;
@@ -611,6 +628,32 @@ bool capacity_fits(SchedEngine& eng, const uint32_t* prompt, uint32_t len, uint6
     uint64_t unknown = 0;
     for (size_t i = 0; i < count; ++i) unknown += unknown_pins(eng, paths[i]);
     demand.pins += unknown;
+    // Before publication the first cold allocation can evict a matching leaf outside the acquired path.
+    const bool immediate = !partial_hit && len && !sharded_heads && hit < kHeadPages && !replicas && eng.repl_head_evict;
+    bool immediate_leaf = false;
+    if (eng.repl_head_evict && replicas < demand.heads && pool.total_pages > pool.sharded_pages)
+        mark_replica_barriers(eng);
+    for (const auto& entry : cache.nodes) {
+        if (reusable_shard(eng, *entry.second)) {
+            ++reusable;
+#if KIMI_REPL_HEAD_DEMOTE
+            const uint32_t r = entry.second->kv_phys_page % pool.world_size;
+            if (r < kHeadPages) ++owner_reusable[r];
+#endif
+        }
+        if (eng.repl_head_evict && replicas < demand.heads
+#if KIMI_PARTIAL_TIP_CACHE
+            && entry.first != plan.replica_leaf
+#endif
+            && (entry.second->kv_phys_page & SCHED_PAGE_REPL_BIT)) {
+            const auto marks = cache.known_pins[pool.index(entry.second->kv_phys_page)];
+            if (!marks) ++replicas;
+            else if (marks == needs_shard_eviction) ++delayed_replicas;
+        }
+        if (immediate && entry.first != paths[0].hit_tip &&
+            prefix_cache_repl_leaf_evictable(&eng, entry.second.get(), eng.completed_epoch)) immediate_leaf = true;
+    }
+    if (!replicas && immediate_leaf) replicas = 1;
     return fits(demand, reusable, unknown);
 }
 
@@ -634,7 +677,10 @@ static uint32_t alloc_tip_copy(SchedEngine* eng, const TipPlan& plan, bool long_
         }
         return page;
     }
-    if (plan.replica_leaf) {
+    if (plan.replica_donor) {
+        drop_ready_tip(eng, *plan.replica_donor);
+        ++eng->repl_head_evictions;
+    } else if (plan.replica_leaf) {
         if (!prefix_cache_evict_leaf(eng, plan.replica_leaf)) return SCHED_INVALID_SLOT;
         eng->reclaim_all(eng->completed_epoch);
         ++eng->repl_head_evictions;
@@ -1444,13 +1490,31 @@ bool evict_for_sharded_page(SchedEngine* eng, uint32_t owner) {
 #endif
 
 namespace kimi::sched {
-SchedStatus RestoreAncestors::prepare(const uint32_t* tokens, uint32_t start, uint32_t end,
+// Disk can extend a missing suffix, but commit reuses every existing RAM node it encounters.
+static uint32_t compatible_restore_blocks(SchedEngine* eng, const uint32_t* tokens, uint32_t end, uint32_t len) {
+    walk_prefix(eng, tokens, end, 0);
+    const auto& chain = eng->prefix_cache.match_scratch;
+    for (uint32_t b = 0; b < chain.size(); ++b) {
+#if KIMI_REPL_HEAD_DEMOTE
+        if (noncanonical_long_head(eng, chain[b]->kv_phys_page, b, len)) return b;
+#else
+        (void)len;
+#endif
+#if KIMI_PARTIAL_TIP_CACHE
+        if (chain[b]->tip_derived) return b;
+#endif
+    }
+    return end;
+}
+
+SchedStatus RestoreAncestors::prepare(const uint32_t* tokens, uint32_t len, uint32_t start, uint32_t end,
                                       uint32_t* pages, uint32_t* slot) {
     if (!eng || !tokens || parent || start >= end || end > eng->cfg.max_seq_pages) return SCHED_ERR_INVALID_ARG;
-    walk_prefix(eng, tokens, start, 0);
+    if (end > len / SCHED_PAGE_TOKENS || compatible_restore_blocks(eng, tokens, end, len) < end) return SCHED_ERR_STATE;
     const auto& chain = eng->prefix_cache.match_scratch;
-    if (chain.size() != start) return SCHED_ERR_STATE;
-    for (auto* node : chain) {
+    if (chain.size() < start) return SCHED_ERR_STATE;
+    for (uint32_t b = 0; b < start; ++b) {
+        auto* node = chain[b];
         ++node->pin_count;
         parent = node->node_id;
     }
@@ -1548,10 +1612,8 @@ uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid) {
     return eng && sid < eng->seqs.size() && eng->seqs[sid].tip_derived;
 }
 
-// The disk chain can only extend an ordinary full checkpoint. Stop before the first
-// RAM-only page, even if its KDA checkpoint has since been thinned. That page is found on the
-// whole chain (walk with prompt_len 0), the walk sched_v7_prefix_cache_commit_restore rejects
-// on, so no block is read from disk only to be refused there.
+#endif
+
 uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
                                 uint32_t* full_blocks, uint32_t* disk_limit) {
     using namespace kimi::sched;
@@ -1559,19 +1621,18 @@ uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32
     *full_blocks = 0u;
     if (!eng || !tokens || len < 2u) { *disk_limit = 0u; return 0u; }
     const uint32_t walk_limit = std::min({*disk_limit, (len - 1u) >> SCHED_PAGE_SHIFT, eng->cfg.max_seq_pages});
-    *disk_limit = walk_limit;
-    walk_prefix(eng, tokens, walk_limit, 0u);
-    const auto& chain = eng->prefix_cache.match_scratch;
-    for (uint32_t b = 0; b < chain.size(); ++b) {
-        if (chain[b]->tip_derived) { *disk_limit = b; break; }
-    }
-    // The RAM hit and the tip below follow the lookup's walk (prefix_cache_lookup_and_pin).
+    *disk_limit = compatible_restore_blocks(eng, tokens, walk_limit, len);
     *full_blocks = uint32_t(walk_prefix(eng, tokens, walk_limit, len) + 1);
     const uint32_t aligned = *full_blocks * SCHED_PAGE_TOKENS;
-    const auto* tip = match_tip(eng, tokens, len, len, aligned).tip;
-    return tip ? tip->blocks * SCHED_PAGE_TOKENS + tip->length : aligned;
+#if KIMI_PARTIAL_TIP_CACHE
+    const uint32_t limit = std::min(len, kimi::prefill_dynk::cache_limit(eng->dynk_prefill, len));
+    const auto* tip = match_tip(eng, tokens, len, limit, aligned).tip;
+    if (tip) return tip->blocks * SCHED_PAGE_TOKENS + tip->length;
+#endif
+    return aligned;
 }
 
+#if KIMI_PARTIAL_TIP_CACHE
 uint32_t sched_v7_seq_can_cache_tip(const SchedEngine* eng, uint32_t sid) {
     if (!eng || sid >= eng->seqs.size() || eng->fault != SCHED_OK) return 0u;
     const auto& seq = eng->seqs[sid];

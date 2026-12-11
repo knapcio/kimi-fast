@@ -4,7 +4,7 @@
 //
 // Every rank runs its own scheduler and drafter and must take the same decisions for the same inputs, so the engine
 // compares this value at startup (StartupDigest.sched_policy_version, outside the NVMe fingerprint). The base value is
-// 10 with the wide-copy gate on and 11 with it off. Bits 26..28 also select the cache-policy revision.
+// 12 with the wide-copy gate on and 13 with it off. Bits 26..28 also select the cache-policy revision.
 // Each switch occupies its own bits above the low byte.
 //   bit 8       KIMI_BATCH_SAM_SKELETON_FLOOR  batched copy drafting takes a skeleton (identifier-renaming) match only
 //                                              over the longest skeleton window (spec_boost_v7/seq_sam.hpp)
@@ -147,9 +147,9 @@
      ((KIMI_COALESCE_COLD_PREFIX) ? SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX : 0u) |                                  \
      ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT : 0u))
 
-// Cache placement, admission and overlap dispatch use base 110 / 111 when any serving switch is enabled.
+// Cache placement, admission and overlap dispatch use base 112 / 113 when any serving switch is enabled.
 #define SCHED_V7_CACHE_POLICIES (SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE | SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX)
-#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) (((wide_copy_gate) ? 10u : 11u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + (bits))
+#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) (((wide_copy_gate) ? 12u : 13u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + (bits))
 #define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
 
 #ifdef __cplusplus

@@ -345,8 +345,39 @@ static void test_restore_preparation_vote() {
     }
 }
 
+static void test_refused_slice_fallback() {
+    for (uint32_t budget : {0u, 1u}) {
+        for (int32_t status : {KIMI_BATCH_ERR_ADMISSION, KIMI_BATCH_ERR_CUDA, KIMI_BATCH_OK}) {
+            unsigned prefills = 0, bursts = 0;
+            const auto rc = sched_v7_run_slices(budget, 1,
+                [&] { ++prefills; return budget ? KIMI_BATCH_OK : status; },
+                [&] { ++bursts; return budget ? status : KIMI_BATCH_OK; });
+            CHECK(rc == (status == KIMI_BATCH_ERR_ADMISSION ? KIMI_BATCH_OK : status));
+            CHECK(prefills == unsigned(!budget || status == KIMI_BATCH_ERR_ADMISSION));
+            CHECK(bursts == unsigned(budget || status == KIMI_BATCH_ERR_ADMISSION));
+        }
+    }
+}
+
+static void test_replicated_restore_failure() {
+    for (unsigned failure : {0u, 1u, 2u}) {
+        bool all = true;
+        for (unsigned rank = 0; rank < 6; ++rank) {
+            unsigned length = 0, completions = 0;
+            const bool restored = kimi::sched::finish_page_copy([&] { return rank != 3 || failure != 1; },
+                [&] { ++completions; return rank != 3 || failure != 2; }, [&] { length = 250; });
+            CHECK(length == (rank == 3 && failure ? 0u : 250u));
+            CHECK(completions == unsigned(rank != 3 || failure != 1));
+            all &= restored;
+        }
+        CHECK(all == (failure == 0));
+    }
+}
+
 int main() {
+    test_refused_slice_fallback();
     test_restore_preparation_vote();
+    test_replicated_restore_failure();
 #if KIMI_COALESCE_COLD_PREFIX
     uint32_t budget = 3, cursor = 7;
     for (unsigned turn = 0; turn < 3; ++turn) {

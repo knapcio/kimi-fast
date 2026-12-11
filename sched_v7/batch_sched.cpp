@@ -206,6 +206,23 @@ static bool reserve_tokens(kimi::sched::SequenceState& seq, size_t need) {
     }
 }
 
+#if KIMI_PARTIAL_TIP_CACHE
+uint32_t sched_v7_plan_needs_tip_fence(const SchedEngine* eng) {
+    return eng && eng->reservation_blocked && sched_v7_has_pending_tip(eng);
+}
+
+void sched_v7_discard_unlaunched_batch(SchedEngine* eng, const BatchedStepDescriptor* batch) {
+    // Reverse the reservation order to preserve the free list on a retry.
+    for (uint32_t i = batch->num_seqs; i > 0; --i) {
+        auto& seq = eng->seqs[batch->seqs[i - 1].seq_id];
+        for (auto it = seq.pending_spec_kda_slots.rbegin(); it != seq.pending_spec_kda_slots.rend(); ++it)
+            if (*it != seq.kda_root_slot) eng->kda_pool.release_immediate(*it, false);
+        seq.pending_spec_kda_slots.clear();
+        seq.pending_spec_kda_gens.clear();
+    }
+}
+#endif
+
 // Planning installs pending KDA slots that the forward pass may already have
 // written. A caller that gives up on a step after a rejected commit retires them
 // behind the step so the same sequences can be planned again.
@@ -501,6 +518,9 @@ SchedStatus build_batch_impl(
 
     uint32_t C = static_cast<uint32_t>(active_decode.size() + active_prefill.size());
     out_batch->concurrency_C = C;
+#if KIMI_PARTIAL_TIP_CACHE
+    eng->reservation_blocked = false;
+#endif
     if (C == 0u) return SCHED_OK;
 
     eng->current_epoch++;
@@ -523,6 +543,7 @@ SchedStatus build_batch_impl(
     }
     uint32_t row_cursor = 0u;
     uint32_t seq_cursor = 0u;
+    [[maybe_unused]] uint32_t attempted = 0u;
 
     // 1) Schedule active DECODE sequences (with adaptive or explicit SpecTree topology!)
     for (uint32_t sid : active_decode) {
@@ -541,49 +562,39 @@ SchedStatus build_batch_impl(
         uint32_t rem_rows = eng->cfg.max_batch_rows - row_cursor;
         if (want_nodes > rem_rows) want_nodes = rem_rows;
         if (want_nodes == 0u) break;
+        ++attempted;
 
-        // Determine if this single-node decode step can safely execute KDA in-place!
-        // Reserve any needed decode KV page on page boundaries BEFORE in-place KDA runs.
-        bool can_inplace_kda =
-            (eng->inplace_non_speculative != 0u) &&
-            (want_nodes == 1u) &&
-            (seq.kda_root_slot != SCHED_INVALID_SLOT) &&
-            (seq.kda_root_slot < eng->kda_pool.total_slots) &&
-            (eng->kda_pool.refcount[seq.kda_root_slot] == 1u) &&
-            (eng->kda_pool.in_prefix_cache[seq.kda_root_slot] == 0u);
-        // The forward pass advances an in-place root, so reserve host token storage
-        // now; a later commit failure could not restore the root.
-        if (can_inplace_kda && !reserve_tokens(seq, size_t(seq.committed_pos) + 1u)) can_inplace_kda = false;
-
-        if (can_inplace_kda) {
-            SchedStatus st = reserve_single_decode_page(eng, seq, stream);
+        const bool logged = out_batch->tree_log_decode != 0u;
+        const uint32_t root = seq.kda_root_slot;
+        if (logged) {
+            want_nodes = std::min(want_nodes, SCHED_PAGE_TOKENS - (seq.committed_pos % SCHED_PAGE_TOKENS));
+            if (!eng->private_root(root) && eng->kda_pool.free_list.empty())
+                sched_v7_prefix_cache_reclaim_kda_slots(eng, 1u);
+        } else {
+            while (want_nodes > 1u && !eng->ensure_admission(0u, want_nodes)) --want_nodes;
+        }
+        // A logged output or a one-row in-place decode may reuse a root made private by eviction.
+        const bool inplace = want_nodes == 1u && eng->inplace_non_speculative;
+        const uint32_t slots = logged ? 1u : want_nodes;
+        if (!((logged || inplace) && eng->private_root(root)) &&
+            !eng->ensure_admission(0u, slots
+#if KIMI_PARTIAL_TIP_CACHE
+                                   , 0u, (logged || inplace) ? root : SCHED_INVALID_SLOT
+#endif
+                                   )) continue;
+        const bool use_root = (logged || inplace) && eng->private_root(root);
+        if (use_root && inplace) {
+            // Host token storage was reserved up front. Reserve KV before writing the root.
+            const SchedStatus st = reserve_single_decode_page(eng, seq, stream);
             if (st == SCHED_ERR_ADMISSION) continue;
             if (st != SCHED_OK) return st;
         }
-
-        const bool logged = out_batch->tree_log_decode != 0u;
-        if (logged) {
-            // A boundary row is the last possible accepted row of this tree.
-            want_nodes = std::min(want_nodes, SCHED_PAGE_TOKENS - (seq.committed_pos % SCHED_PAGE_TOKENS));
-            uint32_t out = seq.kda_root_slot;
-            if (eng->kda_pool.refcount[out] != 1u || eng->kda_pool.in_prefix_cache[out]) {
-                if (eng->kda_pool.free_list.empty()) sched_v7_prefix_cache_reclaim_kda_slots(eng, 1u);
-                if (!eng->ensure_admission(0u, 1u)) continue;
-                out = eng->kda_pool.alloc_slot();
-                if (out == SCHED_INVALID_SLOT) continue;
-            }
+        if (use_root || logged) {
+            const uint32_t out = use_root ? root : eng->kda_pool.alloc_slot();
+            if (out == SCHED_INVALID_SLOT) continue;
             seq.pending_spec_kda_slots.assign(1u, out);
             seq.pending_spec_kda_gens.assign(1u, eng->kda_pool.generation[out]);
-        } else if (can_inplace_kda) {
-            seq.pending_spec_kda_slots.assign(1u, seq.kda_root_slot);
-            seq.pending_spec_kda_gens.assign(1u, eng->kda_pool.generation[seq.kda_root_slot]);
         } else {
-            // Ensure admission for `want_nodes` ephemeral KDA slots (evicting LRU prefix if needed!)
-            while (want_nodes > 1u && !eng->ensure_admission(0u, want_nodes)) {
-                want_nodes--;
-            }
-            if (!eng->ensure_admission(0u, want_nodes)) continue;  // Defer this seq for 1 step
-
             // Allocate ephemeral KDA output slots for each tree node (NEVER mutates seq.kda_root_slot!)
             seq.pending_spec_kda_slots.resize(want_nodes);
             seq.pending_spec_kda_gens.resize(want_nodes);
@@ -662,6 +673,7 @@ SchedStatus build_batch_impl(
         uint32_t rem_rows   = eng->cfg.max_batch_rows - row_cursor;
         uint32_t chunk      = std::min({rem_prompt, to_blk_end, prefill_cap, rem_rows});
         if (chunk == 0u) break;
+        ++attempted;
 
         // Prefill chunk uses 0 new KDA slots when in-place non-speculative KDA is safe,
         // else 1 ephemeral KDA slot (updated sequentially along the chunk!).
@@ -739,6 +751,9 @@ SchedStatus build_batch_impl(
         slc.kda_root_slot_in = seq.kda_root_slot;
     }
 
+#if KIMI_PARTIAL_TIP_CACHE
+    eng->reservation_blocked = attempted > seq_cursor;
+#endif
     out_batch->num_rows = row_cursor;
     out_batch->num_seqs = seq_cursor;
 

@@ -1,6 +1,7 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
 #include "../sched_v7/page_restore.h"
+#include "../sched_v7/tip_retry.h"
 #include "../include/kimi_prefill_dynk.cuh"
 #include "short_routed.cuh"
 #include "longctx_collectives.cuh"
@@ -2927,12 +2928,14 @@ bool KimiEngine::sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tok
         c1_copy_sched_pages_to_ctx_kernel<<<dim3(gx, uint32_t(n_mla)), 256, 0, st>>>(
             mla_slab, dsa_slab, sched_pt, num_tokens, uint32_t(n_mla), max_lp,
             d_ctx_mla_ptrs, d_ctx_dsa_ptrs);
-#if KIMI_LONE_DECODER_FAST_PATH
-        if (cudaGetLastError() != cudaSuccess) return false;
-#endif
     } else {
         uint32_t need_pages = (num_tokens + SCHED_PAGE_TOKENS - 1u) >> SCHED_PAGE_SHIFT;
-        std::vector<uint32_t> pages(need_pages + 4u);
+        std::vector<uint32_t> pages;
+        try {
+            pages.resize(need_pages + 4u);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
         uint32_t np = 0u;
         if (sched_v7_get_seq_pages_host(sched, seq_id, pages.data(), uint32_t(pages.size()), &np) != SCHED_OK) {
             return false;
@@ -2955,15 +2958,15 @@ bool KimiEngine::sync_sched_pages_to_ctx_pools(uint32_t seq_id, uint32_t num_tok
             }
         }
     }
-    for (size_t ml = 0; ml < n_mla; ml++) {
-        auto& pool = ctx_pools[ml];
-        pool.committed_kv_len = num_tokens;
-        pool.staged_count     = 0u;
-        pool.staged_mla_count = 0u;
-        pool.staged_dsa_count = 0u;
-        dsa_bounds_dirty[ml]  = true;
-    }
-    return true;
+    return kimi::sched::finish_page_copy([&] { return cudaGetLastError() == cudaSuccess; },
+                                        [&] { return cudaStreamSynchronize(st) == cudaSuccess; }, [&] {
+        for (size_t ml = 0; ml < n_mla; ++ml) {
+            auto& pool = ctx_pools[ml];
+            pool.committed_kv_len = num_tokens;
+            pool.staged_count = pool.staged_mla_count = pool.staged_dsa_count = 0u;
+            dsa_bounds_dirty[ml] = true;
+        }
+    });
 }
 
 // Copy [start_pos .. start_pos + count - 1] from ctx_pools[] -> seq_id's sched_v7 physical pages!
@@ -5217,29 +5220,49 @@ struct BatchStep {
         if (sched_v7_fault_status(engine.sched) != SCHED_OK) return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "sched_fault");
         det_plan_sync = det_pre_sync || (n_pf > 0u) || reclaimed_retired;
 
-        try {
-            for (uint32_t i = 0u; i < n_active; i++) {
-                auto& m = engine.batch_seqs[active_seqs[i]];
-                const uint32_t bound = engine.seq_token_bound(uint32_t(m.prompt_tokens.size()));
-                const size_t need = spec_boost::seq_tokens_need(m.all_tokens.size(), SCHED_MAX_BATCH_ROWS + 1u, bound);
-                if (need > m.all_tokens.capacity()) {
-                    try {
-                        m.all_tokens.reserve(std::max(need, m.all_tokens.capacity() * 2u));
-                    } catch (const std::bad_alloc&) {
-                        m.all_tokens.reserve(need);
+        auto build = [&] {
+            try {
+                for (uint32_t i = 0u; i < n_active; i++) {
+                    auto& m = engine.batch_seqs[active_seqs[i]];
+                    const uint32_t bound = engine.seq_token_bound(uint32_t(m.prompt_tokens.size()));
+                    const size_t need = spec_boost::seq_tokens_need(m.all_tokens.size(), SCHED_MAX_BATCH_ROWS + 1u, bound);
+                    if (need > m.all_tokens.capacity()) {
+                        try {
+                            m.all_tokens.reserve(std::max(need, m.all_tokens.capacity() * 2u));
+                        } catch (const std::bad_alloc&) {
+                            m.all_tokens.reserve(need);
+                        }
                     }
                 }
+                const auto status = sched_v7_build_batch_active(
+                    engine.sched, active_seqs, n_active,
+                    inputs.seq_tree_nodes, inputs.seq_parents_ptrs, inputs.seq_tokens_ptrs,
+                    inputs.pf_cap, 0.7f, &batch, st);
+                return sched_v7_fault_status(engine.sched) == SCHED_OK ? status : SCHED_ERR_CUDA;
+            } catch (const std::bad_alloc&) {
+                return SCHED_ERR_OOM;
             }
-        } catch (const std::bad_alloc&) {
-            bst = SCHED_ERR_OOM;
-            if (det_plan_sync) (void)run_plan_digest(KIMI_BATCH_ERR_OOM);
-            return fail_fast_closed(KIMI_BATCH_ERR_OOM, "all_tokens_reserve_oom");
-        }
-
-        bst = sched_v7_build_batch_active(
-            engine.sched, active_seqs, n_active,
-            inputs.seq_tree_nodes, inputs.seq_parents_ptrs, inputs.seq_tokens_ptrs,
-            inputs.pf_cap, 0.7f, &batch, st);
+        };
+#if KIMI_PARTIAL_TIP_CACHE
+        bst = kimi::sched::build_with_tip_fence(engine.sched, batch, build, [&](uint8_t local, uint8_t& agreed) {
+            // A partial plan also needs the normal shape digest before a successful forward.
+            uint8_t send[] = {local, uint8_t(!det_plan_sync && batch.num_seqs == n_active)};
+            uint8_t recv[] = {local, send[1]};
+            if (engine.has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(engine.comm, send, recv, sizeof(send)))
+                return false;
+            agreed = recv[0];
+            det_plan_sync = !recv[1];
+            return true;
+        }, [&] {
+            bool ok = cudaStreamSynchronize(st) == cudaSuccess;
+            if (ok) sched_v7_reclaim_retired_slots(engine.sched, sched_v7_current_epoch(engine.sched));
+            const int32_t rc = engine.sync_ctrl_status(engine.with_sched_fault(ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA));
+            det_plan_sync = true;
+            return rc == KIMI_BATCH_OK ? SCHED_OK : SCHED_ERR_CUDA;
+        });
+#else
+        bst = build();
+#endif
         if (bst != SCHED_OK) {
             if (bst == SCHED_ERR_OOM) {
                 if (det_plan_sync) (void)run_plan_digest(KIMI_BATCH_ERR_OOM);

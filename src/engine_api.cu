@@ -4305,14 +4305,9 @@ int32_t exec_batch_acquire_local(
 
     // Opt-in 6-rank lockstep L2 NVMe prefix restore into L1 RAM radix cache
     if (nvme_probe) {
-#if KIMI_PARTIAL_TIP_CACHE
         uint32_t l1_blks = 0;
-        const uint32_t ram_tokens = sched_v7_probe_restore(eng->sched, prompt_tokens, probe_len, &l1_blks, &max_blks);
+        const uint32_t ram_tokens = sched_v7_probe_restore(eng->sched, prompt_tokens, n_prompt, &l1_blks, &max_blks);
         const uint32_t min_disk_blocks = ram_tokens >> SCHED_PAGE_SHIFT;
-#else
-        const uint32_t l1_blks  = sched_v7_prefix_cache_probe_blocks(eng->sched, prompt_tokens, probe_len);
-        const uint32_t min_disk_blocks = l1_blks;
-#endif
         if (int32_t rc = agree_restore_range(eng, l1_blks, min_disk_blocks, max_blks)) return rc;
         if (max_blks > min_disk_blocks) {
             uint32_t local_tot = 0u;
@@ -4356,7 +4351,7 @@ int32_t exec_batch_acquire_local(
                 uint8_t local_ok  = (mla_slab && dsa_slab && bnd_slab && kda_st && kda_cv &&
                                      (st_b + cv_b == plan.kda_slot_bytes) &&
                                      ancestors.prepare(
-                                         prompt_tokens, l1_blks, agreed_end, pages.data(), &kda_slot) == SCHED_OK)
+                                         prompt_tokens, n_prompt, l1_blks, agreed_end, pages.data(), &kda_slot) == SCHED_OK)
                                         ? 1u : 0u;
                 if (local_ok) {
                     try {
@@ -4638,15 +4633,7 @@ static int32_t restore_c1_target(kimi::KimiEngine* eng, uint32_t sid, uint32_t r
     rc = eng->sync_ctrl_status(rc);
     if (rc != KIMI_BATCH_OK) return rc;
     const bool restored = eng->sync_sched_pages_to_ctx_pools(sid, pos, eng->stream_main, restore_pages);
-#if KIMI_LONE_DECODER_FAST_PATH
-    if (!restored && eng->has_ctrl) {
-        kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
-        kimi_comm_v5_close_ctrl(eng->comm);
-    }
-    return restored ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
-#else
     return eng->sync_ctrl_status(restored ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA);
-#endif
 }
 
 // A C=1 prefill that starts at m.prefill_pos > 0 (prefix hit, or a sequence entering C=1 mid-prefill after a
@@ -6602,6 +6589,24 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
     return rc;
 }
 
+// A refused reservation may yield to another candidate only after every rank has had a chance to fence.
+extern "C++" template<class Step>
+static int32_t run_reservation(kimi::KimiEngine* eng, Step attempt) {
+    auto step = [&] { return agree_recoverable_status(eng, attempt()); };
+#if KIMI_PARTIAL_TIP_CACHE
+    return kimi::sched::step_with_tip_retry(eng->sched, step, [&](uint8_t local, uint8_t& agreed) {
+        return !eng->has_ctrl || kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local, &agreed, 1);
+    }, [&] {
+        bool ok = eng->wait_pending_side_commit(eng->stream_main, true) &&
+                  cudaStreamSynchronize(eng->stream_main) == cudaSuccess;
+        if (ok) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
+        return eng->sync_ctrl_status(eng->with_sched_fault(ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA));
+    });
+#else
+    return step();
+#endif
+}
+
 // One concurrent prefill slice. The candidate the rule chooses (sched_v7/prefill_pick.h) runs; when its reservation is
 // refused before any forward (KIMI_BATCH_ERR_ADMISSION, agreed on every rank, nothing changed), the next candidate by
 // the same rule is tried in the same step, so the order of attempts is the same on every rank. ADMISSION is returned
@@ -6615,7 +6620,9 @@ int32_t run_prefill_slice(kimi::KimiEngine* eng, const uint32_t* active_seqs, ui
     for (uint32_t attempt = 0u; attempt < n_pf; attempt++) {
         const uint32_t pick = sched_v7_prefill_pick_runnable(pf_cands, n_pf, SCHED_V7_PREFILL_AGE_SLICES, refused);
         if (pick >= n_pf) break;
-        rc = exec_batch_conc_pf_v7_chunk(eng, active_seqs, n_active, pf_orig_idx[pick], n_dec, n_short_pf, out_results);
+        rc = run_reservation(eng, [&] {
+            return exec_batch_conc_pf_v7_chunk(eng, active_seqs, n_active, pf_orig_idx[pick], n_dec, n_short_pf, out_results);
+        });
         if (rc == KIMI_BATCH_OK) {
             sched_v7_prefill_charge(pf_cands, n_pf, pick, SCHED_V7_PREFILL_AGE_SLICES, refused);
             for (uint32_t k = 0u; k < n_pf; k++) {
@@ -6873,6 +6880,22 @@ static bool use_lone_decoder(kimi::KimiEngine* eng, uint32_t sid, uint32_t count
 }
 #endif
 
+static int32_t run_decode_subset(kimi::KimiEngine* eng, const uint32_t* ids, uint32_t count,
+                                 KimiBatchSeqResult* results) {
+#if KIMI_LONE_DECODER_FAST_PATH
+    if (count == 1u) {
+        uint8_t local = use_lone_decoder(eng, ids[0], count), agreed = local;
+        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local, &agreed, 1))
+            return KIMI_BATCH_ERR_RDMA;
+        if (agreed) return exec_batch_c1_fast_decode(eng, ids[0], results);
+    }
+#endif
+#if KIMI_SPEC_STEP_LOG > 0
+    if (count == 1u && eng->wide_results && eng->cfg.rank == 0u) return exec_batched_traced(eng, ids[0], results);
+#endif
+    return eng->exec_batched_forward_v8(ids, count, results);
+}
+
 static int32_t exec_batch_step_group(uint32_t total_active,
     kimi::KimiEngine* eng,
     const uint32_t* active_seqs, uint32_t n_active,
@@ -7000,20 +7023,17 @@ static int32_t exec_batch_step_group(uint32_t total_active,
         if (!any_long_pf) {
             eng->conc_pf_dec_budget = 0u;
             eng->conc_pf_short_rr   = 0u;
-        } else if (n_burst > 0u && eng->conc_pf_dec_budget > 0u) {
+        }
+        auto burst = [&]() -> int32_t {
             KimiBatchSeqResult burst_res[KIMI_BATCH_MAX_CONCURRENCY];
-            int32_t rc;
-#if KIMI_LONE_DECODER_FAST_PATH
-            if (use_lone_decoder(eng, burst_seqs[0], n_burst))
-                rc = exec_batch_c1_fast_decode(eng, burst_seqs[0], burst_res);
-            else
-#endif
-                rc = eng->exec_batched_forward_v8(burst_seqs, n_burst, burst_res);
+            const int32_t rc = run_reservation(eng, [&] {
+                return run_decode_subset(eng, burst_seqs, n_burst, burst_res);
+            });
             if (admitted_short && (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION)) {
                 eng->conc_pf_short_rr++;
             }
             if (rc != KIMI_BATCH_OK) return rc;
-            eng->conc_pf_dec_budget--;
+            if (eng->conc_pf_dec_budget) --eng->conc_pf_dec_budget;
             uint8_t stepped[KIMI_BATCH_MAX_CONCURRENCY] = {};
             for (uint32_t j = 0u; j < n_burst; j++) stepped[burst_orig_idx[j]] = 1u;
             for (uint32_t i = 0u; i < n_active; i++) {
@@ -7039,22 +7059,16 @@ static int32_t exec_batch_step_group(uint32_t total_active,
                 }
             }
             return KIMI_BATCH_OK;
-        } else {
+        };
+        if (any_long_pf) return sched_v7_run_slices(eng->conc_pf_dec_budget, n_burst, [&] {
             return run_prefill_slice(eng, active_seqs, n_active, pf_cands, pf_orig_idx, n_pf, n_dec, n_short_pf,
                                      out_results);
-        }
+        }, burst);
     }
     // True heterogeneous C=1..16 continuous batching + 1M-3M 6-way sharded BF16 KV path!
     KimiBatchSeqResult local_res[KIMI_BATCH_MAX_CONCURRENCY];
     KimiBatchSeqResult* dst = out_results ? out_results : local_res;
-#if KIMI_LONE_DECODER_FAST_PATH
-    if (use_lone_decoder(eng, active_seqs[0], n_active))
-        return exec_batch_c1_fast_decode(eng, active_seqs[0], dst);
-#endif
-#if KIMI_SPEC_STEP_LOG > 0
-    if (n_active == 1u && eng->wide_results && eng->cfg.rank == 0u) return exec_batched_traced(eng, active_seqs[0], dst);
-#endif
-    return eng->exec_batched_forward_v8(active_seqs, n_active, dst);
+    return run_decode_subset(eng, active_seqs, n_active, dst);
 }
 
 // A follower released by a decoding producer gets the same passes as a serial request.
@@ -7062,26 +7076,7 @@ static int32_t exec_batch_step_group(uint32_t total_active,
 int32_t exec_batch_step_local(kimi::KimiEngine* eng, const uint32_t* ids, uint32_t count, KimiBatchSeqResult* out) {
     if (!eng || !eng->sched || !ids || !count || count > eng->max_concurrency) return KIMI_BATCH_ERR_INVALID_ARG;
     auto run_group = [&](uint32_t resident, const uint32_t* subset, uint32_t n, KimiBatchSeqResult* results) {
-        auto step = [&] {
-            const int32_t rc = exec_batch_step_group(resident, eng, subset, n, results);
-#if KIMI_PARTIAL_TIP_CACHE || KIMI_COALESCE_COLD_PREFIX
-            return agree_recoverable_status(eng, rc);
-#else
-            return rc;
-#endif
-        };
-#if KIMI_PARTIAL_TIP_CACHE
-        return kimi::sched::step_with_tip_retry(eng->sched, step, [&](uint8_t local, uint8_t& agreed) {
-            return !eng->has_ctrl || kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, &local, &agreed, 1);
-        }, [&] {
-            bool ok = eng->wait_pending_side_commit(eng->stream_main, true) &&
-                      cudaStreamSynchronize(eng->stream_main) == cudaSuccess;
-            if (ok) sched_v7_reclaim_retired_slots(eng->sched, sched_v7_current_epoch(eng->sched));
-            return eng->sync_ctrl_status(eng->with_sched_fault(ok ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA));
-        });
-#else
-        return step();
-#endif
+        return run_reservation(eng, [&] { return exec_batch_step_group(resident, eng, subset, n, results); });
     };
 #if KIMI_COALESCE_COLD_PREFIX
     uint32_t ordinary = 0, followers = 0;

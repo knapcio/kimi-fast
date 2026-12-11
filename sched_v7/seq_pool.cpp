@@ -559,7 +559,7 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
             eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
         }
         if (cfg->admission_context) {
-            eng->prefix_cache.known_pins.resize(eng->kv_pool.sharded_pages);
+            eng->prefix_cache.known_pins.resize(eng->kv_pool.total_pages);
             eng->prefix_cache.pin_visits.reserve(eng->kv_pool.total_pages);
         }
         eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);

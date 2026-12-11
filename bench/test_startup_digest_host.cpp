@@ -202,7 +202,7 @@ constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint i
 // the crc32c of that input, and the crc32c of its 40-byte short-prompt prior record. The fingerprint words equal the
 // all-off ones except word 12 (KIMI_PARTIAL_TIP_CACHE) and word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST). v1.5.1's default build had wire crc
 // 0xac174627 and the all-off fingerprint.
-constexpr uint32_t kDefaultWireCrc = 0x15784a5fu;
+constexpr uint32_t kDefaultWireCrc = 0x4ef6781du;
 constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
     0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
@@ -1237,10 +1237,10 @@ static void test_switch_bits() {
     CHECK((kimi::kStartupIrlsFirstRefitMask & kimi::kStartupIrlsShortPrior) == 0u, "dspark_irls_variant bits overlap");
     CHECK(kimi::startup_digest_irls_variant(0u, 0u) == 0u, "dspark_irls_variant of a build without the variants is not 0");
 
-    // Decision-policy version: one table for every package (sched_v7/sched_policy_version.h). 10 / 11 with every
+    // Decision-policy version: one table for every package (sched_v7/sched_policy_version.h). 12 / 13 with every
     // policy switch off.
-    CHECK(SCHED_V7_POLICY_VERSION(1, 0u) == 10u, "all-off policy version with the wide-copy gate");
-    CHECK(SCHED_V7_POLICY_VERSION(0, 0u) == 11u, "all-off policy version without the wide-copy gate");
+    CHECK(SCHED_V7_POLICY_VERSION(1, 0u) == 12u, "all-off policy version with the wide-copy gate");
+    CHECK(SCHED_V7_POLICY_VERSION(0, 0u) == 13u, "all-off policy version without the wide-copy gate");
     CHECK(SCHED_V7_POLICY_MIN_MATCH_BITS(16) == 0u, "the default wide-copy threshold adds a bit");
     // Each switch: a single bit above bit 7, none shared, none inside the threshold field (bits 16..23).
     std::vector<uint32_t> options;  // every non-default value of every policy switch
@@ -1290,11 +1290,11 @@ static void test_switch_bits() {
         ((KIMI_COALESCE_COLD_PREFIX) ? (1u << 28) : 0u) | ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? (1u << 30) : 0u);
     for (uint32_t mask = 1; mask < 8; ++mask) {
         const uint32_t bits = mask << 26;
-        CHECK(SCHED_V7_POLICY_VERSION(1, bits) == bits + 110u &&
-              SCHED_V7_POLICY_VERSION(0, bits) == bits + 111u, "cache policy revision for mask %u", mask);
+        CHECK(SCHED_V7_POLICY_VERSION(1, bits) == bits + 112u &&
+              SCHED_V7_POLICY_VERSION(0, bits) == bits + 113u, "cache policy revision for mask %u", mask);
     }
     const uint32_t revision = (expect_bits & (7u << 26)) ? 100u : 0u;
-    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 10u : 11u) + revision + expect_bits;
+    const uint32_t expect = ((KIMI_WIDE_COPY_GATE) ? 12u : 13u) + revision + expect_bits;
     CHECK(v == expect, "this build's decision-policy version %u, expected %u", v, expect);
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }

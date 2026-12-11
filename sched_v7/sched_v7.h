@@ -59,8 +59,9 @@ extern "C" {
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
+// 12 / 13: retry refused subsets, fence partial plans, and quote reclaimable replica heads.
 // Build switches (and the run-time KV admission cap) that change proposals or scheduling decisions add one bit each
-// above bit 7, so a build with all of them off uses 10 / 11: SCHED_V7_DECISION_POLICY_VERSION is defined in
+// above bit 7, so a build with all of them off uses 12 / 13: SCHED_V7_DECISION_POLICY_VERSION is defined in
 // sched_policy_version.h (included above, outside the C linkage block), with the one switch table of all packages.
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
@@ -333,15 +334,19 @@ uint32_t sched_v7_restore_capacity_fits(SchedEngine* eng, uint32_t pages);
 // (a failed wait, a host allocation failure while queueing the retirements) means nothing was released.
 SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
 #if KIMI_PARTIAL_TIP_CACHE
+// Undo pending output slots before forward. Prepared KV table capacity stays attached.
+uint32_t sched_v7_plan_needs_tip_fence(const SchedEngine* eng);
+void sched_v7_discard_unlaunched_batch(SchedEngine* eng, const BatchedStepDescriptor* batch);
 uint32_t sched_v7_has_pending_tip(const SchedEngine* eng);
 uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid);
-// Returns the usable RAM match in tokens, its deepest full checkpoint, and a compatible disk search limit.
-uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
-                                uint32_t* full_blocks, uint32_t* disk_limit);
 // A serving caller with a live KDA mirror must flush it before requesting tip publication.
 uint32_t sched_v7_seq_can_cache_tip(const SchedEngine* eng, uint32_t seq_id);
 SchedStatus sched_v7_seq_release_with_tip(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
 #endif
+
+// Returns the usable RAM match in tokens, its deepest full checkpoint, and a compatible disk search limit.
+uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
+                                uint32_t* full_blocks, uint32_t* disk_limit);
 
 // Inspects a sequence's immutable metadata snapshot.
 SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqInfo* out_info);

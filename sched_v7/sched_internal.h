@@ -57,10 +57,8 @@ struct PrefixNode {
     uint32_t kda_ckpt_slot = SCHED_INVALID_SLOT;
 #if KIMI_PARTIAL_TIP_CACHE
     bool tip_derived = false;  // This execution resumed inside a KV page. RAM-only lineage.
-#if KIMI_REPL_HEAD_DEMOTE
     uint8_t ready_tip_pins = 0;  // Scratch refreshed before each owner-capacity or eviction scan.
     bool unfenced_tip_below = false;
-#endif
 #endif
     uint32_t pin_count = 0;      // Live sequences holding this block or descendants
     uint64_t lru_tick = 0;
@@ -120,9 +118,7 @@ struct PinVisit {
 struct PrefixTreeCache {
 #if KIMI_PARTIAL_TIP_CACHE
     PartialTip tips[4]{};
-#if KIMI_REPL_HEAD_DEMOTE
     bool has_tip_pin_marks = false;
-#endif
 #endif
     // Admission scratch, sized at initialization for a full radix tree.
     std::vector<uint8_t> known_pins;
@@ -658,6 +654,9 @@ struct SchedEngine {
     // Admission evicts cached replicated leaves to give head pages a replicated page (ensure_admission). Off only
     // in host tests that reproduce the allocation without that eviction.
     bool              repl_head_evict = true;
+#if KIMI_PARTIAL_TIP_CACHE
+    bool              reservation_blocked = false;  // Last batch build refused a candidate with available rows.
+#endif
     bool              dynk_prefill = false;
     uint64_t          repl_head_evictions = 0;  // leaves evicted for that purpose
 
