@@ -1198,6 +1198,22 @@ struct EngineInit {
         return rc;
     }
 
+    uint64_t prefill_check_reservation() const {
+        if (!eng->use_prefill_v7) return 0;
+        uint64_t bytes = 0;
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
+        bytes += kimi_v7::MoeV7Scratch::down_check_bytes;
+#endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DSA_THRESH_CHECK
+        const auto per_workspace = kimi_prefill_v7::threshold_check_bytes(eng->pf_v7_chunk_m);
+        bytes += per_workspace;
+#if KIMI_PACKED_PREFILL
+        if (eng->packed_prefill_enabled()) bytes += per_workspace;
+#endif
+#endif
+        return bytes;
+    }
+
     KimiFastStatus init_scheduler() {
         // 3b. Initialize Grace L3 SAM, sched_v7 Continuous Batching Pool, & prefill_v7 BEFORE StartupDigest
         //     so all 6 ranks agree on ACTUAL readiness before entering any collective!
@@ -1268,12 +1284,8 @@ struct EngineInit {
                 const uint64_t est_graphs  = (eng->num_layers >= 64u)
                     ? (1100ull << 20) : (128ull << 20);
                 const bool sh_bulk_tmp = eng->sharded_kv;
-#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-                const uint64_t est_down_check = eng->use_prefill_v7 ? kimi_v7::MoeV7Scratch::down_check_bytes : 0ull;
-#else
-                constexpr uint64_t est_down_check = 0ull;
-#endif
-                uint64_t est_pf_v7_extra = est_down_check;
+                const uint64_t est_checks = prefill_check_reservation();
+                uint64_t est_pf_v7_extra = est_checks;
 #ifdef KIMI_HAS_PREFILL_V7
                 if (sh_bulk_tmp) {
                     const uint32_t eff_mla_cap = std::min<uint32_t>(
@@ -1402,6 +1414,10 @@ struct EngineInit {
 #endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
                 uint64_t super_growth = uint64_t(mesh_super_mib) << 20;
+#if KIMI_PACKED_PREFILL && KIMI_PREFILL_DSA_THRESH_CHECK
+                if (super_growth && eng->packed_prefill_enabled())
+                    super_growth += kimi_prefill_v7::threshold_check_bytes(kimi_v7::MOE_V7_SUPER_M - eng->pf_v7_chunk_m);
+#endif
                 const bool fits = est_total + super_growth <= NODE_RAM_CEILING ||
                     (!env_pool_toks && per_local_page &&
                      base_fixed + super_growth + min_local_pages * per_local_page <= NODE_RAM_CEILING);
@@ -1447,9 +1463,9 @@ struct EngineInit {
                     cache_pool_tokens = kimi::startup_digest_cache_pool_tokens(
                         cache_pool_tokens, NODE_RAM_CEILING, est_total, base_fixed, draft_growth,
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_SUPERCHUNK
-                        transport_bytes + est_down_check + super_growth,
+                        transport_bytes + est_checks + super_growth,
 #else
-                        transport_bytes + est_down_check,
+                        transport_bytes + est_checks,
 #endif
                         per_local_page, sc.world_size, SCHED_PAGE_TOKENS);
                     sc.kv_phys_pages    = max_fit_pages;
@@ -1660,6 +1676,7 @@ struct EngineInit {
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
 #ifdef KIMI_HAS_PREFILL_V7
+        if (eng->use_prefill_v7 && eng->sharded_kv) local_d.switch_flags |= kimi::kStartupPrefillGeometry;
         constexpr auto down_mode = kimi_v7::kDownBuild;
 #else
         constexpr auto down_mode = kimi_v7::DownBuild::Single;
@@ -1807,7 +1824,12 @@ struct EngineInit {
 
     KimiFastStatus exchange_startup_digest() {
         if (!eng->has_ctrl) return KIMI_FAST_OK;
-        KimiFastStatus st = exchange_startup_record("digest", local_d, kimi::startup_digest_print_diff);
+#if KIMI_PREFILL_DSA_THRESH
+        auto st = kimi::exchange_dispatch_digest(local_d, kimi::compiled_dispatch_record,
+            [&](const char* name, const auto& record, auto diff) { return exchange_startup_record(name, record, diff); });
+#else
+        auto st = exchange_startup_record("digest", local_d, kimi::startup_digest_print_diff);
+#endif
         // The digest just agreed on dspark_irls_variant, so either every rank sends the short prior or none does.
         if (st == KIMI_FAST_OK && (local_d.dspark_irls_variant & kimi::kStartupIrlsShortPrior) != 0u) {
             st = exchange_startup_record("short-prompt prior", local_short_prior,
@@ -1856,7 +1878,7 @@ struct EngineInit {
         }
         Record r0{};
         const bool received = kimi_comm_v5_recv_ctrl(eng->comm, &r0, sizeof(r0)) != 0;
-        const bool ok = received && std::memcmp(&r0, &local, sizeof(local)) == 0;
+        const bool ok = received && kimi::startup_records_match(local, r0);
         kimi_comm_v5_ctrl_ack(eng->comm, ok ? 0u : 1u);
         if (!ok) {
             if (!received) {
@@ -2312,6 +2334,36 @@ struct EngineInit {
     }
 #endif
 
+#ifdef KIMI_HAS_PREFILL_V7
+    KimiFastStatus agree_prefill_geometry() {
+        auto allocated = [](const kimi_prefill_v7::PrefillV7Workspace& ws) -> kimi_v7::PrefillWorkspaceGeometry {
+            if (!ws.initialized) return {};
+            return {ws.sh_tmp_cap, ws.sh_tmp_dsa_cap, ws.cfg.dsa_slab_m, ws.cfg.dsa_wave_pages,
+                    ws.cfg.max_chunk_m, ws.cfg.max_kv_len};
+        };
+        kimi::StartupPrefillGeometry local{};
+        local.primary = eng->pf_v7_ws.initialized ? allocated(eng->pf_v7_ws)
+            : kimi_prefill_v7::plan_prefill_workspace(eng->pf_v7_config());
+#if KIMI_PACKED_PREFILL
+        local.packed = allocated(eng->packed_pf_ws);
+#endif
+        const auto vote = kimi::startup_geometry_vote(local);
+        kimi::StartupPrefillGeometryVote agreed{};
+        if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, reinterpret_cast<const uint8_t*>(&vote),
+                reinterpret_cast<uint8_t*>(&agreed), sizeof(vote))) return KIMI_FAST_ERR_RDMA;
+        if (agreed.unanimous()) return KIMI_FAST_OK;
+        auto report = [&](const char* name, const kimi_v7::PrefillWorkspaceGeometry& ws) {
+            std::fprintf(stderr, "[kimi_fast r%u] inconsistent sharded prefill geometry: %s local "
+                         "MLA/DSA tokens=%u/%u slab rows=%u wave pages=%u chunk rows=%u KV tokens=%u\n",
+                         cfg->rank, name, ws.mla_tokens, ws.dsa_tokens, ws.slab_rows, ws.wave_pages,
+                         ws.chunk_rows, ws.kv_tokens);
+        };
+        report("primary", local.primary);
+        report("packed", local.packed);
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
+#endif
+
     // A C=1 wide copy runs only on an existing batch arena and otherwise falls back to narrow decode, whose MoE
     // arithmetic differs. Allocated lazily, the arena would exist only after an earlier concurrent request (or a
     // sharded-KV C=1 one), so the same request could take either path. It also must exist on every rank or on none:
@@ -2323,7 +2375,7 @@ struct EngineInit {
     // Runs after the startup digest: the allocation condition uses only digested values, and every rank with the
     // control channel votes (a rank with nothing to allocate votes success). StartupDigest spec_dyn_m bit 30 keeps
     // builds without this vote out of the cluster.
-    // The vote is also the last one at startup, so it carries the remaining serving allocations: the public handle
+    // The readiness vote carries the remaining serving allocations: the public handle
     // (`host_ok`), a follower's command payload buffer and the engine session history.
     KimiFastStatus reserve_copy_arena(bool host_ok) {
         const bool reserve_arena = eng->sched != nullptr;
@@ -2427,12 +2479,28 @@ struct EngineInit {
         if (ready && reserve_arena && !reserve_lone_scratch(keys)) ready = 0u;
 #endif
         // A custom-window mesh also reports workspace headroom so every rank can diagnose a refusal.
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DSA_THRESH
+        // Reserve before the final startup AND. Both workspaces have independent optional score slabs.
+        if (ready && eng->use_prefill_v7 && eng->sharded_kv && !eng->ensure_pf_v7_ws()) ready = 0;
+        const bool streams = eng->stream_side && eng->ev_split && eng->ev_join;
+        uint8_t local[3] = {ready, 1u, eng->pf_v7_ws.overlap_capability(streams)};
+#if KIMI_PACKED_PREFILL
+        local[2] |= eng->packed_pf_ws.overlap_capability(streams) << 2;
+#endif
+#else
         uint8_t local[2] = {ready, 1u};
+#endif
 #if KIMI_MLA_LOCAL_MIRROR
         if (mesh_plan_vote && ready && !mirror_prefill_fits()) local[0] = local[1] = 0u;
 #endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DSA_THRESH
+        uint8_t agreed[3] = {local[0], local[1], local[2]};
+        constexpr unsigned vote_bytes = 3;
+#else
         uint8_t agreed[2] = {local[0], local[1]};
-        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, local, agreed, mesh_plan_vote ? 2u : 1u)) {
+        const unsigned vote_bytes = mesh_plan_vote ? 2u : 1u;
+#endif
+        if (eng->has_ctrl && !kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, local, agreed, vote_bytes)) {
             delete eng;
             return KIMI_FAST_ERR_RDMA;
         }
@@ -2442,6 +2510,12 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DSA_THRESH
+        eng->pf_v7_ws.dsa_overlap = agreed[2] & 3u;
+#if KIMI_PACKED_PREFILL
+        eng->packed_pf_ws.dsa_overlap = agreed[2] >> 2;
+#endif
+#endif
         const uint8_t all_ready = agreed[0];
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_PERSIST_BOUNDS
         if (all_ready & kDsaBoundsVote) {
@@ -2468,6 +2542,12 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
+#ifdef KIMI_HAS_PREFILL_V7
+        if (eng->has_ctrl && (local_d.switch_flags & kimi::kStartupPrefillGeometry)) {
+            const auto rc = agree_prefill_geometry();
+            if (rc != KIMI_FAST_OK) { delete eng; return rc; }
+        }
+#endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD
         eng->pf_v7_ws.dsa_threshold_vote = all_ready;
 #endif
@@ -7160,6 +7240,9 @@ int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
 #endif
 #if KIMI_C1_SHORT_UNFUSED_CHECK
     if (!eng->short_check_report(true)) return KIMI_BATCH_ERR_CUDA;
+#endif
+#if defined(KIMI_HAS_PREFILL_V7) && KIMI_PREFILL_DSA_THRESH_CHECK
+    if (eng->cfg.rank == 0) eng->pf_v7_ws.report_threshold_check("release");
 #endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD_CHECK
     if (eng->cfg.rank == 0 && (eng->pf_v7_ws.dsa_threshold_vote & kimi_v7::dsa_check_bit))

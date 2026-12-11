@@ -15,6 +15,7 @@
 //   - two schedulers of different ranks fed the same calls end with identical pools, caches and page tables;
 //   - the single-pass eviction picks the same victims in the same order as a fresh scan before every victim.
 #include "sched_v7.h"
+#include "sched_page.h"
 #include "sched_internal.h"
 #include "restore_ancestors.h"
 #include "prefill_pick.h"
@@ -1791,7 +1792,25 @@ void test_random_capacity() {
                 accepted, 3000 - accepted);
 }
 
+static void test_prefix_page_count() {
+    CHECK(sched_prefix_page_count(nullptr, 0, 8192) == 0);
+    for (unsigned rank = 0; rank < 6; ++rank) {
+        uint32_t pages[8];
+        for (unsigned i = 0; i < 8; ++i) pages[i] = 6 * i + rank;
+        for (unsigned prefix : {0u, 1u, 8191u, 8192u, 8193u, 12288u}) {
+            unsigned count = sched_prefix_page_count(pages, 8, prefix);
+            unsigned expected = 0;
+            for (auto page : pages) expected += page * 256 < prefix;
+            CHECK(count == expected);
+            if (prefix == 8192 && count == expected)
+                CHECK((count - 1) * 256 + std::min(256u, prefix - pages[count - 1] * 256) ==
+                      (rank < 2 ? 1536u : 1280u));
+        }
+    }
+}
+
 int run_admission_tests(bool device) {
+    test_prefix_page_count();
     test_disk_restore_partial_submission();
     if (!device) {
         test_replica_exposed_after_last_head();

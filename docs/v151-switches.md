@@ -20,6 +20,8 @@ configuration, for A/B runs).
   `KIMI_PREFILL_KDA_L2` and `KIMI_STATIC_ROW_FUSE` (fused-kernel chains `2` and `3`).
 - New in `v1.6.0`: the serving switches `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and
   `KIMI_COALESCE_COLD_PREFIX` (prefix-cache fixes, decision-policy bits 26..28 below).
+- New in `v1.6.0`: `KIMI_PREFILL_DSA_THRESH`. The 8,192 / 32,768 / 32,768 cutoffs improved measured cold prefill
+  by 2.2–4.3% on 14K–58K prompts with identical outputs.
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`) and the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304`
   to `KIMI_MLA_MIRROR_CAPACITY_TOKENS=16384` (`v1.5.1`: `8192` to `16384`).
 
@@ -69,7 +71,9 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
-| | 16..31 | free | | |
+| | 16 | `KIMI_PREFILL_DSA_THRESH` (when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
+| | 17 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed) | effective | no |
+| | 18..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` window of `8,192` to

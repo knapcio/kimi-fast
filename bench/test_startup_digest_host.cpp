@@ -36,6 +36,10 @@
 #if !defined(KIMI_MLA_MIRROR_FIRST_TOKENS) && !defined(KIMI_MLA_MIRROR_CAPACITY_TOKENS)
 #define TEST_DEFAULT_MIRROR_WINDOW
 #endif
+#if !defined(KIMI_PREFILL_DSA_THRESH) && !defined(KIMI_PREFILL_DSA_TWO_STAGE_MIN_TOKENS) && \
+    !defined(KIMI_PREFILL_DSA_PRUNE_MIN_KEYS) && !defined(KIMI_PREFILL_DSA_SLAB_PRUNE_MIN)
+#define TEST_DEFAULT_DSA_DISPATCH
+#endif
 #include "mla_local_mirror.h"
 #include "startup_digest.h"
 #include "decode_pipeline_layout.h"
@@ -648,6 +652,106 @@ void expect_startup_only_diff(const char* what, const StartupDigest& other, cons
     }
     CHECK(same_fingerprint_input(other, def) && fingerprint_crc(other) == kAllOffFingerprintCrc,
           "%s: changes the NVMe fingerprint", what);
+}
+
+void test_prefill_workspace_agreement() {
+    // At 200K tokens a 1M context with 4096-row chunks and draft taps can
+    // choose opposite MLA collectives solely from the local Down scratch budget.
+    kimi::StartupPrefillGeometry root{{262144, 81920, 1024, 32, 4096, 1048576},
+                                     {32768, 32768, 1024, 32, 4096, 32768}};
+    auto unanimous = [&](const kimi::StartupPrefillGeometry& other) {
+        auto result = kimi::startup_geometry_vote(root);
+        auto peer = kimi::startup_geometry_vote(other);
+        for (size_t i = 0; i < sizeof(result.value); ++i) {
+            result.value[i] &= peer.value[i];
+            result.complement[i] &= peer.complement[i];
+        }
+        return result.unanimous();
+    };
+    CHECK(unanimous(root), "rejected equal sharded workspace geometry");
+    auto smaller = root;
+    smaller.primary.mla_tokens = 163840;
+    CHECK(root.primary.mla_tokens >= 200000 && smaller.primary.mla_tokens < 200000 && !unanimous(smaller),
+          "accepted incompatible full-prefix and selected-key MLA gathers");
+    using Geometry = kimi_v7::PrefillWorkspaceGeometry;
+    for (auto member : {&kimi::StartupPrefillGeometry::primary, &kimi::StartupPrefillGeometry::packed}) {
+        for (auto field : {&Geometry::mla_tokens, &Geometry::dsa_tokens, &Geometry::slab_rows,
+                           &Geometry::wave_pages, &Geometry::chunk_rows, &Geometry::kv_tokens}) {
+            auto peer = root;
+            ++((peer.*member).*field);
+            CHECK(!unanimous(peer), "accepted unequal sharded workspace geometry");
+        }
+    }
+    auto legacy = all_off_build_digest(), agreed = legacy;
+    agreed.switch_flags |= kimi::kStartupPrefillGeometry;
+    CHECK(!kimi::startup_records_match(legacy, agreed) && same_fingerprint_input(legacy, agreed),
+          "incorrect geometry advertisement or cache key");
+}
+
+void test_dsa_dispatch_record() {
+    using namespace kimi_v7;
+    const auto base = default_build_digest();
+    const auto record = kimi::startup_dsa_dispatch;
+#ifdef TEST_DEFAULT_DSA_DISPATCH
+    static_assert(KIMI_PREFILL_DSA_THRESH && prefill_dsa_dispatch.two_stage == 8192 &&
+                  !prefill_dsa_dispatch.prune_shard(32768) && prefill_dsa_dispatch.prune_shard(32769) &&
+                  !prefill_dsa_dispatch.prune_prefix(32768) && prefill_dsa_dispatch.prune_prefix(32769));
+#endif
+    using Wire = std::vector<std::vector<uint8_t>>;
+    auto handshake = [&](const kimi::StartupDsaDispatch* config, Wire& wire, bool root) {
+        auto digest = base;
+        unsigned next = 0;
+        return kimi::exchange_dispatch_digest(digest, config, [&](const char*, const auto& local, auto) {
+            if (root) {
+                const auto* bytes = reinterpret_cast<const uint8_t*>(&local);
+                wire.emplace_back(bytes, bytes + sizeof(local));
+                return 0;
+            }
+            if (next >= wire.size() || wire[next].size() != sizeof(local)) return 1;
+            auto peer = local;
+            std::memcpy(&peer, wire[next++].data(), sizeof(peer));
+            return kimi::startup_records_match(local, peer) ? 0 : 1;
+        });
+    };
+    Wire on, off, compiled;
+    handshake(&record, on, true);
+    handshake(nullptr, off, true);
+    handshake(kimi::compiled_dispatch_record, compiled, true);
+    CHECK(compiled == (KIMI_PREFILL_DSA_THRESH ? on : off), "wrong compiled handshake");
+    CHECK(on.size() == 2 && on.back().size() == 16 && off.size() == 1, "wrong dispatch wire size");
+    CHECK(handshake(&record, off, false) && handshake(nullptr, on, false), "accepted mixed builds");
+    CHECK(!handshake(&record, on, false) && !handshake(nullptr, off, false), "rejected equal builds");
+    auto tuned = base;
+    std::memcpy(&tuned, on.front().data(), sizeof(tuned));
+    CHECK((tuned.switch_flags ^ base.switch_flags) == (1u << 16) && same_fingerprint_input(base, tuned),
+          "incorrect dispatch advertisement or cache key");
+    for (unsigned field = 0; field < 4; ++field) {
+        auto changed = record;
+        uint32_t* words[] = {&changed.limits.two_stage, &changed.limits.prune_keys,
+                             &changed.limits.prune_slab, &changed.check};
+        ++*words[field];
+        CHECK(handshake(&changed, on, false), "accepted unequal dispatch word %u", field);
+    }
+#if KIMI_PREFILL_DSA_THRESH
+    CHECK(record.limits.two_stage == KIMI_PREFILL_DSA_TWO_STAGE_MIN_TOKENS &&
+          record.limits.prune_keys == KIMI_PREFILL_DSA_PRUNE_MIN_KEYS &&
+          record.limits.prune_slab == KIMI_PREFILL_DSA_SLAB_PRUNE_MIN &&
+          record.check == KIMI_PREFILL_DSA_THRESH_CHECK, "compiled thresholds differ from the wire");
+    constexpr DsaDispatch early{8192, 16384, 16384};
+    CHECK(dsa_table_limit(early, 8192, 4096, 6, 16384, 16384, 48) == 8192, "eligible early stage");
+    CHECK(dsa_table_limit(early, 8192, 4096, 6, 8192, 16384, 48) == 16384 &&
+          dsa_table_limit(early, 8192, 4096, 6, 16384, 8192, 48) == 16384 &&
+          dsa_table_limit(early, 8192, 4096, 6, 16384, 16384, 47) == 16384 &&
+          dsa_table_limit(early, 0, 12288, 6, 16384, 16384, 48) == 16384, "fallback moved");
+    const uint32_t owners[] = {33, 33, 33, 33, 33, 33};
+    CHECK(dsa_min_shard_keys(owners, 6, 1, 198 * 256) == 8448 &&
+          dsa_min_shard_keys(owners, 6, 5, 197 * 256 + 1) == 8193, "partial tail lost");
+    const uint32_t uneven[] = {33, 35, 32, 29, 33, 33};
+    CHECK(dsa_min_shard_keys(uneven, 6, 1, 195 * 256 - 1) == 29 * 256, "minimum on another shard");
+#else
+    CHECK(record.limits.two_stage == 16384 && record.limits.prune_keys == 8192 &&
+          record.limits.prune_slab == 8192 && !record.check, "off defaults moved");
+#endif
 }
 
 // Every package switch outside config_flags has its own switch_flags bit, the all-off build keeps the pinned bytes,
@@ -1330,6 +1434,8 @@ int main() {
     test_switch_bit_table();
     test_p151_turbo_switch_sets();
     test_switch_flags_bits();
+    test_prefill_workspace_agreement();
+    test_dsa_dispatch_record();
     test_router_row_modes();
     test_irls_variants();
     test_mismatch_report();

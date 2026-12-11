@@ -1,6 +1,7 @@
 // comm_prefill_v5.cu — High-Throughput Prefill Collectives, Bulk AllGather & Breakthroughs A/B
 // Preserves deterministic rank 0..ranks-1 FP32 reduction order across 8 in-flight prefill slots (0..7)
 // with atomic per-slot phase claims and independent 64-bit seqs.
+#include "../prefill_v7/dsa_dispatch.h"
 #include "../sched_v7/sched_page.h"
 #include "kimi_comm_v5.h"
 #include "router_rows.h"
@@ -2822,9 +2823,13 @@ void prefill_sharded_prefix_kv_dsa_bulk_send_kernel(
     const uint32_t tid      = threadIdx.x;
     const uint32_t sub      = tid >> 7u;     // 0 or 1 (2 tokens per CTA iteration)
     const uint32_t ltid     = tid & 127u;    // 0..71 MLA (72*16=1152B), 72..87 DSA (16*16=256B)
-    const uint32_t my_tot   = rank_own_cnts_dev[mem.rank];
-    const uint32_t my_cnt   = (my_tot > page_off) ? min(page_cap, my_tot - page_off) : 0u;
     const uint32_t* my_lps  = rank_lps_dev + uint64_t(mem.rank) * max_own_stride;
+#if KIMI_PREFILL_DSA_THRESH
+    const uint32_t my_tot = sched_prefix_page_count(my_lps, rank_own_cnts_dev[mem.rank], prefix_len);
+#else
+    const uint32_t my_tot   = rank_own_cnts_dev[mem.rank];
+#endif
+    const uint32_t my_cnt   = (my_tot > page_off) ? min(page_cap, my_tot - page_off) : 0u;
     uint8_t* my_buf         = mem.prefill_send +
         (uint64_t(pslot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
 
@@ -2920,10 +2925,14 @@ void prefill_sharded_prefix_kv_dsa_bulk_wait_kernel(
         (uint64_t(pslot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
 
     for (uint32_t owner = 0u; owner < mem.ranks; owner++) {
+        const uint32_t* own_lps = rank_lps_dev + uint64_t(owner) * max_own_stride;
+#if KIMI_PREFILL_DSA_THRESH
+        const uint32_t own_tot = sched_prefix_page_count(own_lps, rank_own_cnts_dev[owner], prefix_len);
+#else
         const uint32_t own_tot = rank_own_cnts_dev[owner];
+#endif
         const uint32_t cnt     = (own_tot > page_off) ? min(page_cap, own_tot - page_off) : 0u;
         if (cnt == 0u) continue;
-        const uint32_t* own_lps = rank_lps_dev + uint64_t(owner) * max_own_stride;
         const uint32_t last_lp  = own_lps[page_off + cnt - 1u];
         const uint32_t base_pos = last_lp << 8u;
         const uint32_t last_rem = (prefix_len > base_pos) ? min(256u, prefix_len - base_pos) : 0u;

@@ -1,12 +1,59 @@
 #include "dsa_threshold.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <random>
+#include <utility>
 #include <vector>
 
+// One query from the first slab of an 8192 -> 12288 pass. The outlier
+// overflows a zero-weight head. Another head assigns its neighbors score 2.
+static bool test_overflow_page() {
+    using kimi_v7::dsa_pruning_bound;
+    constexpr unsigned page_size = 256, keep = 2048, length = 12288, query = 8192 + 63;
+    constexpr float big = 0x1p80f;
+    const float overflow = big * big;
+    const float page_bound = 2.0f + 0.0f * overflow;
+    if (!std::isnan(page_bound)) return false;
+    for (float v : {page_bound, INFINITY, -INFINITY})
+        if (dsa_pruning_bound(v) != INFINITY) return false;
+    for (float v : {-FLT_MAX, -1.0f, 0.0f, 1.0f, FLT_MAX})
+        if (dsa_pruning_bound(v) != v) return false;
+
+    // Page 27 is eligible for the seed. Page 32 is only partially causal and
+    // must pass the survivor filter even with sixteen earlier seed pages.
+    for (unsigned hot : {27u, 32u}) {
+        auto topk = [&](bool prune, bool sharded) {
+            std::vector<std::pair<float, unsigned>> row;
+            for (unsigned pos = 0; pos <= query && pos < length; ++pos) {
+                unsigned page = pos / page_size;
+                if (sharded && page % 6 == 5) continue;
+                float bound = page == hot ? page_bound : 1.0f;
+                if (prune && !(dsa_pruning_bound(bound) >= 1.0f)) continue;
+                float key = pos == hot * page_size ? big : 0.0f;
+                float score = std::fma(0.0f, big * key, page == hot && key == 0 ? 2.0f : 1.0f);
+                if (std::isfinite(score)) row.emplace_back(-score, pos);
+            }
+            std::partial_sort(row.begin(), row.begin() + keep, row.end());
+            row.resize(keep);
+            return row;
+        };
+        for (bool sharded : {false, true}) {
+            auto exact = topk(false, sharded);
+            if (exact.front().second != hot * page_size + 1 || topk(true, sharded) != exact) return false;
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!test_overflow_page()) {
+        std::fputs("FAIL: overflow page lost finite winners\n", stderr);
+        return 1;
+    }
+    std::puts("PASS: non-finite page bounds retain the exhaustive top-2048");
     using namespace kimi_v7;
     constexpr unsigned k = dsa_group_size * dsa_sample_count;
     std::mt19937 rng(957);

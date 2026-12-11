@@ -24,3 +24,17 @@ static __host__ __device__ inline bool sched_page_decode_local(
     *local = sched_page_local_index(gp, world);
     return true;
 }
+
+// Owner lists are sorted by logical page, and can describe prefix plus append.
+static __host__ __device__ inline uint32_t sched_prefix_page_count(
+    const uint32_t* logical, uint32_t count, uint32_t prefix_len) {
+    const uint32_t end = (prefix_len >> 8u) + ((prefix_len & 255u) != 0u);
+    if (!count || logical[count - 1] < end) return count;
+    uint32_t lo = 0;
+    while (lo < count) {
+        const uint32_t mid = lo + (count - lo) / 2;
+        if (logical[mid] < end) lo = mid + 1;
+        else count = mid;
+    }
+    return lo;
+}

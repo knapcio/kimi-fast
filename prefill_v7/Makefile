@@ -62,7 +62,7 @@ $(FLAGS_STAMP): FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
-build/dsa_tc_prefill_v7.o: dsa_threshold.h
+build/dsa_tc_prefill_v7.o: dsa_threshold.h dsa_dispatch.h
 
 MOE_LAYOUT_HDRS := ../include/kimi_moe_layout.cuh ../include/kimi_moe_compact_scales.h
 build/moe_prefill_v7.o build/test_prefill_v7: moe_down_plan.h moe_prewht_mma.cuh
@@ -156,6 +156,11 @@ MESH_TEST_DEPS += dsa_threshold.h ../src/kimi_prefill_v7_bridge.h $(firstword $(
 NEED_ENGINE := 1
 NEED_MESH := 1
 endif
+ifeq ($(call kimi_switch_on,KIMI_PREFILL_DSA_THRESH),1)
+MESH_TEST_DEPS += test_dsa_dispatch.cuh dsa_dispatch.h ../src/kimi_prefill_v7_bridge.h $(firstword $(ENGINE_TEST_LINK))
+NEED_ENGINE := 1
+NEED_MESH := 1
+endif
 # One copy of the production bridge: test_down_owner.o includes it (with the replica TU) when that switch is on,
 # otherwise the engine archive provides it, otherwise build/test_bridge.o.
 ifeq ($(NEED_BRIDGE)|$(NEED_ENGINE)|$(call kimi_switch_on,KIMI_PREFILL_DOWN_OWNER_ROWS),1||)
@@ -197,7 +202,7 @@ build/test_prefill_v7: test_prefill_v7.cu test_moe_ab.cuh dense_mxfp8_v7.cuh kda
                        ../src/prefill_moe_dispatch.cuh ../include/kimi_prefill_dynk.cuh ../include/kimi_prefill_dynk.h dsa_threshold.h \
                        build/libkimi_prefill_v7.a $(MOE_AB_OBJS) $(REF_CU_OBJS) $(REF_CPP_OBJS) $(MESH_TEST_OBJS) $(MESH_TEST_DEPS) $(FLAGS_STAMP) | build
 	@if [ "$(NEED_ENGINE)" = "1" ] && [ -z "$(strip $(ENGINE_TEST_LINK))" ]; then \
-		echo "test_prefill_v7 with KIMI_PREFILL_KDA_L2=1, KIMI_PACKED_PREFILL=1 or KIMI_DSA_GLOBAL_THRESHOLD=1 links the engine: make 'EXTRA_CXXFLAGS=...' test-unit-build at the top level" >&2; \
+		echo "This test_prefill_v7 configuration links the engine: make 'EXTRA_CXXFLAGS=...' test-unit-build at the top level" >&2; \
 		exit 1; \
 	fi
 	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels_v5 --expt-relaxed-constexpr \
