@@ -1692,6 +1692,9 @@ struct EngineInit {
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
         if (eng->l2_counts) local_d.switch_flags |= kimi::kStartupSwitchL2PrefetchCheck;
 #endif
+#if KIMI_VISION
+        local_d.switch_flags |= kimi::kStartupSwitchVision;
+#endif
 #if KIMI_MOE_DOWN_PIPELINED
         local_d.switch_flags |= kimi::kStartupSwitchDecodePipeline;
         if (KIMI_MOE_DOWN_PIPELINED_CHECK) local_d.switch_flags |= kimi::kStartupSwitchDecodePipelineCheck;
@@ -3829,6 +3832,9 @@ static bool use_chunk_prefill(const kimi::KimiEngine* eng, uint32_t rows
 #endif
                               ) {
     bool bulk = rows > 8u;
+#if KIMI_VISION
+    if (eng->pending_vision_inject.num_embeds > 0u) bulk = true;
+#endif
 #if KIMI_TURBO_PREFILL_DYNK
     bulk |= kimi::prefill_dynk::eligible_rows(eng->turbo != nullptr, rows, prompt_remaining) != 0u;
 #endif
@@ -3921,6 +3927,9 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         if (out_next_token) *out_next_token = pv7_next;
         return KIMI_FAST_OK;
     }
+#endif
+#if KIMI_VISION
+    if (eng->pending_vision_inject.num_embeds > 0u) return KIMI_FAST_ERR_INVALID_ARG;
 #endif
     if (can_chunk_prefill) {
         auto tp0 = eng->timing_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -5418,6 +5427,9 @@ int32_t exec_batch_c1_fast_prefill(kimi::KimiEngine* eng, uint32_t sid, const ki
 #endif
 #if KIMI_SHORT_SUFFIX_DECODE_PASS
         const uint32_t suffix = eng->rdma_enabled && eng->graphs_captured
+#if KIMI_VISION
+            && eng->pending_vision_inject.num_embeds == 0u
+#endif
             ? kimi::plan_short_suffix(pass, can_ctx_pf, m.prefill_pos, n_prompt) : 0u;
 #endif
         // P0 #4: Pre-ensure workspace (and batch_arena + DSA scratch on the sharded path) + cross-rank agreement
@@ -6738,6 +6750,9 @@ struct PackedBatchMember {
 
 bool can_pack_prefills(kimi::KimiEngine& e, const uint32_t* ids) {
     if (!e.packed_prefill_enabled() || e.c1_mirror_seq_id != SCHED_INVALID_SEQ) return false;
+#if KIMI_VISION
+    if (e.pending_vision_inject.num_embeds > 0u) return false;
+#endif
     uint32_t rows[2];
     for (uint32_t i = 0; i < 2; ++i) {
         const auto& m = e.batch_seqs[ids[i]];

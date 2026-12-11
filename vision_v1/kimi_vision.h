@@ -24,16 +24,34 @@ struct VisionConfig {
     static constexpr uint32_t kNumLayers       = 27u;
     static constexpr uint32_t kPosEmbH         = 64u;
     static constexpr uint32_t kPosEmbW         = 64u;
+    static constexpr uint32_t kMaxFrames       = 4u;    // init_pos_emb_time = 4
     static constexpr uint32_t kMaxGridSide     = 512u;
     static constexpr uint32_t kMergeDim        = 4u * kHidden;  // 4096
     static constexpr uint32_t kTextHidden      = 7168u;
     static constexpr uint32_t kExpectedTensors = 168u;
+    static constexpr uint32_t kPlaceholderId   = 163605u;  // <|kimi_image_placeholder|>
 
     // Default RMSNorm eps: 2^-23 = std::numeric_limits<float>::epsilon(), matching PyTorch 2.15
     // torch.nn.RMSNorm(1024, eps=None) on BF16/FP32 inputs (compute dtype is FP32).
     // Configurable at call time so callers can A/B 2^-23 vs 1e-6 vs 2^-7 without repacking weights.
     float vt_norm_eps   = 1.1920928955078125e-7f;  // 2^-23 (FP32 eps)
     float proj_norm_eps = 1e-5f;                   // projector_ln_eps in config.json
+};
+
+// Grid geometry for one image (t == 1) or video clip (1 <= t <= 4).
+struct VisionGrid {
+    uint32_t t  = 1u;
+    uint32_t gh = 0u;
+    uint32_t gw = 0u;
+
+    constexpr bool valid() const {
+        return t >= 1u && t <= VisionConfig::kMaxFrames &&
+               gh >= 2u && gw >= 2u && (gh & 1u) == 0u && (gw & 1u) == 0u &&
+               gh <= VisionConfig::kMaxGridSide && gw <= VisionConfig::kMaxGridSide;
+    }
+    constexpr uint32_t spatial_patches() const { return gh * gw; }
+    constexpr uint32_t num_patches()     const { return t * gh * gw; }
+    constexpr uint32_t num_tokens()      const { return (gh >> 1u) * (gw >> 1u); }
 };
 
 struct VisionBlockWeights {
@@ -91,15 +109,33 @@ public:
 
     const VisionWeights& weights() const { return weights_; }
 
-    // Device-to-device forward pass for a single image (t == 1):
-    //   d_patches_f32 : [gh * gw, 588] normalized FP32 patches (C=3, 14, 14), row-major over (gh, gw)
-    //   gh, gw        : even patch grid dims in [2 .. 512]
-    //   d_out_bf16    : [(gh / 2) * (gw / 2), 7168] BF16 projected embeddings
+    // Device-to-device forward pass for a single image (t == 1) or video clip (1 <= t <= 4):
+    //   d_patches_f32 : [t * gh * gw, 588] normalized FP32 patches (C=3, 14, 14), row-major over (t, gh, gw)
+    //   grid          : {t in [1..4], even gh, gw in [2..512]}
+    //   d_out_bf16    : [(gh / 2) * (gw / 2), 7168] BF16 projected embeddings (sd2_tpool temporal mean when t > 1)
+    bool forward_clip(const float* d_patches_f32, VisionGrid grid, __nv_bfloat16* d_out_bf16,
+                      cudaStream_t stream = nullptr, const VisionConfig& cfg = VisionConfig{},
+                      std::string* err_out = nullptr);
+
+    bool forward_clip_host(const float* h_patches_f32, VisionGrid grid, uint16_t* h_out_bf16,
+                           cudaStream_t stream = nullptr, const VisionConfig& cfg = VisionConfig{},
+                           std::string* err_out = nullptr);
+
+    // Variable-grid multi-image / multi-clip batch forward in one call (packed patches -> packed embeddings).
+    // Peak workspace scales with max_i(L_i), and each item's output is bit-identical to forward_clip().
+    bool forward_batch(const float* d_patches_packed_f32, const VisionGrid* grids, uint32_t num_items,
+                       __nv_bfloat16* d_out_packed_bf16, cudaStream_t stream = nullptr,
+                       const VisionConfig& cfg = VisionConfig{}, std::string* err_out = nullptr);
+
+    bool forward_batch_host(const float* h_patches_packed_f32, const VisionGrid* grids, uint32_t num_items,
+                            uint16_t* h_out_packed_bf16, cudaStream_t stream = nullptr,
+                            const VisionConfig& cfg = VisionConfig{}, std::string* err_out = nullptr);
+
+    // Single-image (t == 1) convenience wrappers (preserved for backwards compatibility).
     bool forward(const float* d_patches_f32, uint32_t gh, uint32_t gw, __nv_bfloat16* d_out_bf16,
                  cudaStream_t stream = nullptr, const VisionConfig& cfg = VisionConfig{},
                  std::string* err_out = nullptr);
 
-    // Host-to-host convenience wrapper.
     bool forward_host(const float* h_patches_f32, uint32_t gh, uint32_t gw, uint16_t* h_out_bf16,
                       cudaStream_t stream = nullptr, const VisionConfig& cfg = VisionConfig{},
                       std::string* err_out = nullptr);
@@ -117,18 +153,22 @@ namespace kernels {
 void launch_cast_f32_to_bf16(const float* src, __nv_bfloat16* dst, uint64_t n, cudaStream_t stream);
 void launch_add_pos_emb_bilinear(__nv_bfloat16* x, const __nv_bfloat16* pos_emb_64x64,
                                  uint32_t gh, uint32_t gw, cudaStream_t stream);
+void launch_add_pos_emb_3d_bilinear(__nv_bfloat16* x, const __nv_bfloat16* pos_emb_64x64,
+                                    uint32_t t, uint32_t gh, uint32_t gw, cudaStream_t stream);
 void launch_rope_cos_sin_2d(float* cos_out, float* sin_out, uint32_t gh, uint32_t gw, cudaStream_t stream);
 void launch_rmsnorm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
                          uint32_t rows, uint32_t width, float eps, cudaStream_t stream);
 void launch_qkv_split_rope(const __nv_bfloat16* qkv, const float* cos_tbl, const float* sin_tbl,
                            __nv_bfloat16* q_h, __nv_bfloat16* k_h, __nv_bfloat16* v_h,
-                           uint32_t L, cudaStream_t stream);
+                           uint32_t L, cudaStream_t stream, uint32_t spatial_L = 0u);
 void launch_flash_attn_noncausal_d128(const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
                                       __nv_bfloat16* out_row_major, uint32_t L, cudaStream_t stream);
 void launch_gelu_tanh_inplace(__nv_bfloat16* x, uint64_t n, cudaStream_t stream);
 void launch_gelu_erf_inplace(__nv_bfloat16* x, uint64_t n, cudaStream_t stream);
 void launch_bf16_add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* addend, uint64_t n, cudaStream_t stream);
 void launch_sd2_merge_2x2(const __nv_bfloat16* x, __nv_bfloat16* out, uint32_t gh, uint32_t gw, cudaStream_t stream);
+void launch_sd2_tpool_merge_2x2(const __nv_bfloat16* x, __nv_bfloat16* out,
+                                uint32_t t, uint32_t gh, uint32_t gw, cudaStream_t stream);
 
 }  // namespace kernels
 

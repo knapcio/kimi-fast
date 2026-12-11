@@ -4504,3 +4504,148 @@ void compact_router_wait(const CommV5DevMem& mem, const CommV5DownRouterDesc& de
 }
 }  // namespace kimi_comm_v5
 #endif
+
+namespace kimi_comm_v5 {
+
+// ============================================================================
+// Multi-row BF16 Broadcast from `src_rank` -> all ranks (op_tag = 0x66u)
+// Supports direct scattered overwrite into ws.bank[0] via `dst_row_indices_opt`.
+// ============================================================================
+static constexpr uint32_t PF_TAG_BCAST_BF16_ROWS = 0x66u;
+
+__global__ __launch_bounds__(256, 2)
+void prefill_bcast_bf16_rows_send_kernel(
+    CommV5DevMem mem,
+    const __nv_bfloat16* __restrict__ src_bf16,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t src_rank,
+    uint32_t pslot)
+{
+    if (mem.loopback_mode != 0u || rows == 0u || rows > 0xFFFFu || cols == 0u || (cols & 7u) != 0u ||
+        src_rank >= mem.ranks || pslot >= COMM_V5_PREFILL_SLOTS ||
+        (mem.rank == src_rank && src_bf16 == nullptr)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint64_t row_bytes64 = uint64_t(cols) * 2ull;
+    const uint64_t total_b64   = uint64_t(rows) * row_bytes64;
+    if (total_b64 > uint64_t(mem.prefill_peer_bytes)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+
+    uint64_t target_gen = 0ull;
+    if (!prefill_claim_and_gate_send(mem, pslot, target_gen)) return;
+
+    const uint32_t tid       = threadIdx.x;
+    const uint32_t row_bytes = static_cast<uint32_t>(row_bytes64);
+    uint32_t my_bytes        = 0u;
+    if (mem.rank == src_rank) {
+        my_bytes = static_cast<uint32_t>(total_b64);
+        uint8_t* my_buf = mem.prefill_send +
+            (uint64_t(pslot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes;
+        for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+            copy_bytes_cta(my_buf + uint64_t(row) * row_bytes,
+                           reinterpret_cast<const uint8_t*>(src_bf16 + uint64_t(row) * cols),
+                           row_bytes, tid);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t gslot_ga = COMM_V5_DECODE_GSLOTS + pslot * 2u + 1u;
+    const uint64_t ga_tag   = make_prefill_layout_tag(PF_TAG_BCAST_BF16_ROWS, rows, cols, src_rank);
+    prefill_publish_work_last_cta(
+        mem, pslot, gslot_ga, gslot_ga, COMM_V5_OP_ALLGATHER_BULK,
+        rows, cols, src_rank,
+        my_bytes, cols, src_rank, ga_tag,
+        PF_PHASE_GATHER_SENT, target_gen, false, 0u, 0ull);
+}
+
+__global__ __launch_bounds__(256, 2)
+void prefill_bcast_bf16_rows_wait_kernel(
+    CommV5DevMem mem,
+    __nv_bfloat16* __restrict__ out_bf16,
+    const int32_t* __restrict__ dst_row_indices_opt,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t src_rank,
+    uint32_t pslot)
+{
+    if (mem.loopback_mode != 0u || rows == 0u || rows > 0xFFFFu || cols == 0u || (cols & 7u) != 0u ||
+        src_rank >= mem.ranks || pslot >= COMM_V5_PREFILL_SLOTS ||
+        (dst_row_indices_opt == nullptr && out_bf16 == nullptr)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint64_t row_bytes64 = uint64_t(cols) * 2ull;
+    if (uint64_t(rows) * row_bytes64 > uint64_t(mem.prefill_peer_bytes)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
+        return;
+    }
+    if (!claim_prefill_phase(mem, pslot, PF_PHASE_GATHER_SENT, PF_PHASE_GA_CLAIM, rows, cols, src_rank)) {
+        return;
+    }
+
+    const uint32_t gslot_ga   = COMM_V5_DECODE_GSLOTS + pslot * 2u + 1u;
+    const uint64_t gather_seq = mem.ctl->prefill_pending_seq[pslot];
+    const uint64_t ga_tag     = make_prefill_layout_tag(PF_TAG_BCAST_BF16_ROWS, rows, cols, src_rank);
+    if (!multi_cta_wait_peers(mem, gslot_ga, gather_seq, ga_tag, mem.active_rails, nullptr, 0u)) {
+        return;
+    }
+
+    const uint32_t tid       = threadIdx.x;
+    const uint32_t row_bytes = static_cast<uint32_t>(row_bytes64);
+    const uint8_t* src_buf   = (src_rank == mem.rank)
+        ? (mem.prefill_send + (uint64_t(pslot) * COMM_V5_MAX_RANKS + mem.rank) * mem.prefill_peer_bytes)
+        : (mem.prefill_recv + (uint64_t(pslot * 2u + 1u) * COMM_V5_MAX_RANKS + src_rank) * mem.prefill_peer_bytes);
+
+    for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int32_t dst_row = dst_row_indices_opt ? dst_row_indices_opt[row] : static_cast<int32_t>(row);
+        if (dst_row < 0) continue;
+        if (out_bf16 == nullptr) {
+            if (tid == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
+            continue;
+        }
+        copy_bytes_cta(reinterpret_cast<uint8_t*>(out_bf16 + uint64_t(dst_row) * cols),
+                       src_buf + uint64_t(row) * row_bytes, row_bytes, tid);
+    }
+    prefill_finish_phase_idle(mem, pslot, gslot_ga, tid);
+}
+
+}  // namespace kimi_comm_v5
+
+extern "C" void kimi_comm_v5_prefill_bcast_bf16_rows_send(
+    const CommV5DevMem* mem,
+    const comm_v5_bf16_t* src_bf16,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t src_rank,
+    uint32_t prefill_slot,
+    cudaStream_t stream)
+{
+    if (!mem || !mem->ctl) return;
+    cudaError_t pre = cudaPeekAtLastError();
+    const uint32_t grid = prefill_grid(mem, rows);
+    kimi_comm_v5::prefill_bcast_bf16_rows_send_kernel<<<grid, 256, 0, stream>>>(
+        *mem, reinterpret_cast<const __nv_bfloat16*>(src_bf16), rows, cols, src_rank, prefill_slot);
+    prefill_check_cuda_err(mem, pre);
+}
+
+extern "C" void kimi_comm_v5_prefill_bcast_bf16_rows_wait(
+    const CommV5DevMem* mem,
+    comm_v5_bf16_t* out_bf16,
+    const int32_t* dst_row_indices_opt,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t src_rank,
+    uint32_t prefill_slot,
+    cudaStream_t stream)
+{
+    if (!mem || !mem->ctl) return;
+    cudaError_t pre = cudaPeekAtLastError();
+    const uint32_t grid = prefill_grid(mem, rows);
+    kimi_comm_v5::prefill_bcast_bf16_rows_wait_kernel<<<grid, 256, 0, stream>>>(
+        *mem, reinterpret_cast<__nv_bfloat16*>(out_bf16), dst_row_indices_opt, rows, cols, src_rank, prefill_slot);
+    prefill_check_cuda_err(mem, pre);
+}

@@ -1675,6 +1675,11 @@ struct KimiEngine {
 #endif
 #endif
     kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
+#if KIMI_VISION
+    kimi::vision::InjectDesc pending_vision_inject{};
+    void set_prefill_vision_inject(const kimi::vision::InjectDesc& desc) { pending_vision_inject = desc; }
+    void clear_prefill_vision_inject() { pending_vision_inject = kimi::vision::InjectDesc{}; }
+#endif
 #if KIMI_PACKED_PREFILL
     kimi_prefill_v7::PrefillV7Workspace packed_pf_ws;
     bool packed_prefill_enabled() const {

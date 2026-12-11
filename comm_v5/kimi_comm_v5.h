@@ -938,6 +938,29 @@ void kimi_comm_v5_prefill_sp_up_a2a_f32_add_wait(
     uint32_t prefill_slot,
     cudaStream_t stream);
 
+/* Broadcast [rows, cols] BF16 rows from `src_rank` to all ranks over COMM_V5_OP_ALLGATHER_BULK.
+ * `src_bf16` is read only on `src_rank` (may be NULL on other ranks).
+ * On receive, if `dst_row_indices_opt == NULL`, row `i` is written linearly to `out_bf16 + i * cols`;
+ * otherwise row `i` is written to `out_bf16 + dst_row_indices_opt[i] * cols` when `>= 0` (skipped when `< 0`). */
+void kimi_comm_v5_prefill_bcast_bf16_rows_send(
+    const CommV5DevMem* mem,
+    const comm_v5_bf16_t* src_bf16,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t src_rank,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
+void kimi_comm_v5_prefill_bcast_bf16_rows_wait(
+    const CommV5DevMem* mem,
+    comm_v5_bf16_t* out_bf16,
+    const int32_t* dst_row_indices_opt,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t src_rank,
+    uint32_t prefill_slot,
+    cudaStream_t stream);
+
 // Select the prefill wait kernel (0 = default fused multi-CTA wait,
 // 1 = split 1-CTA 1-warp wait kernel + full-grid copy/reduce kernel to avoid SM starvation).
 void kimi_comm_v5_set_pf_wait_1cta(int enable);

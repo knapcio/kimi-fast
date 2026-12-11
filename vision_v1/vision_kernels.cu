@@ -36,28 +36,44 @@ __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bflo
 
 // ----------------------------------------------------------------------------
 // 2. Learnable 2D Positional Embedding (64x64x1024 -> gh x gw x 1024, bilinear align_corners=False)
-//    Exact PyTorch F.interpolate(mode="bilinear", align_corners=False) coordinate mapping.
+//    + Fixed 1D Sin-Cos Temporal Embedding (t > 1, init_pos_emb_time = 4, [sin(0..511) | cos(0..511)]).
+//    Exact match to upstream Learnable2DInterpPosEmbDivided_fixed.
 // ----------------------------------------------------------------------------
-__global__ void add_pos_emb_bilinear_kernel(
-    __nv_bfloat16* __restrict__ x,          // [gh * gw, 1024] in/out
+__device__ __forceinline__ float eval_time_sincos_bf16_f32(uint32_t frame, uint32_t ch) {
+    constexpr uint32_t HALF = VisionConfig::kHidden >> 1u;  // 512
+    const uint32_t i = (ch < HALF) ? ch : (ch - HALF);
+    const float omega = static_cast<float>(pow(10000.0, -double(i) / double(HALF)));
+    const float ang = float(frame) * omega;
+    const float tw = (ch < HALF) ? sinf(ang) : cosf(ang);
+    return __bfloat162float(__float2bfloat16_rn(tw));
+}
+
+__global__ void add_pos_emb_3d_bilinear_kernel(
+    __nv_bfloat16* __restrict__ x,          // [t * gh * gw, 1024] in/out
     const __nv_bfloat16* __restrict__ pos,  // [64, 64, 1024]
-    uint32_t gh, uint32_t gw)
+    uint32_t t, uint32_t gh, uint32_t gw)
 {
     constexpr uint32_t H = VisionConfig::kHidden;  // 1024
     constexpr uint32_t P = VisionConfig::kPosEmbH; // 64
+    const uint32_t spatial_L = gh * gw;
     const uint32_t patch = blockIdx.x;
-    const uint32_t L = gh * gw;
-    if (patch >= L) return;
+    if (patch >= t * spatial_L) return;
 
-    const uint32_t r = patch / gw;
-    const uint32_t c = patch - r * gw;
-    const uint32_t tid = threadIdx.x;  // 256 threads x 4 elems = 1024
+    const uint32_t frame = (t > 1u) ? (patch / spatial_L) : 0u;
+    const uint32_t sp    = (t > 1u) ? (patch - frame * spatial_L) : patch;
+    const uint32_t r     = sp / gw;
+    const uint32_t c     = sp - r * gw;
+    const uint32_t tid   = threadIdx.x;  // 256 threads x 4 elems = 1024
+    __nv_bfloat16* xrow  = x + uint64_t(patch) * H;
 
     if (gh == P && gw == P) {
-        const uint32_t base = patch * H;
+        const __nv_bfloat16* prow = pos + uint64_t(sp) * H;
         for (uint32_t ch = tid; ch < H; ch += blockDim.x) {
-            float v = __bfloat162float(x[base + ch]) + __bfloat162float(pos[base + ch]);
-            x[base + ch] = __float2bfloat16_rn(v);
+            float pb = __bfloat162float(prow[ch]);
+            if (t > 1u) {
+                pb = __bfloat162float(__float2bfloat16_rn(pb + eval_time_sincos_bf16_f32(frame, ch)));
+            }
+            xrow[ch] = __float2bfloat16_rn(__bfloat162float(xrow[ch]) + pb);
         }
         return;
     }
@@ -84,15 +100,17 @@ __global__ void add_pos_emb_bilinear_kernel(
     const __nv_bfloat16* p01 = pos + (uint64_t(y0) * P + x1) * H;
     const __nv_bfloat16* p10 = pos + (uint64_t(y1) * P + x0) * H;
     const __nv_bfloat16* p11 = pos + (uint64_t(y1) * P + x1) * H;
-    __nv_bfloat16* xrow = x + uint64_t(patch) * H;
 
     for (uint32_t ch = tid; ch < H; ch += blockDim.x) {
         const float interp = w00 * __bfloat162float(p00[ch]) +
                              w01 * __bfloat162float(p01[ch]) +
                              w10 * __bfloat162float(p10[ch]) +
                              w11 * __bfloat162float(p11[ch]);
-        // Round interpolated pos_emb to BF16 to match PyTorch BF16 F.interpolate before adding to x.
-        const float pb = __bfloat162float(__float2bfloat16_rn(interp));
+        // Match PyTorch BF16: round interpolated 2D pos_emb to BF16, then add BF16 time_weight (t>1), then add to x.
+        float pb = __bfloat162float(__float2bfloat16_rn(interp));
+        if (t > 1u) {
+            pb = __bfloat162float(__float2bfloat16_rn(pb + eval_time_sincos_bf16_f32(frame, ch)));
+        }
         xrow[ch] = __float2bfloat16_rn(__bfloat162float(xrow[ch]) + pb);
     }
 }
@@ -189,12 +207,12 @@ void rmsnorm_bf16_kernel(
 __global__ __launch_bounds__(256)
 void qkv_split_rope_kernel(
     const __nv_bfloat16* __restrict__ qkv,      // [L, 3 * 1536]
-    const float* __restrict__ cos_tbl,          // [L, 64]
-    const float* __restrict__ sin_tbl,          // [L, 64]
+    const float* __restrict__ cos_tbl,          // [spatial_L, 64]
+    const float* __restrict__ sin_tbl,          // [spatial_L, 64]
     __nv_bfloat16* __restrict__ q_h,            // [12, L, 128]
     __nv_bfloat16* __restrict__ k_h,            // [12, L, 128]
     __nv_bfloat16* __restrict__ v_h,            // [12, L, 128]
-    uint32_t L)
+    uint32_t L, uint32_t spatial_L)
 {
     constexpr uint32_t NH = VisionConfig::kNumHeads;  // 12
     constexpr uint32_t HD = VisionConfig::kHeadDim;   // 128
@@ -203,14 +221,15 @@ void qkv_split_rope_kernel(
     const uint32_t patch = blockIdx.x;
     if (patch >= L) return;
 
+    const uint32_t sp = (spatial_L > 0u && spatial_L < L) ? (patch % spatial_L) : patch;
     const uint32_t tid = threadIdx.x;  // 256 threads
     // 12 heads * 64 pairs = 768 pairs per patch (3 iterations per thread)
     const uint32_t total_pairs = NH * (HD / 2u);
     const __nv_bfloat162* q_src = reinterpret_cast<const __nv_bfloat162*>(qkv + uint64_t(patch) * QKV_STRIDE);
     const __nv_bfloat162* k_src = q_src + (NH * HD) / 2u;
     const __nv_bfloat162* v_src = k_src + (NH * HD) / 2u;
-    const float* c_row = cos_tbl + uint64_t(patch) * 64u;
-    const float* s_row = sin_tbl + uint64_t(patch) * 64u;
+    const float* c_row = cos_tbl + uint64_t(sp) * 64u;
+    const float* s_row = sin_tbl + uint64_t(sp) * 64u;
 
     for (uint32_t idx = tid; idx < total_pairs; idx += blockDim.x) {
         const uint32_t h    = idx >> 6u;   // 0..11
@@ -543,6 +562,44 @@ __global__ void sd2_merge_2x2_kernel(
     }
 }
 
+// ----------------------------------------------------------------------------
+// 8b. sd2_tpool Temporal-Mean + 2x2 Spatial Merge (t > 1, 2 <= t <= 4):
+//     v = x.view(t, gh/2, 2, gw/2, 2, 1024).mean(dim=0).permute(0, 2, 1, 3, 4).reshape(N, 4096)
+// ----------------------------------------------------------------------------
+__global__ void sd2_tpool_merge_2x2_kernel(
+    const __nv_bfloat16* __restrict__ x,  // [t * gh * gw, 1024]
+    __nv_bfloat16* __restrict__ out,      // [(gh/2)*(gw/2), 4096]
+    uint32_t t, uint32_t gh, uint32_t gw)
+{
+    constexpr uint32_t H = VisionConfig::kHidden;  // 1024
+    const uint32_t mh = gh >> 1u;
+    const uint32_t mw = gw >> 1u;
+    const uint32_t tok = blockIdx.x;
+    if (tok >= mh * mw) return;
+
+    const uint32_t mr = tok / mw;
+    const uint32_t mc = tok - mr * mw;
+    const uint32_t tid = threadIdx.x;  // 256 threads
+    const uint64_t spatial_L = uint64_t(gh) * gw;
+    const float inv_t = 1.0f / float(t);
+    __nv_bfloat16* dst = out + uint64_t(tok) * (4u * H);
+
+#pragma unroll
+    for (uint32_t quad = 0u; quad < 4u; quad++) {
+        const uint32_t pr = (mr << 1u) + (quad >> 1u);
+        const uint32_t pc = (mc << 1u) + (quad & 1u);
+        const uint64_t sp = uint64_t(pr) * gw + pc;
+        __nv_bfloat16* qdst = dst + uint64_t(quad) * H;
+        for (uint32_t ch = tid; ch < H; ch += blockDim.x) {
+            float acc = 0.0f;
+            for (uint32_t f = 0u; f < t; f++) {
+                acc += __bfloat162float(x[(uint64_t(f) * spatial_L + sp) * H + ch]);
+            }
+            qdst[ch] = __float2bfloat16_rn(acc * inv_t);
+        }
+    }
+}
+
 static bool gemm_bf16_rowmajor(cublasHandle_t handle, const __nv_bfloat16* A, const __nv_bfloat16* B,
                                __nv_bfloat16* C, uint32_t M, uint32_t N, uint32_t K, float beta,
                                std::string* err_out)
@@ -575,11 +632,16 @@ void launch_cast_f32_to_bf16(const float* src, __nv_bfloat16* dst, uint64_t n, c
     cast_f32_to_bf16_kernel<<<grid, 256u, 0, stream>>>(src, dst, n);
 }
 
+void launch_add_pos_emb_3d_bilinear(__nv_bfloat16* x, const __nv_bfloat16* pos_emb_64x64,
+                                    uint32_t t, uint32_t gh, uint32_t gw, cudaStream_t stream) {
+    const uint32_t L = t * gh * gw;
+    if (L == 0u) return;
+    add_pos_emb_3d_bilinear_kernel<<<L, 256u, 0, stream>>>(x, pos_emb_64x64, t, gh, gw);
+}
+
 void launch_add_pos_emb_bilinear(__nv_bfloat16* x, const __nv_bfloat16* pos_emb_64x64,
                                  uint32_t gh, uint32_t gw, cudaStream_t stream) {
-    const uint32_t L = gh * gw;
-    if (L == 0u) return;
-    add_pos_emb_bilinear_kernel<<<L, 256u, 0, stream>>>(x, pos_emb_64x64, gh, gw);
+    launch_add_pos_emb_3d_bilinear(x, pos_emb_64x64, 1u, gh, gw, stream);
 }
 
 void launch_rope_cos_sin_2d(float* cos_out, float* sin_out, uint32_t gh, uint32_t gw, cudaStream_t stream) {
@@ -596,9 +658,10 @@ void launch_rmsnorm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bf
 
 void launch_qkv_split_rope(const __nv_bfloat16* qkv, const float* cos_tbl, const float* sin_tbl,
                            __nv_bfloat16* q_h, __nv_bfloat16* k_h, __nv_bfloat16* v_h,
-                           uint32_t L, cudaStream_t stream) {
+                           uint32_t L, cudaStream_t stream, uint32_t spatial_L) {
     if (L == 0u) return;
-    qkv_split_rope_kernel<<<L, 256u, 0, stream>>>(qkv, cos_tbl, sin_tbl, q_h, k_h, v_h, L);
+    qkv_split_rope_kernel<<<L, 256u, 0, stream>>>(qkv, cos_tbl, sin_tbl, q_h, k_h, v_h, L,
+                                                  spatial_L ? spatial_L : L);
 }
 
 void launch_flash_attn_noncausal_d128(const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
@@ -626,10 +689,19 @@ void launch_bf16_add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* addend, ui
     bf16_add_inplace_kernel<<<grid, 256u, 0, stream>>>(dst, addend, n);
 }
 
-void launch_sd2_merge_2x2(const __nv_bfloat16* x, __nv_bfloat16* out, uint32_t gh, uint32_t gw, cudaStream_t stream) {
+void launch_sd2_tpool_merge_2x2(const __nv_bfloat16* x, __nv_bfloat16* out,
+                                uint32_t t, uint32_t gh, uint32_t gw, cudaStream_t stream) {
     const uint32_t tokens = (gh >> 1u) * (gw >> 1u);
-    if (tokens == 0u) return;
-    sd2_merge_2x2_kernel<<<tokens, 256u, 0, stream>>>(x, out, gh, gw);
+    if (tokens == 0u || t == 0u) return;
+    if (t == 1u) {
+        sd2_merge_2x2_kernel<<<tokens, 256u, 0, stream>>>(x, out, gh, gw);
+    } else {
+        sd2_tpool_merge_2x2_kernel<<<tokens, 256u, 0, stream>>>(x, out, t, gh, gw);
+    }
+}
+
+void launch_sd2_merge_2x2(const __nv_bfloat16* x, __nv_bfloat16* out, uint32_t gh, uint32_t gw, cudaStream_t stream) {
+    launch_sd2_tpool_merge_2x2(x, out, 1u, gh, gw, stream);
 }
 
 }  // namespace kernels
@@ -728,37 +800,43 @@ void VisionEncoder::release() {
     owns_weights_ = false;
 }
 
-bool VisionEncoder::forward(const float* d_patches_f32, uint32_t gh, uint32_t gw, __nv_bfloat16* d_out_bf16,
-                            cudaStream_t stream, const VisionConfig& cfg, std::string* err_out)
+namespace {
+
+size_t a256_v(size_t v) { return (v + 255u) & ~size_t(255u); }
+
+size_t vision_ws_bytes_for(const VisionGrid& g) {
+    using C = VisionConfig;
+    const size_t sp_L       = g.spatial_patches();
+    const size_t L          = g.num_patches();
+    const size_t N          = g.num_tokens();
+    const size_t x_bytes    = a256_v(L * C::kHidden * 2u);
+    const size_t h_bytes    = a256_v(L * C::kHidden * 2u);
+    const size_t big_elems  = std::max<size_t>(L * (3u * C::kQkvHidden), N * C::kTextHidden);
+    const size_t big_bytes  = a256_v(big_elems * 2u);
+    const size_t qkv_bytes  = a256_v(L * C::kQkvHidden * 2u);
+    const size_t aux_bytes  = a256_v(std::max<size_t>(3u * qkv_bytes, N * C::kMergeDim * 2u * 2u));
+    const size_t rope_bytes = a256_v(sp_L * 64u * sizeof(float));
+    return x_bytes + h_bytes + big_bytes + aux_bytes + 2u * rope_bytes;
+}
+
+bool run_one_clip_ws(cublasHandle_t cublas, const VisionWeights& weights, void* ws_ptr,
+                     const float* d_patches_f32, const VisionGrid& grid, __nv_bfloat16* d_out_bf16,
+                     cudaStream_t stream, const VisionConfig& cfg, std::string* err_out)
 {
     using C = VisionConfig;
-    if (!impl_ || !weights_.valid()) return fail_msg(err_out, "VisionEncoder not initialized");
-    if (!d_patches_f32 || !d_out_bf16) return fail_msg(err_out, "null input/output pointer");
-    if (gh < 2u || gw < 2u || (gh & 1u) != 0u || (gw & 1u) != 0u ||
-        gh > C::kMaxGridSide || gw > C::kMaxGridSide) {
-        return fail_msg(err_out, "invalid patch grid (gh=" + std::to_string(gh) + ", gw=" + std::to_string(gw) + ")");
-    }
-    const uint32_t L = gh * gw;
-    const uint32_t N = (gh >> 1u) * (gw >> 1u);
+    const uint32_t sp_L = grid.spatial_patches();
+    const uint32_t L    = grid.num_patches();
+    const uint32_t N    = grid.num_tokens();
 
-    auto a256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
-    // Workspace buffers (sized for L patches; N = L/4 merged tokens):
-    //   x_buf     : [L, 1024] BF16 (residual stream)
-    //   h_buf     : [L, 1024] BF16 (norm output; also reused for patches_bf16 [L, 588] at entry)
-    //   big_buf   : max([L, 4608], [L, 4096], [N, 7168]) BF16 (QKV / MLP inter / proj2 pre-norm)
-    //   qkv_h_buf : 3 x [12, L, 128] = [3 * L, 1536] BF16 (Q, K, V head-major; reused for attn_out + merged + proj0)
-    //   rope_buf  : 2 x [L, 64] FP32 (cos, sin)
-    const size_t x_bytes    = a256(size_t(L) * C::kHidden * 2u);
-    const size_t h_bytes    = a256(size_t(L) * C::kHidden * 2u);
+    const size_t x_bytes    = a256_v(size_t(L) * C::kHidden * 2u);
+    const size_t h_bytes    = a256_v(size_t(L) * C::kHidden * 2u);
     const size_t big_elems  = std::max<size_t>(size_t(L) * (3u * C::kQkvHidden), size_t(N) * C::kTextHidden);
-    const size_t big_bytes  = a256(big_elems * 2u);
-    const size_t qkv_bytes  = a256(size_t(L) * C::kQkvHidden * 2u);
-    const size_t aux_bytes  = a256(std::max<size_t>(3u * qkv_bytes, size_t(N) * C::kMergeDim * 2u * 2u));
-    const size_t rope_bytes = a256(size_t(L) * 64u * sizeof(float));
-    const size_t total_ws   = x_bytes + h_bytes + big_bytes + aux_bytes + 2u * rope_bytes;
-    if (!impl_->ensure_workspace(total_ws, stream, err_out)) return false;
+    const size_t big_bytes  = a256_v(big_elems * 2u);
+    const size_t qkv_bytes  = a256_v(size_t(L) * C::kQkvHidden * 2u);
+    const size_t aux_bytes  = a256_v(std::max<size_t>(3u * qkv_bytes, size_t(N) * C::kMergeDim * 2u * 2u));
+    const size_t rope_bytes = a256_v(size_t(sp_L) * 64u * sizeof(float));
 
-    uint8_t* base = static_cast<uint8_t*>(impl_->ws_ptr);
+    uint8_t* base = static_cast<uint8_t*>(ws_ptr);
     auto* x_buf    = reinterpret_cast<__nv_bfloat16*>(base); base += x_bytes;
     auto* h_buf    = reinterpret_cast<__nv_bfloat16*>(base); base += h_bytes;
     auto* big_buf  = reinterpret_cast<__nv_bfloat16*>(base); base += big_bytes;
@@ -770,101 +848,177 @@ bool VisionEncoder::forward(const float* d_patches_f32, uint32_t gh, uint32_t gw
     auto* k_h = reinterpret_cast<__nv_bfloat16*>(aux_base + qkv_bytes);
     auto* v_h = reinterpret_cast<__nv_bfloat16*>(aux_base + 2u * qkv_bytes);
 
-    if (cublasSetStream(impl_->cublas, stream) != CUBLAS_STATUS_SUCCESS) {
-        return fail_msg(err_out, "cublasSetStream failed");
-    }
-
-    // Record completion on any return path after enqueueing kernels so cross-stream reuse is ordered.
-    auto mark_pending = [&]() {
-        if (impl_->done_event && cudaEventRecord(impl_->done_event, stream) == cudaSuccess) {
-            impl_->last_stream = stream;
-            impl_->has_pending = true;
-        }
-    };
-
-    // 1. Patch embedding: patches [L, 588] -> BF16 -> GEMM [L, 1024] + bilinear pos_emb
+    // 1. Patch embedding: patches [L, 588] -> BF16 -> GEMM [L, 1024] + 2D bilinear (+ 1D sincos when t > 1)
     kernels::launch_cast_f32_to_bf16(d_patches_f32, h_buf, uint64_t(L) * C::kPatchDim, stream);
-    if (!gemm_bf16_rowmajor(impl_->cublas, h_buf, weights_.patch_proj, x_buf, L, C::kHidden, C::kPatchDim, 0.0f, err_out)) {
-        mark_pending();
+    if (!gemm_bf16_rowmajor(cublas, h_buf, weights.patch_proj, x_buf, L, C::kHidden, C::kPatchDim, 0.0f, err_out)) {
         return false;
     }
-    kernels::launch_add_pos_emb_bilinear(x_buf, weights_.pos_emb, gh, gw, stream);
-    kernels::launch_rope_cos_sin_2d(cos_tbl, sin_tbl, gh, gw, stream);
+    kernels::launch_add_pos_emb_3d_bilinear(x_buf, weights.pos_emb, grid.t, grid.gh, grid.gw, stream);
+    kernels::launch_rope_cos_sin_2d(cos_tbl, sin_tbl, grid.gh, grid.gw, stream);
 
-    // 2. 27 Pre-Norm Encoder Blocks (materialize wo/fc1 in BF16 into dead h_buf, then add to residual x_buf)
+    // 2. 27 Pre-Norm Encoder Blocks (spatio-temporal bidirectional attention over all L = t * gh * gw patches)
     for (uint32_t l = 0u; l < C::kNumLayers; l++) {
-        const VisionBlockWeights& B = weights_.blocks[l];
+        const VisionBlockWeights& B = weights.blocks[l];
         kernels::launch_rmsnorm_bf16(x_buf, B.norm0, h_buf, L, C::kHidden, cfg.vt_norm_eps, stream);
-        if (!gemm_bf16_rowmajor(impl_->cublas, h_buf, B.wqkv, big_buf, L, 3u * C::kQkvHidden, C::kHidden, 0.0f, err_out)) {
-            mark_pending();
+        if (!gemm_bf16_rowmajor(cublas, h_buf, B.wqkv, big_buf, L, 3u * C::kQkvHidden, C::kHidden, 0.0f, err_out)) {
             return false;
         }
-        kernels::launch_qkv_split_rope(big_buf, cos_tbl, sin_tbl, q_h, k_h, v_h, L, stream);
+        kernels::launch_qkv_split_rope(big_buf, cos_tbl, sin_tbl, q_h, k_h, v_h, L, stream, sp_L);
         kernels::launch_flash_attn_noncausal_d128(q_h, k_h, v_h, big_buf, L, stream);
-        if (!gemm_bf16_rowmajor(impl_->cublas, big_buf, B.wo, h_buf, L, C::kHidden, C::kQkvHidden, 0.0f, err_out)) {
-            mark_pending();
+        if (!gemm_bf16_rowmajor(cublas, big_buf, B.wo, h_buf, L, C::kHidden, C::kQkvHidden, 0.0f, err_out)) {
             return false;
         }
         kernels::launch_bf16_add_inplace(x_buf, h_buf, uint64_t(L) * C::kHidden, stream);
         kernels::launch_rmsnorm_bf16(x_buf, B.norm1, h_buf, L, C::kHidden, cfg.vt_norm_eps, stream);
-        if (!gemm_bf16_rowmajor(impl_->cublas, h_buf, B.fc0, big_buf, L, C::kMlpInter, C::kHidden, 0.0f, err_out)) {
-            mark_pending();
+        if (!gemm_bf16_rowmajor(cublas, h_buf, B.fc0, big_buf, L, C::kMlpInter, C::kHidden, 0.0f, err_out)) {
             return false;
         }
         kernels::launch_gelu_tanh_inplace(big_buf, uint64_t(L) * C::kMlpInter, stream);
-        if (!gemm_bf16_rowmajor(impl_->cublas, big_buf, B.fc1, h_buf, L, C::kHidden, C::kMlpInter, 0.0f, err_out)) {
-            mark_pending();
+        if (!gemm_bf16_rowmajor(cublas, big_buf, B.fc1, h_buf, L, C::kHidden, C::kMlpInter, 0.0f, err_out)) {
             return false;
         }
         kernels::launch_bf16_add_inplace(x_buf, h_buf, uint64_t(L) * C::kHidden, stream);
     }
 
-    // 3. Final RMSNorm + 2x2 Spatial Merge -> [N, 4096]
-    kernels::launch_rmsnorm_bf16(x_buf, weights_.final_norm, h_buf, L, C::kHidden, cfg.vt_norm_eps, stream);
+    // 3. Final RMSNorm + sd2_tpool (temporal mean over t + 2x2 spatial concat) -> [N, 4096]
+    kernels::launch_rmsnorm_bf16(x_buf, weights.final_norm, h_buf, L, C::kHidden, cfg.vt_norm_eps, stream);
     auto* merged_buf = reinterpret_cast<__nv_bfloat16*>(aux_base);
-    auto* proj0_buf  = reinterpret_cast<__nv_bfloat16*>(aux_base + a256(size_t(N) * C::kMergeDim * 2u));
-    kernels::launch_sd2_merge_2x2(h_buf, merged_buf, gh, gw, stream);
+    auto* proj0_buf  = reinterpret_cast<__nv_bfloat16*>(aux_base + a256_v(size_t(N) * C::kMergeDim * 2u));
+    kernels::launch_sd2_tpool_merge_2x2(h_buf, merged_buf, grid.t, grid.gh, grid.gw, stream);
 
     // 4. patchmergerv2 Projector: Linear(4096->4096) -> GELU(erf) -> Linear(4096->7168) -> RMSNorm(1e-5)
-    if (!gemm_bf16_rowmajor(impl_->cublas, merged_buf, weights_.proj0, proj0_buf, N, C::kMergeDim, C::kMergeDim, 0.0f, err_out)) {
-        mark_pending();
+    if (!gemm_bf16_rowmajor(cublas, merged_buf, weights.proj0, proj0_buf, N, C::kMergeDim, C::kMergeDim, 0.0f, err_out)) {
         return false;
     }
     kernels::launch_gelu_erf_inplace(proj0_buf, uint64_t(N) * C::kMergeDim, stream);
-    if (!gemm_bf16_rowmajor(impl_->cublas, proj0_buf, weights_.proj2, big_buf, N, C::kTextHidden, C::kMergeDim, 0.0f, err_out)) {
-        mark_pending();
+    if (!gemm_bf16_rowmajor(cublas, proj0_buf, weights.proj2, big_buf, N, C::kTextHidden, C::kMergeDim, 0.0f, err_out)) {
         return false;
     }
-    kernels::launch_rmsnorm_bf16(big_buf, weights_.post_norm, d_out_bf16, N, C::kTextHidden, cfg.proj_norm_eps, stream);
-    mark_pending();
+    kernels::launch_rmsnorm_bf16(big_buf, weights.post_norm, d_out_bf16, N, C::kTextHidden, cfg.proj_norm_eps, stream);
+    return true;
+}
+
+}  // namespace
+
+bool VisionEncoder::forward_batch(const float* d_patches_packed_f32, const VisionGrid* grids, uint32_t num_items,
+                                  __nv_bfloat16* d_out_packed_bf16, cudaStream_t stream,
+                                  const VisionConfig& cfg, std::string* err_out)
+{
+    if (!impl_ || !weights_.valid()) return fail_msg(err_out, "VisionEncoder not initialized");
+    if (num_items == 0u) return true;
+    if (!grids || !d_patches_packed_f32 || !d_out_packed_bf16) {
+        return fail_msg(err_out, "null input/grid/output pointer in forward_batch");
+    }
+
+    size_t max_ws = 0u;
+    for (uint32_t i = 0u; i < num_items; i++) {
+        if (!grids[i].valid()) {
+            return fail_msg(err_out, "invalid VisionGrid at item " + std::to_string(i) +
+                                         " (t=" + std::to_string(grids[i].t) +
+                                         ", gh=" + std::to_string(grids[i].gh) +
+                                         ", gw=" + std::to_string(grids[i].gw) + ")");
+        }
+        max_ws = std::max(max_ws, vision_ws_bytes_for(grids[i]));
+    }
+    if (!impl_->ensure_workspace(max_ws, stream, err_out)) return false;
+    if (cublasSetStream(impl_->cublas, stream) != CUBLAS_STATUS_SUCCESS) {
+        return fail_msg(err_out, "cublasSetStream failed");
+    }
+
+    auto mark_pending = [&]() -> bool {
+        if (!impl_->done_event) return true;
+        const cudaError_t re = cudaEventRecord(impl_->done_event, stream);
+        if (re != cudaSuccess) {
+            (void)cudaStreamSynchronize(stream);
+            impl_->has_pending = false;
+            return fail_msg(err_out, std::string("cudaEventRecord failed: ") + cudaGetErrorString(re));
+        }
+        impl_->last_stream = stream;
+        impl_->has_pending = true;
+        return true;
+    };
+
+    uint64_t patch_off = 0ull;
+    uint64_t tok_off   = 0ull;
+    for (uint32_t i = 0u; i < num_items; i++) {
+        const VisionGrid& g = grids[i];
+        const float* item_in = d_patches_packed_f32 + patch_off * VisionConfig::kPatchDim;
+        __nv_bfloat16* item_out = d_out_packed_bf16 + tok_off * VisionConfig::kTextHidden;
+        if (!run_one_clip_ws(impl_->cublas, weights_, impl_->ws_ptr, item_in, g, item_out, stream, cfg, err_out)) {
+            (void)mark_pending();
+            return false;
+        }
+        patch_off += g.num_patches();
+        tok_off   += g.num_tokens();
+    }
+    if (!mark_pending()) return false;
 
     const cudaError_t cerr = cudaPeekAtLastError();
     if (cerr != cudaSuccess) {
-        return fail_msg(err_out, std::string("CUDA launch error in VisionEncoder::forward: ") + cudaGetErrorString(cerr));
+        return fail_msg(err_out, std::string("CUDA launch error in VisionEncoder::forward_batch: ") +
+                                     cudaGetErrorString(cerr));
     }
     return true;
 }
 
-bool VisionEncoder::forward_host(const float* h_patches_f32, uint32_t gh, uint32_t gw, uint16_t* h_out_bf16,
-                                 cudaStream_t stream, const VisionConfig& cfg, std::string* err_out)
+bool VisionEncoder::forward_batch_host(const float* h_patches_packed_f32, const VisionGrid* grids, uint32_t num_items,
+                                       uint16_t* h_out_packed_bf16, cudaStream_t stream,
+                                       const VisionConfig& cfg, std::string* err_out)
 {
-    using C = VisionConfig;
-    const size_t in_bytes  = size_t(gh) * gw * C::kPatchDim * sizeof(float);
-    const size_t out_bytes = size_t(gh >> 1u) * (gw >> 1u) * C::kTextHidden * sizeof(uint16_t);
+    if (num_items == 0u) return true;
+    if (!grids || !h_patches_packed_f32 || !h_out_packed_bf16) {
+        return fail_msg(err_out, "null input/grid/output pointer in forward_batch_host");
+    }
+    uint64_t total_patches = 0ull;
+    uint64_t total_tokens  = 0ull;
+    for (uint32_t i = 0u; i < num_items; i++) {
+        if (!grids[i].valid()) {
+            return fail_msg(err_out, "invalid VisionGrid at item " + std::to_string(i));
+        }
+        total_patches += grids[i].num_patches();
+        total_tokens  += grids[i].num_tokens();
+    }
+    const size_t in_bytes  = size_t(total_patches) * VisionConfig::kPatchDim * sizeof(float);
+    const size_t out_bytes = size_t(total_tokens)  * VisionConfig::kTextHidden * sizeof(uint16_t);
     float* d_in = nullptr;
     __nv_bfloat16* d_out = nullptr;
     if (cudaMalloc(&d_in, in_bytes) != cudaSuccess || cudaMalloc(&d_out, out_bytes) != cudaSuccess) {
         if (d_in) cudaFree(d_in);
         if (d_out) cudaFree(d_out);
-        return fail_msg(err_out, "cudaMalloc failed in forward_host");
+        return fail_msg(err_out, "cudaMalloc failed in forward_batch_host");
     }
-    bool ok = (cudaMemcpyAsync(d_in, h_patches_f32, in_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
-              forward(d_in, gh, gw, d_out, stream, cfg, err_out) &&
-              (cudaMemcpyAsync(h_out_bf16, d_out, out_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
+    bool ok = (cudaMemcpyAsync(d_in, h_patches_packed_f32, in_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+              forward_batch(d_in, grids, num_items, d_out, stream, cfg, err_out) &&
+              (cudaMemcpyAsync(h_out_packed_bf16, d_out, out_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
               (cudaStreamSynchronize(stream) == cudaSuccess);
+    if (!ok) (void)cudaStreamSynchronize(stream);
     cudaFree(d_in);
     cudaFree(d_out);
     return ok;
+}
+
+bool VisionEncoder::forward_clip(const float* d_patches_f32, VisionGrid grid, __nv_bfloat16* d_out_bf16,
+                                 cudaStream_t stream, const VisionConfig& cfg, std::string* err_out)
+{
+    return forward_batch(d_patches_f32, &grid, 1u, d_out_bf16, stream, cfg, err_out);
+}
+
+bool VisionEncoder::forward_clip_host(const float* h_patches_f32, VisionGrid grid, uint16_t* h_out_bf16,
+                                      cudaStream_t stream, const VisionConfig& cfg, std::string* err_out)
+{
+    return forward_batch_host(h_patches_f32, &grid, 1u, h_out_bf16, stream, cfg, err_out);
+}
+
+bool VisionEncoder::forward(const float* d_patches_f32, uint32_t gh, uint32_t gw, __nv_bfloat16* d_out_bf16,
+                            cudaStream_t stream, const VisionConfig& cfg, std::string* err_out)
+{
+    return forward_clip(d_patches_f32, VisionGrid{1u, gh, gw}, d_out_bf16, stream, cfg, err_out);
+}
+
+bool VisionEncoder::forward_host(const float* h_patches_f32, uint32_t gh, uint32_t gw, uint16_t* h_out_bf16,
+                                 cudaStream_t stream, const VisionConfig& cfg, std::string* err_out)
+{
+    return forward_clip_host(h_patches_f32, VisionGrid{1u, gh, gw}, h_out_bf16, stream, cfg, err_out);
 }
 
 }  // namespace kimi_vision

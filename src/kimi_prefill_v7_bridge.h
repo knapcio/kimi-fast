@@ -15,6 +15,7 @@
 #include "prefill_down_owner.h"
 #include "packed_prefill.h"
 #include "../include/kimi_fast.h"
+#include "../include/kimi_vision_inject.h"
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
@@ -309,6 +310,16 @@ struct PrefillV7Workspace {
     uint32_t* d_sh_pf_sr     = nullptr;  // [max_chunk_m] row indices for sharded KV prefill
     uint32_t* d_sh_pf_pg     = nullptr;  // [max_chunk_m] global page IDs for sharded KV prefill
     uint32_t* d_sh_pf_off    = nullptr;  // [max_chunk_m] in-page offsets for sharded KV prefill
+#if KIMI_VISION
+    int32_t*  d_vision_dst_rows = nullptr;  // [vision_rows_cap()] bank[0] row target per chunk vision embed
+    uint32_t  vision_rows_cap() const {
+#if KIMI_PREFILL_SUPERCHUNK
+        return cfg.capacity();
+#else
+        return cfg.max_chunk_m;
+#endif
+    }
+#endif
 
     // Reusable 1-layer contiguous prefix-KV+DSA temp buffers (allocated ONLY when cfg.sharded_kv_bulk_tmp)
     __nv_bfloat16* sh_tmp_mla           = nullptr;  // [sh_tmp_cap, 576] BF16 (90 MiB @ 80K; 288 MiB @ 256K)
@@ -442,6 +453,11 @@ struct PrefillV7RunArgs {
 
     // Optional per-stage CUDA-event profiler
     PrefillV7Profile*            prof             = nullptr;
+#if KIMI_VISION
+    // Optional rank-0 vision embeddings to broadcast & overwrite placeholder rows in bank[0] before layer 0.
+    // num_embeds == 0 (default): text-only path, zero extra kernels/collectives (bit-identical to KIMI_VISION=0).
+    kimi::vision::InjectDesc     vision_inject{};
+#endif
 
     // True when dense MXFP8 weights on args.layers were repacked in-place to v7 layout at boot
     bool                         weights_v7_repacked = false;
