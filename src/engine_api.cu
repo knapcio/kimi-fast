@@ -155,6 +155,16 @@ bool KimiEngine::l2_check_report(bool release, bool launched) {
 }
 #endif
 
+#if KIMI_TURBO_DECODE_DYNK
+void KimiEngine::report_dynk_steps(const char* when) const {
+    if (cfg.rank || !turbo) return;
+    std::fprintf(stderr, "[turbo r0] dynk_sequence_steps %s", when);
+    for (unsigned i = 0; i < decode_dynk::kLevels; ++i)
+        std::fprintf(stderr, " pct%u=%llu", decode_dynk::percent(i), (unsigned long long)dynk_steps[i]);
+    std::fputc('\n', stderr);
+}
+#endif
+
 #if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
 // Rank 0 reports the actual surviving picks per eligible draft row and distinct experts per filtered layer.
 void KimiEngine::decode_dynk_report(const char* when) {
@@ -1183,8 +1193,10 @@ struct EngineInit {
 #endif
 #if KIMI_TURBO_DECODE_DYNK
         if (cfg->rank == 0u) {
-            std::fprintf(stderr, "[turbo r0] decode dynamic K ON: C=1 draft rows keep >= %u%% post-EDV mass on layers 9..84\n",
-                         kimi::decode_dynk::kPct);
+            std::fprintf(stderr, "[turbo r0] decode dynamic K %s, initial mass %u%%, layers 9..84\n",
+                         kimi::decode_dynk::kFixedLevel < 0 ? "adaptive" : "fixed",
+                         kimi::decode_dynk::percent(kimi::decode_dynk::kInitialLevel));
+            eng->report_dynk_steps("boot");
         }
 #if KIMI_TURBO_DECODE_DYNK_STATS
         if (!enable_decode_dynk()) return KIMI_FAST_ERR_OOM;
@@ -2044,6 +2056,22 @@ struct EngineInit {
             [&](const char* name, const auto& record, auto diff) { return exchange_startup_record(name, record, diff); });
 #else
         KimiFastStatus st = exchange_startup_record("digest", local_d, kimi::startup_digest_print_diff);
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+        if (st == KIMI_FAST_OK && eng->turbo) {
+            using namespace kimi::decode_dynk;
+            // A startup record after the digest (switch_flags is full): reject mixed tuning sweeps before
+            // consuming committed history locally.
+            constexpr unsigned header = 5;
+            uint32_t tuning[header + kLevels + std::size(kBreaks)] = {
+                kInitialLevel, kInitialEma, kScale, uint32_t(ema_weight()), kHysteresis};
+            for (unsigned i = 0; i < kLevels; ++i) tuning[header + i] = percent(i);
+            std::copy(std::begin(kBreaks), std::end(kBreaks), tuning + header + kLevels);
+            st = exchange_startup_record("dynamic K policy", tuning, [](FILE* f, const char* prefix,
+                                                                        const auto&, const auto&) {
+                std::fprintf(f, "%s dynamic K policy parameters differ\n", prefix);
+            });
+        }
 #endif
 #if KIMI_TURBO_EDV_SPECIAL_GUARD
         if (st == KIMI_FAST_OK && (local_d.switch_flags & kimi::kStartupSwitchEdvSpecial)) {
@@ -3883,6 +3911,20 @@ static KimiFastStatus c1_verify_draft(kimi::KimiEngine* eng, const C1DraftArgs& 
     return drc;
 }
 
+static bool upload_verify_plan(kimi::KimiEngine* eng, KimiStepState& eff_state, const DSparkDraftTree& draft_tree,
+                               bool run_dspark_spec, [[maybe_unused]] bool scheduler_backed) {
+    // --turbo Foveated-EDV: arm the MoE filter with the tree's path_prob for a speculative verify, else disarm.
+    eng->last_verify_tree_filtered = run_dspark_spec && eng->d_edv_path_prob != nullptr && eng->edv_max_u > 0u;
+#if KIMI_TURBO_DECODE_DYNK
+    if (eng->turbo && eff_state.active_rows >= 2u && (eff_state.flags & 2u)) {
+        const auto& policy = scheduler_backed ? eng->batch_seqs[eff_state.seq_id].dynk : eng->single_dynk;
+        eff_state.flags = kimi::decode_dynk::step_flags(eff_state.flags, policy.level);
+        eng->last_verify_tree_filtered = true;
+    }
+#endif
+    return eng->upload_step_state(eff_state, run_dspark_spec ? draft_tree.path_prob : nullptr);
+}
+
 KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                  uint32_t* out_accepted_tokens, uint32_t* out_num_accepted,
                                  double* out_draft_ms = nullptr,
@@ -3935,15 +3977,8 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (!eng->wait_pending_side_commit(eng->stream_main)) {
         return KIMI_FAST_ERR_CUDA;
     }
-    // --turbo Foveated-EDV: arm the MoE filter with the tree's path_prob for a speculative verify, else disarm.
-    eng->last_verify_tree_filtered = run_dspark_spec && eng->d_edv_path_prob != nullptr && eng->edv_max_u > 0u;
-#if KIMI_TURBO_DECODE_DYNK
-    if (eng->turbo && eff_state.active_rows >= 2u && (eff_state.flags & 2u))
-        eng->last_verify_tree_filtered = true;
-#endif
-    if (!eng->upload_step_state(eff_state, run_dspark_spec ? draft_tree.path_prob : nullptr)) {
+    if (!upload_verify_plan(eng, eff_state, draft_tree, run_dspark_spec, scheduler_backed))
         return KIMI_FAST_ERR_CUDA;
-    }
 
     bool use_dynamic_dsa = (eng->graphs_captured && !eng->ctx_pools.empty() &&
                             (eff_state.kv_len + eff_state.active_rows > KIMI_IDX_KEEP));
@@ -4113,6 +4148,10 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
                 if (eng->has_ctrl && eng->comm) kimi_comm_v5_inject_error(eng->comm, COMM_V5_ERR_STOPPED);
                 return crc;
             }
+#if KIMI_TURBO_DECODE_DYNK
+            if (!scheduler_backed && eng->turbo && draft_tree.num_nodes > 1u)
+                eng->commit_dynk(eng->single_dynk, n_draft);
+#endif
             flush_pending_c1_irls(eng);
         }
         if (out_accepted_tokens && out_num_accepted) {
@@ -4237,6 +4276,9 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         if (eng->has_dspark_ctx()) {
             eng->reset_dspark_ctx();
         }
+#if KIMI_TURBO_DECODE_DYNK
+        eng->single_dynk = {};
+#endif
         if (!eng->c1_has_seq_sam()) eng->session.reset(eng->sam_ctx);
         eng->has_prev_draft_tree = false;
         eng->has_pending_tree_commit = false;
@@ -6568,6 +6610,9 @@ struct C1DecodeStep {
 
         flush_pending_c1_irls(eng);
 
+#if KIMI_TURBO_DECODE_DYNK
+        if (eng->turbo && drafted) eng->commit_dynk(m.dynk, acc_draft);
+#endif
         eng->c1_prime.advance(allow_dspark, prev_pos, n_acc);
 #if KIMI_DSPARK_CTX_WITH_TIP
         if (allow_dspark_step) eng->note_draft_tip(sid, prev_pos + n_acc);
@@ -7594,6 +7639,9 @@ int32_t exec_batch_step_local(kimi::KimiEngine* eng, const uint32_t* ids, uint32
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_TURBO_DECODE_DYNK
+    eng->report_dynk_steps("release");
+#endif
 #if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
     eng->decode_dynk_report("release");
 #endif
@@ -7801,6 +7849,15 @@ static KimiFastStatus single_stream_exception_status(KimiFastHandle* h, KimiFast
     return KimiFastStatus(acquire_exception_status(h, int32_t(local_rc)));
 }
 
+#if KIMI_TURBO_DECODE_DYNK
+KimiFastStatus kimi_fast_decode_dynk_histogram(KimiFastHandle* h, uint64_t out[6]) {
+    if (!h || !h->eng || !out) return KIMI_FAST_ERR_INVALID_ARG;
+    static_assert(kimi::decode_dynk::kLevels == 6);
+    std::copy_n(h->eng->dynk_steps, 6, out);
+    return KIMI_FAST_OK;
+}
+#endif
+
 KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* host_state,
                                      uint32_t* out_accepted_tokens, uint32_t* out_num_accepted) {
     try {
@@ -7951,6 +8008,10 @@ KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,
     if (yield_batch_mirror(eng) != KIMI_FAST_OK) return KIMI_FAST_ERR_CUDA;
 #endif
     KimiFastStatus rc = exec_commit_local(eng, accepted_node_indices, count, true);
+#if KIMI_TURBO_DECODE_DYNK
+    if (rc == KIMI_FAST_OK && eng->turbo && eng->last_verify_tree_filtered)
+        eng->commit_dynk(eng->single_dynk, count - 1u);
+#endif
     if (eng->timing_on && eng->cfg.rank == 0) {
         auto t1 = std::chrono::steady_clock::now();
         eng->sum_commit_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -8109,6 +8170,10 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             if (yield_batch_mirror(eng) != KIMI_FAST_OK) return KIMI_FAST_ERR_CUDA;
 #endif
             KimiFastStatus crc = exec_commit_local(eng, path, cmd.count, true);
+#if KIMI_TURBO_DECODE_DYNK
+            if (crc == KIMI_FAST_OK && eng->turbo && eng->last_verify_tree_filtered)
+                eng->commit_dynk(eng->single_dynk, cmd.count - 1u);
+#endif
             if (crc != KIMI_FAST_OK) {
                 std::fprintf(stderr, "[kimi_fast r%u] follower CTRL_COMMIT failed: crc=%d (cnt=%u)\n",
                              eng->cfg.rank, int(crc), cmd.count);
@@ -8671,6 +8736,9 @@ void kimi_fast_free(KimiFastHandle* h) {
                              (unsigned long long)eng->pf_forced_redos, (unsigned long long)eng->pf_merged_passes,
                              int(KIMI_PREFILL_ONE_PASS_FORCE_REDO));
             }
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+            eng->report_dynk_steps("shutdown");
 #endif
 #if KIMI_TURBO_DECODE_DYNK && KIMI_TURBO_DECODE_DYNK_STATS
             eng->decode_dynk_report("shutdown");

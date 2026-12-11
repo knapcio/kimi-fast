@@ -104,12 +104,68 @@ void test_special_rows() {
 }
 #endif
 
+void test_policy_and_plan() {
+    using namespace kimi::decode_dynk;
+    Policy prose, copy;
+    assert(prose.level == kInitialLevel && percent(kStart) == 75);
+    for (unsigned i = 0; i < kHalfLifeSteps; ++i) copy.commit(4);
+    if constexpr (kFixedLevel < 0) {
+        assert(std::abs(copy.ema - 3 * kScale) < 10);
+        assert(copy.level > prose.level);
+        for (int i = 0; i < 80; ++i) copy.commit(4);
+        assert(copy.level == 5);
+        for (int i = 0; i < 80; ++i) copy.commit(0);
+        assert(copy.level == 0);
+        // Same EMA on opposite sides of the previous decision: both hold in the dead band.
+        for (uint8_t from : {2, 3}) {
+            Policy p;
+            p.level = from;
+            p.ema = kBreaks[2] * (kScale / 100);
+            p.commit(2);
+            assert(p.level == from);
+        }
+    } else assert(copy.level == kFixedLevel && prose.level == kFixedLevel);
+
+    // Noncontiguous siblings, plus a wide copy whose marker guards a child in the next CTA.
+    const int32_t parents[] = {-1, 0, 1, 0};
+    int32_t chain[17];
+    for (int i = 0; i < 17; ++i) chain[i] = i - 1;
+    Segment plan[3];
+    assert(append_segments(plan, 0, 4, prose.level, parents, 0) == 1);
+    assert(append_segments(plan + 1, 4, 17, copy.level, chain, 1ull << 15) == 2);
+    assert(plan[0].level == prose.level && plan[1].level == copy.level);
+    assert(plan[0].exact == 1 && plan[0].deeper == 4 && plan[1].exact == 0x8001);
+    assert(plan[2].start == 20 && plan[2].rows == 1 && plan[2].exact == 1 && plan[2].deeper == 1);
+    assert(row_level(5, true) == 5 && row_level(2, false) == 2);
+    assert(row_level(2, true) == (kFixedLevel < 0 ? 3 : 2));
+
+    auto digest = [](const Segment* segs) {
+        uint64_t h = 14695981039346656037ull;
+        for (unsigned i = 0; i < 3; ++i) h = mix_plan_segment(h, segs[i]);
+        return h;
+    };
+    const auto root_digest = digest(plan);
+    for (unsigned rank = 1; rank < 6; ++rank) {
+        Policy replica;
+        for (unsigned i = 0; i < kHalfLifeSteps; ++i) replica.commit(4);
+        if constexpr (kFixedLevel < 0) {
+            for (int i = 0; i < 80; ++i) replica.commit(4);
+            for (int i = 0; i < 80; ++i) replica.commit(0);
+        }
+        append_segments(plan + 1, 4, 17, replica.level, chain, 1ull << 15);
+        assert(digest(plan) == root_digest);
+    }
+    plan[1].level ^= 1;
+    assert(digest(plan) != root_digest);
+}
+
 int main() {
+    test_policy_and_plan();
 #if KIMI_TURBO_EDV_SPECIAL_GUARD
     test_special_rows();
 #endif
     using namespace kimi::decode_dynk;
-    for (uint32_t pct : {1u, 75u, 80u, 85u, 100u, kPct}) {
+    for (uint32_t pct : {1u, 75u, 80u, 85u, 100u, percent(kInitialLevel)}) {
         const float total = 100.0f, edge = float(pct);
         float below = std::nextafter(edge, 0.0f);
         while (below * 100.0f >= total * pct) below = std::nextafter(below, 0.0f);

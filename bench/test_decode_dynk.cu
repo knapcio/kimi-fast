@@ -159,16 +159,14 @@ struct Result : Routing {
 #endif
 };
 
-// All three percentages instantiate the serving kernel. The configured union-aware arm also goes
-// through the public launcher to cover the engine entry point.
-template <uint32_t Pct, bool Aware>
-void dispatch(const Bufs& b, const MoeDecodeWht* w, const Launch& L) {
+// Gate-only reference launcher. All levels share the same serving kernel.
+void dispatch_gate(const Bufs& b, const MoeDecodeWht* w, const Launch& L) {
     const bool edv = L.edv && L.bound >= 2u;
     const bool pre = moe_dec_prewht_on(w);
     const uint32_t grid = pre ? 1u + (L.bound * 28u + 7u) / 8u : 1u;
-    auto launch = launch_dispatch_dynk<false, Pct, Aware>;
+    auto launch = launch_dispatch_dynk<false, false>;
 #if KIMI_TURBO_FC1_BTAB
-    if (moe_dec_fc1_mode(w, true, L.bound * K).packed_fc1) launch = launch_dispatch_dynk<true, Pct, Aware>;
+    if (moe_dec_fc1_mode(w, true, L.bound * K).packed_fc1) launch = launch_dispatch_dynk<true, false>;
 #endif
     launch(edv, true, grid, b.st, b.ids, b.gates, b.groups, b.ng, b.state,
         L.bound, pre ? b.x : nullptr, pre ? w->sign_in_mask : nullptr, pre ? w->x_wht : nullptr,
@@ -185,7 +183,9 @@ Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch&
     CK(cudaMemcpyAsync(b.gates, R.g.data(), NP * 4u, cudaMemcpyHostToDevice, b.st));
     KimiStepState s{};
     s.active_rows = L.M;
-    s.flags = (L.tree ? 2u : 0u) | (L.exact_rows << 16);
+    constexpr auto level = (85u - Pct) / 5u;
+    static_assert(decode_dynk::percent(level) == Pct);
+    s.flags = decode_dynk::step_flags((L.tree ? 2u : 0u) | (L.exact_rows << 16), level);
     CK(cudaMemcpyAsync(b.state, &s, sizeof(s), cudaMemcpyHostToDevice, b.st));
     float pp[MAXM] = {};
     if (L.edv) {
@@ -207,17 +207,15 @@ Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch&
         flush_l2<<<192, 256, 0, b.st>>>(b.flush, b.sink);
         CK(cudaEventRecord(b.start, b.st));
     }
-    if (L.rule == Rule::Off || (L.rule == Rule::Union && Pct == decode_dynk::kPct)) {
+    if (L.rule != Rule::Gate) {
         launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, fc1_mode, b.x, L.edv ? b.pp : nullptr,
                                   L.edv ? EDV_CAP : 0u, true, L.rule != Rule::Off
 #if KIMI_TURBO_DECODE_DYNK_STATS
                                   , b.counts
 #endif
                                   );
-    } else if (L.rule == Rule::Union) {
-        dispatch<Pct, true>(b, w, L);
     } else {
-        dispatch<Pct, false>(b, w, L);
+        dispatch_gate(b, w, L);
     }
     launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, mg, b.btab, b.st, fc1_mode, MoeLayout::Full, b.partials, em);
     launch_moe_tp6_k1p5_down_quadob(b.btab, b.blob, b.groups, b.ng, mg, b.out, b.st, b.partials, b.state, em, b.ids,
@@ -383,22 +381,60 @@ void check_special_rows(const Bufs& b, const MoeDecodeWht* w) {
     L.exact_rows = mask;
     for (bool edv : {false, true}) {
         L.edv = edv;
-        const Result got = run<80>(b, w, input, L);
-        for (uint32_t r : {0u, 1u, 3u}) {
-            EXPECT(rows_equal(full.out, got.out, r) &&
-                   !std::memcmp(full.ids.data() + r * K, got.ids.data() + r * K, K * sizeof(uint32_t)) &&
-                   !std::memcmp(full.g.data() + r * K, got.g.data() + r * K, K * sizeof(float)),
-                   "special tree row %u differs from full routing, EDV=%d", r, edv);
-        }
-        const uint32_t sibling_picks = row_live(got.ids, 2);
-        EXPECT(sibling_picks > 0 && sibling_picks < K, "ordinary sibling must still truncate");
+        for (unsigned pct : {80u, 70u}) {
+            const Result got = pct == 80u ? run<80>(b, w, input, L) : run<70>(b, w, input, L);
+            for (uint32_t r : {0u, 1u, 3u}) {
+                EXPECT(rows_equal(full.out, got.out, r) &&
+                       !std::memcmp(full.ids.data() + r * K, got.ids.data() + r * K, K * sizeof(uint32_t)) &&
+                       !std::memcmp(full.g.data() + r * K, got.g.data() + r * K, K * sizeof(float)),
+                       "special tree row %u differs from full routing, EDV=%d", r, edv);
+            }
+            const uint32_t sibling_picks = row_live(got.ids, 2);
+            EXPECT(sibling_picks > 0 && sibling_picks < K, "ordinary sibling must still truncate");
 #if KIMI_TURBO_DECODE_DYNK_STATS
-        EXPECT(got.c[decode_dynk::kCountRows] == 1 && got.c[decode_dynk::kCountPicks] == sibling_picks &&
-               got.c[decode_dynk::kCountUnion] == 3 * K + sibling_picks, "guarded row/union counters");
+            EXPECT(got.c[decode_dynk::kCountRows] == 1 && got.c[decode_dynk::kCountPicks] == sibling_picks &&
+                   got.c[decode_dynk::kCountUnion] == 3 * K + sibling_picks, "guarded row/union counters");
 #endif
+        }
     }
 }
 #endif
+
+// Two disjoint chains in one batch. Uniform gates make the retained prefix length
+// ceil(16*pct/100), so a stale level or an off-by-one depth changes a route.
+void check_batch_levels(const Bufs& b) {
+    constexpr unsigned rows = 8;
+    const int32_t parents[4] = {-1, 0, 1, 2};
+    decode_dynk::Segment segments[2];
+    decode_dynk::append_segments(segments, 0, 4, 0, parents, 1u << 3);
+    decode_dynk::append_segments(segments + 1, 4, 4, 4, parents, 1u << 3);
+    decode_dynk::Segment* device_segments;
+    CK(cudaMalloc(&device_segments, sizeof(segments)));
+    CK(cudaMemcpyAsync(device_segments, segments, sizeof(segments), cudaMemcpyHostToDevice, b.st));
+    const unsigned count = 2;
+    CK(cudaMemcpyAsync(b.ng, &count, sizeof(count), cudaMemcpyHostToDevice, b.st));
+    std::vector<uint32_t> ids(rows * K);
+    std::vector<float> gates(rows * K, 1.f / K);
+    for (unsigned i = 0; i < ids.size(); ++i) ids[i] = i;
+    CK(cudaMemcpyAsync(b.ids, ids.data(), ids.size() * sizeof(ids[0]), cudaMemcpyHostToDevice, b.st));
+    CK(cudaMemcpyAsync(b.gates, gates.data(), gates.size() * sizeof(float), cudaMemcpyHostToDevice, b.st));
+    launch_moe_dynk_segments(b.ids, b.gates, device_segments, b.ng, 4, b.st);
+    CK(cudaStreamSynchronize(b.st));
+    CK(cudaMemcpy(ids.data(), b.ids, ids.size() * sizeof(ids[0]), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(gates.data(), b.gates, gates.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (unsigned r = 0; r < rows; ++r) {
+        const unsigned local = r % 4;
+        const auto level = decode_dynk::row_level(segments[r / 4].level, local >= 2);
+        const bool exact = local == 0 || local == 3;
+        const unsigned keep = exact ? K : (K * decode_dynk::percent(level) + 99) / 100;
+        for (unsigned k = 0; k < K; ++k) {
+            const unsigned i = r * K + k;
+            EXPECT(ids[i] == (k < keep ? i : DROP), "batched route row=%u slot=%u", r, k);
+            if (exact) EXPECT(gates[i] == 1.f / K, "batched exact gate row=%u slot=%u", r, k);
+        }
+    }
+    CK(cudaFree(device_segments));
+}
 
 void check_group_fallback(const Bufs& b, const MoeDecodeWht* w) {
     const Routing input = dynk_test::top_four_routes(9u);
@@ -544,8 +580,9 @@ int main() {
     EXPECT(moe_dec_prewht_on(w) && moe_dec_postwht_mask(w), "synthetic layer must verify both WHT sides");
     if (g_fail) return 1;
 #endif
-    exactness<decode_dynk::kPct>(b, nullptr, rng);
-    if (w) exactness<decode_dynk::kPct>(b, w, rng);
+    check_batch_levels(b);
+    exactness<decode_dynk::percent(decode_dynk::kInitialLevel)>(b, nullptr, rng);
+    if (w) exactness<decode_dynk::percent(decode_dynk::kInitialLevel)>(b, w, rng);
     for (uint32_t M = 1u; M <= MAXM; ++M) {
         for (float scale : {1.5f, 3.0f, 6.0f}) {
             const Routing R = make_routing(rng, M, 0.6f, scale);

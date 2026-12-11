@@ -268,10 +268,10 @@ constexpr uint32_t kStartupSwitchLoneDecoder         = 1u << 13;
 constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 // Checked decode prefetch adds a control vote at command boundaries.
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
-// work/a151-n14-dynk-lean (--turbo only; bits as on the branch, so its measured --turbo NVMe keys stay valid):
-// bit 16 records compilation of KIMI_TURBO_DECODE_DYNK. Under --turbo, bits 17..18 identify the union-aware policy
-// (3; 1 and 2 were retired WIP policies), and bits 19..25 encode its mass threshold. Both fields enter the NVMe
-// fingerprint.
+// work/a151-n14-dynk-lean / n16-dynk-adaptive (--turbo only; bits as on the branches, so measured --turbo NVMe keys
+// stay valid): bit 16 records compilation of KIMI_TURBO_DECODE_DYNK. Under --turbo, bits 17..18 identify the
+// union-aware policy (3; 1 and 2 were retired WIP policies), and bits 19..25 its mode: 101 adaptive, 102..107 fixed
+// level 0..5 (n14 builds put the mass threshold 1..100 there). Both fields enter the NVMe fingerprint.
 constexpr uint32_t kStartupSwitchTurboDecodeDynk          = 1u << 16;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyShift = 17u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyMask  = 3u << kStartupSwitchTurboDecodeDynkPolicyShift;
@@ -284,8 +284,10 @@ constexpr uint32_t startup_decode_dynk_bits(bool compiled, uint32_t pct, bool tu
     const uint32_t pct_bits = (pct << kStartupSwitchTurboDecodeDynkPctShift) & kStartupSwitchTurboDecodeDynkPctMask;
     return kStartupSwitchTurboDecodeDynk | (turbo ? ((3u << kStartupSwitchTurboDecodeDynkPolicyShift) | pct_bits) : 0u);
 }
+// Codes above the legacy 1..100 thresholds distinguish the batched/per-step policy.
+constexpr uint32_t kDynkPolicyCode = 101u + (decode_dynk::kFixedLevel + 1);
 constexpr uint32_t startup_decode_dynk_flags(bool turbo) {
-    return startup_decode_dynk_bits(decode_dynk::kEnabled, decode_dynk::kPct, turbo);
+    return startup_decode_dynk_bits(decode_dynk::kEnabled, kDynkPolicyCode, turbo);
 }
 // work/a151-n11-prefill-dsa-thresh (wire only; the branch used bits 16 / 17):
 //   bit 27 KIMI_PREFILL_DSA_THRESH                agrees the presence of the four-word DSA dispatch record before its

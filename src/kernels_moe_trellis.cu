@@ -366,12 +366,14 @@ __device__ __forceinline__ MoeDynkPlan moe_dynk_choose(
     return deltas[0] < 0 ? MoeDynkPlan::Tight : MoeDynkPlan::Gate;
 }
 
-template <uint32_t Pct, bool UnionAware>
+template <bool UnionAware>
 __device__ __forceinline__ void moe_decode_dynk_filter(
-    uint32_t tid, uint32_t M, uint32_t exact_rows, uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates,
+    uint32_t tid, uint32_t M, uint32_t exact_rows, uint32_t level,
+    uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates,
     uint32_t* votes, uint32_t* counts, uint32_t& e, float& g)
 {
     const uint32_t r = tid >> 4u, k = tid & 15u;
+    const uint32_t pct = decode_dynk::percent(level);
     const bool live = r < M && e < KIMI_EXPERTS;
     const float gv = live ? g : 0.0f;
     const uint32_t half = (tid & 16u) ? 0xffff0000u : 0xffffu;
@@ -391,7 +393,7 @@ __device__ __forceinline__ void moe_decode_dynk_filter(
     }
     const float mass4 = moe_dynk_row_sum(rank < 4u ? gv : 0.0f);
     const float mass8 = moe_dynk_row_sum(rank < 8u ? gv : 0.0f);
-    const uint32_t count = filter ? decode_dynk::keep_count(mass4, mass8, total, Pct) : 16u;
+    const uint32_t count = filter ? decode_dynk::keep_count(mass4, mass8, total, pct) : 16u;
     bool keep = live && rank < count;
     float kept = count == 4u ? mass4 : (count == 8u ? mass8 : total);
     if constexpr (UnionAware) {
@@ -402,13 +404,13 @@ __device__ __forceinline__ void moe_decode_dynk_filter(
         __syncthreads();
         const uint32_t rows = live ? votes[e] : 0u;
         const uint32_t priority = decode_dynk::priority(rows, __popc(rows));
-        const bool prefix = moe_dynk_prefix(k, e, gv, priority, total, Pct);
+        const bool prefix = moe_dynk_prefix(k, e, gv, priority, total, pct);
         const float mass = moe_dynk_row_sum(prefix ? gv : 0.0f);
-        const bool tight = keep && !decode_dynk::enough(ahead, total, Pct);
+        const bool tight = keep && !decode_dynk::enough(ahead, total, pct);
         const float tight_mass = moe_dynk_row_sum(tight ? gv : 0.0f);
         // Recheck each plan in the renormalization sum order before counting it.
-        const bool can_reuse = filter && decode_dynk::enough(mass, total, Pct);
-        const bool can_tighten = filter && decode_dynk::enough(tight_mass, total, Pct);
+        const bool can_reuse = filter && decode_dynk::enough(mass, total, pct);
+        const bool can_tighten = filter && decode_dynk::enough(tight_mass, total, pct);
         const bool owner = keep && uint32_t(__ffs(rows)) == r + 1u;
         const auto plan = moe_dynk_choose(tid, e, rows, owner, can_tighten ? tight : keep,
                                           can_reuse ? prefix : keep, counts, deltas);
@@ -436,7 +438,7 @@ template <bool SortExperts, bool Edv, bool Pack = false
 template <bool SortExperts, bool Edv
 #endif
 #if KIMI_TURBO_DECODE_DYNK
-          , uint32_t DynPct = 0u, bool UnionAware = true
+          , bool DynK = false, bool UnionAware = true
 #endif
           >
 __global__ __launch_bounds__(256, 2)
@@ -482,7 +484,7 @@ void kimi_moe_group_dispatch_kernel(
     };
     __shared__ DispatchScratch scratch;
     uint16_t* sm_grp_slot = scratch.slots;
-    const bool apply_dynk = DynPct && M >= 2u && d_state != nullptr && (d_state->flags & 2u);
+    const bool apply_dynk = DynK && M >= 2u && d_state != nullptr && (d_state->flags & 2u);
 #else
     __shared__ uint16_t sm_grp_slot[KIMI_EXPERTS * 2]; // 3.5 KB (at most 2 groups of 8 per expert for M <= 16)
 #endif
@@ -504,7 +506,7 @@ void kimi_moe_group_dispatch_kernel(
 #if KIMI_TURBO_DECODE_DYNK
     // The filters rewrite picks before they are counted: EDV first (its cap over the layer's union), then dynamic K
     // on the picks EDV kept, so the union the grouped dispatch reads is at most EDV's.
-    constexpr bool kFiltered = Edv || DynPct != 0u;
+    constexpr bool kFiltered = Edv || DynK;
     if (tid < total_picks) {
         e = topk_ids[tid];
         g = topk_gates[tid];
@@ -532,10 +534,13 @@ void kimi_moe_group_dispatch_kernel(
                            const_cast<float*>(topk_gates), e, g);
         }
     }
-    if constexpr (DynPct != 0u) {
+    if constexpr (DynK) {
         if (apply_dynk) {
-            moe_decode_dynk_filter<DynPct, UnionAware>(tid, M, exact_rows, const_cast<uint32_t*>(topk_ids),
-                                                       const_cast<float*>(topk_gates), scratch.votes, sm_cnt, e, g);
+            const uint32_t level = (d_state->flags & decode_dynk::kLevelMask) >> decode_dynk::kLevelShift;
+            const uint32_t row = tid >> 4u;
+            const bool deeper = row < M && d_state->tree_parent[row] > 0;
+            moe_decode_dynk_filter<UnionAware>(tid, M, exact_rows, decode_dynk::row_level(level, deeper),
+                const_cast<uint32_t*>(topk_ids), const_cast<float*>(topk_gates), scratch.votes, sm_cnt, e, g);
         }
     }
     if constexpr (kFiltered) {
@@ -545,7 +550,7 @@ void kimi_moe_group_dispatch_kernel(
     }
     __syncthreads();
 #if KIMI_TURBO_DECODE_DYNK_STATS
-    if constexpr (DynPct != 0u) {
+    if constexpr (DynK) {
         // Union of the filtered launch (block-uniform condition): experts with at least one surviving pick.
         if (dynk_counts != nullptr && apply_dynk) {
             const uint32_t eligible = ((1u << M) - 1u) & ~exact_rows;
@@ -668,13 +673,13 @@ void kimi_moe_group_dispatch_kernel(
 }
 
 #if KIMI_TURBO_DECODE_DYNK
-template <bool Edv, bool Pack, uint32_t Pct, bool UnionAware>
+template <bool Edv, bool Pack, bool DynK, bool UnionAware>
 static auto dynk_dispatch_kernel() {
 #if KIMI_TURBO_FC1_BTAB || defined(KIMI_FC1_BTAB_AB_TEST)
-    return kimi_moe_group_dispatch_kernel<true, Edv, Pack, Pct, UnionAware>;
+    return kimi_moe_group_dispatch_kernel<true, Edv, Pack, DynK, UnionAware>;
 #else
     static_assert(!Pack, "the packed FC1 dispatch needs KIMI_TURBO_FC1_BTAB");
-    return kimi_moe_group_dispatch_kernel<true, Edv, Pct, UnionAware>;
+    return kimi_moe_group_dispatch_kernel<true, Edv, DynK, UnionAware>;
 #endif
 }
 
@@ -683,7 +688,7 @@ static uint32_t edv_ctrl_word(uint32_t edv_max_u, bool edv_renorm) {
            (edv_renorm ? 0u : MOE_EDV_CTRL_KEEP_GATES);
 }
 
-template <bool Pack, uint32_t Pct = decode_dynk::kPct, bool UnionAware = true>
+template <bool Pack, bool UnionAware = true>
 static void launch_dispatch_dynk(bool edv, bool dynk, uint32_t grid, cudaStream_t stream,
                                  const uint32_t* topk_ids, const float* topk_gates, ActiveExpertGroup* groups,
                                  uint32_t* d_num_groups, const KimiStepState* d_state, uint32_t explicit_m,
@@ -704,9 +709,9 @@ static void launch_dispatch_dynk(bool edv, bool dynk, uint32_t grid, cudaStream_
                          );
     };
     if (dynk) {
-        edv ? go(dynk_dispatch_kernel<true, Pack, Pct, UnionAware>()) : go(dynk_dispatch_kernel<false, Pack, Pct, UnionAware>());
+        edv ? go(dynk_dispatch_kernel<true, Pack, true, UnionAware>()) : go(dynk_dispatch_kernel<false, Pack, true, UnionAware>());
     } else {
-        edv ? go(dynk_dispatch_kernel<true, Pack, 0u, true>()) : go(dynk_dispatch_kernel<false, Pack, 0u, true>());
+        edv ? go(dynk_dispatch_kernel<true, Pack, false, true>()) : go(dynk_dispatch_kernel<false, Pack, false, true>());
     }
 }
 
@@ -836,6 +841,29 @@ void launch_moe_group_dispatch(
 }
 #endif
 #endif  // KIMI_TURBO_DECODE_DYNK
+
+#if KIMI_TURBO_DECODE_DYNK
+__global__ void moe_dynk_segments_kernel(uint32_t* ids, float* gates, const decode_dynk::Segment* segments,
+                                         const uint32_t* n_segments) {
+    if (blockIdx.x >= *n_segments) return;
+    const auto seg = segments[blockIdx.x];
+    const uint32_t tid = threadIdx.x, row = tid >> 4u;
+    ids += seg.start * KIMI_TOP_K;
+    gates += seg.start * KIMI_TOP_K;
+    uint32_t e = row < seg.rows ? ids[tid] : MOE_EDV_DROPPED;
+    float g = row < seg.rows ? gates[tid] : 0.0f;
+    __shared__ uint32_t votes[KIMI_EXPERTS], counts[KIMI_EXPERTS];
+    for (uint32_t i = tid; i < KIMI_EXPERTS; i += blockDim.x) votes[i] = counts[i] = 0;
+    __syncthreads();
+    const auto level = decode_dynk::row_level(seg.level, (seg.deeper >> row) & 1u);
+    moe_decode_dynk_filter<true>(tid, seg.rows, seg.exact, level, ids, gates, votes, counts, e, g);
+}
+
+void launch_moe_dynk_segments(uint32_t* ids, float* gates, const decode_dynk::Segment* segments,
+                              const uint32_t* count, uint32_t grid, cudaStream_t stream) {
+    moe_dynk_segments_kernel<<<grid, 256, 0, stream>>>(ids, gates, segments, count);
+}
+#endif
 
 #if KIMI_TURBO_BATCH_EDV
 // ============================================================================

@@ -208,11 +208,14 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        KIMI_PREFILL_DSA_SLAB_PRUNE_MIN=32768 are strict cutoffs (off: 16384/8192/8192). The local cutoff
 #        uses the smallest live shard. The stage cutoff applies to eligible full-prefix sharded passes.
 #        Add -DKIMI_PREFILL_DSA_THRESH_CHECK=1 to compare committed KV, ordered keys, and attention output against the original selector.
-#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_DECODE_DYNK=0 (default 1, acts only with --turbo; -DKIMI_TURBO_DECODE_DYNK_PCT=<n>)
-#        C=1 tree-verify draft rows on layers 9..84 reuse experts across rows after EDV. Minimum retained mass is
-#        an integer percent (default 75; sweep 75 / 80 / 85). Row 0 stays exact. Startup switch_flags bit 16 marks
-#        compilation. Under --turbo the NVMe key includes policy 3 in bits 17..18 and the threshold in bits 19..25.
-#        Add -DKIMI_TURBO_DECODE_DYNK_STATS=1 for cumulative kept-pick and union reports at release/shutdown (default 0).
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_DECODE_DYNK=0 (default 1, acts only with --turbo)
+#        Per-sequence adaptive retained mass on draft rows in layers 9..84 (row 0 stays exact): levels 0..5 keep
+#        85/80/75/70/65/60 % of the post-EDV gate mass, start at 75 %, follow an EMA of accepted draft tokens, deeper
+#        rows one level harder. -DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=2 (or the legacy -DKIMI_TURBO_DECODE_DYNK_PCT=75)
+#        fixes 75 % at every depth for A/B. Startup switch_flags bit 16 marks compilation; under --turbo the NVMe key
+#        includes policy 3 in bits 17..18 and the mode (101 adaptive, 102..107 fixed level) in bits 19..25, and the
+#        ranks exchange the tuning record. Rank 0 reports the level histogram.
+#        Add -DKIMI_TURBO_DECODE_DYNK_STATS=1 for C=1 kept-pick and union reports at release/shutdown (default 0).
 #   make EXTRA_CXXFLAGS=-DKIMI_DSA_GLOBAL_THRESHOLD=0 (two-stage sharded DSA prefill: certified seed floor and compact
 #        top-k exchange; byte-identical selection, default 1; mixed builds use their common startup capabilities;
 #        prefill_v7/dsa_threshold.h, test_prefill_v7 24. Add -DKIMI_DSA_GLOBAL_THRESHOLD_CHECK=1 for rank-0 totals of
@@ -919,10 +922,13 @@ ifneq ($(call kimi_switch_on,KIMI_L2_PF_WIDE),)
 test-host: test-host-l2-prefetch
 endif
 
-# --turbo decode dynamic-K rule (always built with the switch on; threshold from EXTRA_CXXFLAGS).
-build/host/test_decode_dynk: bench/test_decode_dynk_host.cpp src/edv_special.h bench/decode_dynk_reference.h include/kimi_fast.h include/kimi_decode_dynk.h include/kimi_prefill_dynk.h $(FLAGS_STAMP) | build
+# Exercise the configured decode policy and the fixed-75 A/B override in the host suite.
+DYNK_HOST_LEVEL_FLAGS := -DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=% -DKIMI_TURBO_DECODE_DYNK_PCT=%
+build/host/test_decode_dynk_fixed: DYNK_HOST_OVERRIDE := -DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=2
+build/host/test_decode_dynk build/host/test_decode_dynk_fixed: bench/test_decode_dynk_host.cpp src/edv_special.h bench/decode_dynk_reference.h include/kimi_fast.h include/kimi_decode_dynk.h include/kimi_prefill_dynk.h $(FLAGS_STAMP) | build
 	mkdir -p $(@D)
-	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_TURBO_DECODE_DYNK=%,$(EXTRA_CXXFLAGS)) -DKIMI_TURBO_DECODE_DYNK=1 $< -o $@
+	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_TURBO_DECODE_DYNK=% $(if $(DYNK_HOST_OVERRIDE),$(DYNK_HOST_LEVEL_FLAGS)),$(EXTRA_CXXFLAGS)) \
+		-DKIMI_TURBO_DECODE_DYNK=1 $(DYNK_HOST_OVERRIDE) $< -o $@
 
 build/host/test_short_routed: bench/test_short_routed_host.cpp src/short_routed.cuh include/kimi_fast.h | build
 	mkdir -p $(@D)
@@ -983,7 +989,7 @@ build/host/test_dsa_threshold: prefill_v7/test_dsa_threshold_host.cpp prefill_v7
 test-host-dsa-threshold: build/host/test_dsa_threshold
 	./build/host/test_dsa_threshold
 
-test-host: test-host-dsa-threshold build/test_startup_digest_host test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_decode_dynk build/host/test_short_routed build/host/test_router_rows build/host/test_vision_inject build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache build/host/test_mla_mirror_compact
+test-host: test-host-dsa-threshold build/test_startup_digest_host test-host-c1-fusion build/host/test_uu_bitmap_alloc build/host/test_decode_dynk build/host/test_decode_dynk_fixed build/host/test_short_routed build/host/test_router_rows build/host/test_vision_inject build/test_z2b_mxfp8_codec_host build/host/test_wide_copy build/host/test_remote_kv_cache build/host/test_mla_mirror_compact
 	./build/test_startup_digest_host
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_PREFILL_KDA_L2=1 -DKIMI_PREFILL_KDA_L2_CHECK=1 $(EXTRA_CXXFLAGS) -fsyntax-only bench/test_kda_wy_range_host.cpp
 	$(MAKE) -C spec_boost_v7 $(SUB_EXTRA) test_host HOST_STUBS=1
@@ -994,6 +1000,7 @@ test-host: test-host-dsa-threshold build/test_startup_digest_host test-host-c1-f
 	./build/test_z2b_mxfp8_codec_host
 	./build/host/test_short_routed
 	./build/host/test_decode_dynk
+	./build/host/test_decode_dynk_fixed
 	./build/host/test_uu_bitmap_alloc
 	./build/host/test_wide_copy
 	./build/host/test_router_rows

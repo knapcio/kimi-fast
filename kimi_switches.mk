@@ -3,7 +3,8 @@
 # KIMI_DEFAULT_ON_SWITCHES: build switches whose header default is 1 (the configuration measured for v1.5.1, then the
 # v1.5.2 additions from KIMI_L2_PF_WIDE on, then the v1.6.0 additions from KIMI_REPL_HEAD_DEMOTE on;
 # KIMI_MLA_MIRROR_FIRST_TOKENS is a value, 2304 since v1.5.2, KIMI_MLA_MIRROR_CAPACITY_TOKENS one, 32768 with
-# KIMI_MLA_MIRROR_COMPACT since v1.6.0 and 16384 without it, and KIMI_TURBO_DECODE_DYNK_PCT one, 75 since v1.6.0).
+# KIMI_MLA_MIRROR_COMPACT since v1.6.0 and 16384 without it, and KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL one, -1 (adaptive)
+# since v1.6.0).
 # KIMI_VISION builds image input in; it serves images only with a vision.kimi pack (include/kimi_vision_switch.h).
 # Each stays overridable with -D<NAME>=0; the defaults themselves live in the switch's own header (docs/internals.md,
 # "Default build switches"; docs/v151-switches.md for the startup agreement). The --turbo switches among them

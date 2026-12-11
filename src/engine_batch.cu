@@ -4896,6 +4896,10 @@ struct BatchStep {
     uint32_t B{};
     uint32_t S{};
     bool has_tree_spec{};
+#if KIMI_TURBO_DECODE_DYNK
+    bool dynk_armed[SCHED_MAX_SEQS]{};
+    bool dynk_staged{};
+#endif
 #if KIMI_TURBO_BATCH_EDV
     bool edv_batch{};                           // the MoE layers launch the batched EDV filter (stage_edv_segments)
     bool edv_seq_armed[SCHED_MAX_SEQS]{};       // per batch slice: its draft rows are EDV-filtered this step
@@ -5380,6 +5384,14 @@ struct BatchStep {
                     mix(inf.kda_root_slot);
                 }
             }
+#if KIMI_TURBO_DECODE_DYNK
+            if (dynk_staged) {
+                const auto& meta = staging->meta;
+                mix(meta.dynk_count);
+                for (uint32_t i = 0; i < meta.dynk_count; ++i)
+                    h = decode_dynk::mix_plan_segment(h, meta.dynk_segments[i]);
+            }
+#endif
             for (uint32_t r = 0u; r < batch.num_rows; r++) {
                 mix(batch.rows[r].seq_id);
                 mix(batch.rows[r].abs_pos);
@@ -5796,6 +5808,31 @@ struct BatchStep {
     }
 #endif
 
+#if KIMI_TURBO_DECODE_DYNK
+    void stage_dynk_segments() {
+        if (!engine.turbo || !has_tree_spec || prep_rc != KIMI_BATCH_OK) return;
+        static_assert(SCHED_MAX_BATCH_ROWS <= 64, "marker bitmap covers the batch");
+        auto& meta = staging->meta;
+        for (uint32_t si = 0; si < S; ++si) {
+            const auto& seq = batch.seqs[si];
+            const unsigned sid = seq.seq_id, rs = seq.row_start, rows = seq.row_count;
+            if (seq.is_prefill || rows < 2 || (!copy_count[sid] && seq_tree_idx[sid] < 0)) continue;
+            uint64_t markers = 0;
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+            for (unsigned i = 0; i < rows; ++i) {
+                const auto& ids = engine.edv_special_ids;
+                if (std::binary_search(ids.begin(), ids.end(), staging->toks[rs + i])) markers |= uint64_t{1} << i;
+            }
+#endif
+            // Each armed sequence occupies >=2 rows and ceil(rows/16) <= floor(rows/2).
+            meta.dynk_count += decode_dynk::append_segments(meta.dynk_segments + meta.dynk_count, rs, rows,
+                engine.batch_seqs[sid].dynk.level, meta.tree_parent + rs, markers);
+            dynk_armed[si] = true;
+        }
+        dynk_staged = true;
+    }
+#endif
+
     void prepare_graph_shape_and_upload(const BatchKvGeometry& geometry) {
         auto& hs = *staging;
         use_decode_gemv = (B <= 16u);
@@ -5807,6 +5844,9 @@ struct BatchStep {
                                     engine.w_lm_head && engine.final_norm;
 #if KIMI_TURBO_BATCH_EDV
         stage_edv_segments();
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+        stage_dynk_segments();
 #endif
         b_cap = graph_eligible
             ? (has_tree_spec ? ((B <= 8u) ? 8u : ((B <= 10u) ? 10u : ((B <= 12u) ? 12u : 16u)))
@@ -6324,14 +6364,21 @@ struct BatchStep {
                 result.seq_emitted_cnt[si]     = 1u;
             }
         }
-#if KIMI_TURBO_BATCH_EDV
-        // --turbo batched Foveated-EDV: a slice that commits any draft row of a filtered tree (accepted_count > 1)
+#if KIMI_TURBO_BATCH_EDV || KIMI_TURBO_DECODE_DYNK
+        // Batched EDV and dynamic K: a slice that commits any draft row of a filtered tree (accepted_count > 1)
         // makes its sequence's KV pages and KDA state depend on that tree, so it stops publishing to the exact prefix
         // caches (RAM radix, NVMe) before the commit below can register a block. Root-only commits stay exact. The
         // arming and accepted counts are identical on every rank, so the caches stay in lockstep.
         for (uint32_t si = 0u; si < S; si++) {
             const uint32_t sid = batch.seqs[si].seq_id;
-            if (!edv_seq_armed[si] || result.commits[si].accepted_count <= 1u ||
+            bool filtered = false;
+#if KIMI_TURBO_BATCH_EDV
+            filtered |= edv_seq_armed[si];
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+            filtered |= dynk_armed[si];
+#endif
+            if (!filtered || result.commits[si].accepted_count <= 1u ||
                 sched_v7_seq_prefix_publish_allowed(engine.sched, sid) == 0u) {
                 continue;
             }
@@ -6496,6 +6543,11 @@ struct BatchStep {
     }
 
     int32_t publish_results(const BatchCommit& result) {
+#if KIMI_TURBO_DECODE_DYNK
+        for (uint32_t si = 0; si < S; ++si) {
+            if (dynk_armed[si]) engine.commit_dynk(engine.batch_seqs[batch.seqs[si].seq_id].dynk, result.seq_acc_draft[si]);
+        }
+#endif
         observe_batch_dspark_irls(result);
         if (prof_step && all_decode) {
             const auto tv_end = clk::now();
@@ -7345,12 +7397,6 @@ struct BatchStep::Recorder {
     {
         const uint32_t max_g = B_grid * KIMI_TOP_K;
         const uint8_t* blobs = static_cast<const uint8_t*>(L.moe_tp6_buf.ptr);
-#if KIMI_TURBO_BATCH_EDV
-        if (step.edv_batch) {
-            launch_moe_edv_filter_segments(ba.readback->router_ids, ba.topk_gates, engine.d_edv_segs, B_grid / 2u,
-                                           engine.edv_max_u, engine.edv_renorm, false, st);
-        }
-#endif
 #if !KIMI_WIDE_DECODE_FAST
         moe_wht = nullptr;
 #endif
@@ -7451,6 +7497,16 @@ struct BatchStep::Recorder {
 
         bool moe_pf_ok = true;
         if (L.moe_tp6_buf.ptr) {
+#if KIMI_TURBO_BATCH_EDV
+            if (step.edv_batch)
+                launch_moe_edv_filter_segments(ba.readback->router_ids, ba.topk_gates, engine.d_edv_segs,
+                                               B_grid / 2u, engine.edv_max_u, engine.edv_renorm, !wide, st);
+#endif
+#if KIMI_TURBO_DECODE_DYNK
+            if (step.has_tree_spec && decode_dynk::launch_enabled(engine.turbo != nullptr, l))
+                launch_moe_dynk_segments(ba.readback->router_ids, ba.topk_gates, ba.d_step_meta->dynk_segments,
+                                         &ba.d_step_meta->dynk_count, B_grid / 2u, st);
+#endif
             if (wide) {
 #if KIMI_MOE_DOWN_PIPELINED
                 if (!record_routed_wide(L, fuse_routed, moe_wht)) return false;
@@ -7460,13 +7516,6 @@ struct BatchStep::Recorder {
             } else if (wide_decode_forms) {
                 // The prefill scatter accumulates fixed point. Verification uses
                 // the decode FP32 top-k fold, reusing the 16-row partials slab.
-#if KIMI_TURBO_BATCH_EDV
-                // B_grid <= 16 here (wider tree-log steps take record_routed_wide): one dispatch covers every row.
-                if (step.edv_batch) {
-                    launch_moe_edv_filter_segments(ba.readback->router_ids, ba.topk_gates, engine.d_edv_segs,
-                                                   B_grid / 2u, engine.edv_max_u, engine.edv_renorm, true, st);
-                }
-#endif
                 for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M) {
                     const uint32_t m = std::min(KIMI_MAX_DECODE_M, B_grid - off);
                     const uint32_t* ids = ba.readback->router_ids + off * KIMI_TOP_K;

@@ -28,13 +28,14 @@ configuration, for A/B runs).
   review-fix rounds); `KIMI_VISION` (image input built in, front cargo feature `KIMI_VISION` likewise default on;
   images are served only when `vision.kimi` lies next to the rank-0 pack and the memory plan fits, so without the pack
   the engine stays text-only; text-path device code unchanged, see below); and for `--turbo` only
-  `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (turbo quick 46.35 tok/s against 44.29 with them off,
-  RealMark 979.6 against 972.9, quality set 30/30). Without `--turbo` the two turbo switches leave the decode path and
-  outputs unchanged.
+  `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (fixed 75 %: turbo quick 46.35 tok/s against 44.29 with
+  them off, RealMark 979.6 against 972.9, quality set 30/30; the adaptive level that replaced it: RealMark 993.5
+  against 978.7 for fixed 75 %, see below). Without `--turbo` the two turbo switches leave the decode path and outputs
+  unchanged.
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304` to
   `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` (`v1.5.1`: `8192` to `16384`; `v1.5.2`: `2304` to `16384`, still the default
-  with `KIMI_MLA_MIRROR_COMPACT=0`) and `KIMI_TURBO_DECODE_DYNK_PCT=75` (`v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every
-  switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
+  with `KIMI_MLA_MIRROR_COMPACT=0`) and the adaptive decode dynamic K level (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=-1`,
+  `v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
 
 **Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`). The run-time options
 `--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
@@ -48,9 +49,9 @@ prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layo
 differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by
 `KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so the default
 build uses a different NVMe key from `v1.5.0`, `v1.5.1` and `v1.5.2`. `--turbo` keys entries of its own as before; in
-`v1.6.0` they also carry `KIMI_PARTIAL_TIP_CACHE`, the decode dynamic K policy and threshold and the control-token
-guard (bits 17..26 below, and the hash of the tokenizer's control-token IDs), so they differ from `v1.5.2`'s
-(model in the test: `0x27b96c10` to `0x8a0558f1`). Columns: **compiled** bits are set
+`v1.6.0` they also carry `KIMI_PARTIAL_TIP_CACHE`, the decode dynamic K policy and mode (adaptive) and the
+control-token guard (bits 17..26 below, and the hash of the tokenizer's control-token IDs), so they differ from
+`v1.5.2`'s (model in the test: `0x27b96c10` to `0x20ea3806`; `0x8a0558f1` with the fixed 75 % threshold of `n14`). Columns: **compiled** bits are set
 whenever the switch is built in; **effective** bits only when it acts (for example with `--turbo`); **NVMe** says
 whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 
@@ -86,7 +87,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
 | | 16 | `KIMI_TURBO_DECODE_DYNK` (v1.6.0) | compiled | no |
 | | 17..18 | decode dynamic K policy (3 for union-aware draft rows, 0 when inactive; 1 and 2 retired) | effective | yes |
-| | 19..25 | `KIMI_TURBO_DECODE_DYNK_PCT` (integer percent, 0 when inactive) | effective | yes |
+| | 19..25 | decode dynamic K mode: 101 adaptive (default), 102..107 fixed level 0..5 (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL`), 0 inactive; `n14` builds put the mass threshold 1..100 here | effective | yes (the tuning record is exchanged after the digest) |
 | | 26 | `KIMI_TURBO_EDV_SPECIAL_GUARD` (v1.6.0) | effective for EDV or decode dynamic K | yes (also hashes tokenizer IDs) |
 | | 27 | `KIMI_PREFILL_DSA_THRESH` (v1.6.0; when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
 | | 28 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed, v1.6.0) | effective | no |
@@ -195,16 +196,24 @@ Batch error codes: -10 admission, -11 not found, -12 state, -13 host OOM, -14 pr
 Refused combinations (compile error): `KIMI_TURBO_PREFILL_FP8` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`,
 `KIMI_PREFILL_TILE_REUSE` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`, `KIMI_C1_SHORT_UNFUSED_CHECK` + `KIMI_MOE_DOWN_PIPELINED`.
 
-`KIMI_TURBO_DECODE_DYNK` (default 1) acts with `--turbo`: policy 3 for C=1 tree verification on layers 9..84.
-Row 0 stays exact. Draft rows reuse experts after EDV and retain at least `KIMI_TURBO_DECODE_DYNK_PCT` percent of
-each row's surviving gate mass before renormalization. The threshold defaults to 75 (85 on the branch); use
-`-DKIMI_TURBO_DECODE_DYNK_PCT=80` or `=85` for the other measured points.
+`KIMI_TURBO_DECODE_DYNK` (default 1) acts with `--turbo`: union-aware draft pruning on layers 9..84 (policy 3).
+Row 0 stays exact. Draft rows reuse experts after EDV and keep a per-sequence adaptive share of their post-EDV gate
+mass (`work/a151-n16-dynk-adaptive`, default since `v1.6.0`). Each sequence starts at 75 %. After a successful
+speculative commit its EMA takes in the number of accepted draft tokens, excluding the bonus: eight-step half-life,
+breakpoints 1.45, 1.80, 2.18, 2.57 and 2.95 with ±0.08 hysteresis select levels 85, 80, 75, 70, 65 and 60 %. Root
+children use the sequence level; deeper descendants use one level harder, capped at 60 %. Each batched tree uses its
+own level; wide copy chains share a level across 16-row tiles. Cluster, `--turbo`: RealMark 993.5 points, 42.2 tok/s,
+460.2 s against 978.7 / 41.5 / 468.8 for fixed 75 % (quality set 30/30 both). `-DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=2`
+(or the legacy `-DKIMI_TURBO_DECODE_DYNK_PCT=75`) fixes 75 % at every depth. Under `--turbo` the ranks exchange the
+tuning record (start level and EMA, scale, weight, hysteresis, level table, breakpoints) after the digest, since
+`switch_flags` has no room for it. Rank 0 logs cumulative committed sequence-steps per base level at boot, release and
+shutdown; the frontend exports each as `kimi_fast:dynk_sequence_steps_total{pct="75"}`.
 `KIMI_TURBO_EDV_SPECIAL_GUARD` (default 1) keeps full top-16 IDs and gates for rows consuming a tokenizer
 control token and their direct children, including with EDV disabled. Each rank agrees on the tokenizer ID bitmap.
 With either switch, `--turbo` needs the tokenizer's control-token IDs at init (`kimi_fast_init_edv_special`, which
 `kimi-serve` finds by symbol).
 Only builds with `-DKIMI_TURBO_DECODE_DYNK_STATS=1` collect and report the mean kept picks per eligible draft row
-and mean union per filtered launch on rank 0 at release and shutdown.
+and mean union per filtered C=1 launch on rank 0 at release and shutdown.
 Host checks are `build/host/test_decode_dynk` and `build/test_startup_digest_host`. On one GPU,
 `build/test_decode_dynk` checks the MoE outputs, `build/test_v8_batch --dynk-special-guard`
 compares the guarded child’s logits byte-for-byte against full routing with EDV disarmed, and

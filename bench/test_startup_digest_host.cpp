@@ -169,7 +169,7 @@ StartupDigest default_build_digest() {
 }
 
 // The same build started with --turbo (HYBRID profile, EDV cap 36, EDV-aware horizon, BF16-wire c_ms; the default build
-// also with decode dynamic K at 75 % and the guarded control-token rows): `all_off` selects the all-off build.
+// also with decode dynamic K in this build's mode, adaptive by default, and the guarded control-token rows): `all_off` selects the all-off build.
 StartupDigest turbo_build_digest(bool all_off) {
     StartupDigest d = all_off ? all_off_build_digest() : default_build_digest();
     d.dspark_irls_variant = kimi::startup_digest_irls_variant(all_off ? 0u : 24u, all_off ? 0u : 1u, true);
@@ -178,7 +178,7 @@ StartupDigest turbo_build_digest(bool all_off) {
         d.sched_ready |= kimi::kStartupSchedTurboMlaTc | kimi::kStartupSchedTurboDsaTc;
         d.use_prefill_v7 |= (1u << kimi::kStartupPrefillTurboFp8Shift) | kimi::kStartupPrefillTurboKdaFp16;
         d.config_flags |= kimi::kStartupConfigTurboCmsWide | kimi::kStartupConfigTurboBatchEdv;
-        d.switch_flags |= kimi::startup_decode_dynk_bits(true, 75u, true) | kimi::kStartupSwitchEdvSpecial;
+        d.switch_flags |= kimi::startup_decode_dynk_bits(true, kimi::kDynkPolicyCode, true) | kimi::kStartupSwitchEdvSpecial;
     }
     return d;
 }
@@ -504,11 +504,16 @@ void test_turbo_decode_dynk() {
             crcs.push_back(fingerprint_crc(d));
         }
     }
+    for (unsigned code = 101; code <= 107; ++code) {
+        StartupDigest d = turbo;
+        d.switch_flags |= kimi::startup_decode_dynk_bits(true, code, true);
+        crcs.push_back(fingerprint_crc(d));
+    }
     for (size_t i = 0; i < crcs.size(); ++i)
         for (size_t j = 0; j < i; ++j) CHECK(crcs[i] != crcs[j], "decode policies share a cache key");
     for (bool active : {false, true}) {
         CHECK(kimi::startup_decode_dynk_flags(active) ==
-              kimi::startup_decode_dynk_bits(KIMI_TURBO_DECODE_DYNK != 0, kimi::decode_dynk::kPct, active),
+              kimi::startup_decode_dynk_bits(KIMI_TURBO_DECODE_DYNK != 0, kimi::kDynkPolicyCode, active),
               "this build's dyn-K flags");
     }
 }
@@ -1333,7 +1338,7 @@ void test_v160_default_build() {
     CHECK(!same_fingerprint_input(t_def, def), "--turbo shares NVMe entries with default mode");
     // v1.6.0 against v1.5.2 (the same model without the v1.6.0 switches): both modes key NVMe entries of their own.
     const uint32_t v160_bits = kimi::kStartupSwitchPartialTip | kimi::kStartupPrefillGeometry |
-                               kimi::kStartupSwitchDsaDispatch | kimi::startup_decode_dynk_bits(true, 75u, true) |
+                               kimi::kStartupSwitchDsaDispatch | kimi::startup_decode_dynk_bits(true, kimi::kDynkPolicyCode, true) |
                                kimi::kStartupSwitchEdvSpecial;
     StartupDigest v152 = def, t_v152 = t_def;
     v152.switch_flags &= ~v160_bits;

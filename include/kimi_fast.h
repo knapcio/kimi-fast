@@ -135,6 +135,7 @@ typedef struct KimiStepState {
     uint32_t bonus_token;                     // Output: next anchor token sampled on device
     uint32_t dspark_branches;                 // 1..3 for multi-pass Beam-Tree DSpark
     uint32_t flags;                           // bit0: greedy, bit1: tree_mode, bit2: run_dspark
+                                              // device bits 3..5: decode dynamic K level
                                               // device bits 16..31: guarded EDV / decode dynamic K exact-row mask
     uint64_t kv_block_table_ptr;              // Device pointer to paged KV block table
     uint64_t rdma_ctl_ptr;                    // Device pointer to dual-rail IB-verbs control ring
@@ -188,6 +189,11 @@ KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOp
 // Turbo init with the tokenizer's sorted, distinct special IDs. Copies the list before returning.
 KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t kv_admission_cap,
                                          const uint32_t* ids, uint32_t count, KimiFastHandle** out_handle);
+#endif
+
+#if KIMI_TURBO_DECODE_DYNK
+// Cumulative committed filtered sequence-steps in base-level order (85, 80, 75, 70, 65, 60).
+KimiFastStatus kimi_fast_decode_dynk_histogram(KimiFastHandle* h, uint64_t out[6]);
 #endif
 
 // Launches the single static CUDA graph for M in 1..16 verify (+ optional DSpark).
