@@ -5,9 +5,9 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "kimi_comm_v5.h"
+#include "../src/decode_l2_prefetch.h"  // KIMI_L2_PF_WIDE default (1), before the first use below
 #if KIMI_L2_PF_WIDE
 #include <cuda/atomic>
-#include "../src/decode_l2_prefetch.h"
 #endif
 
 namespace kimi_comm_v5 {

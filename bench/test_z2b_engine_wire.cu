@@ -26,6 +26,7 @@
 #include "kimi_z2b_mxfp8_cuda.h"
 #include "dense_mxfp8_v7.cuh"
 #include "../src/z2b_boot.h"
+#include "../src/decode_l2_prefetch.h"  // KIMI_L2_PF_WIDE default
 #if KIMI_L2_PF_WIDE
 #include "../src/decode_l2_replay.cuh"
 #include "../src/decode_l2_weights.cuh"

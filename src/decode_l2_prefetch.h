@@ -2,9 +2,10 @@
 #include <algorithm>
 #include <cstdint>
 
-// Use the existing decode collective wait warps to warm consecutive attention weights.
+// Use the existing decode collective wait warps to warm consecutive attention weights. Default 1 (v1.5.2); every
+// translation unit that tests the switch includes this header first (comm_ptx_v5.cuh, engine_state.h).
 #ifndef KIMI_L2_PF_WIDE
-#define KIMI_L2_PF_WIDE 0
+#define KIMI_L2_PF_WIDE 1
 #endif
 #ifndef KIMI_L2_PF_WIDE_CHECK
 #define KIMI_L2_PF_WIDE_CHECK 0

@@ -17,7 +17,7 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 # plain `make` builds the measured release configuration; each one is turned off with -D<NAME>=0, all of them with
 # make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)' (the v1.5.0 configuration). Their entries below give the =0 form;
 # KIMI_WIDE_DECODE_FAST is not among them (opt-in, -DKIMI_WIDE_DECODE_FAST=1).
-#   make EXTRA_CXXFLAGS=-DKIMI_L2_PF_WIDE=1 (exact decode lookahead in c_ms and c_up, default 0)
+#   make EXTRA_CXXFLAGS=-DKIMI_L2_PF_WIDE=0 (default 1: exact decode lookahead in c_ms and c_up; no StartupDigest bit)
 #        KIMI_L2_PF_BYTES sets the window ceiling in bytes (8 MiB default, 128-byte multiples up to 12 MiB).
 #        Add -DKIMI_L2_PF_WIDE_CHECK=1 for a cross-rank vote on attention projection parity (startup-only switch_flags bit 15).
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_PROFILE=1     (0 = W4, 1 = W6, 2 = HYBRID W4 qkvg + W6 rest; default 2)
@@ -850,7 +850,7 @@ build/host/test_l2_prefetch: bench/test_l2_prefetch_host.cpp src/decode_l2_prefe
 .PHONY: test-host-l2-prefetch
 test-host-l2-prefetch: build/host/test_l2_prefetch
 	./build/host/test_l2_prefetch
-ifneq ($(filter -DKIMI_L2_PF_WIDE=1,$(EXTRA_CXXFLAGS)),)
+ifneq ($(call kimi_switch_on,KIMI_L2_PF_WIDE),)
 test-host: test-host-l2-prefetch
 endif
 

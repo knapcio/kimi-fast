@@ -45,7 +45,8 @@ fingerprint (yes = stored KV / KDA state differs).
 | | 12 | `KIMI_PARTIAL_TIP_CACHE` | compiled | yes |
 | | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
-| | 15..31 | free | | |
+| | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
+| | 16..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` 8192–16384 window.
@@ -57,7 +58,8 @@ The NVMe fingerprint copy replaces this word with `switch_flags & kStartupSwitch
 Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
 `KIMI_PREFILL_KDA_SMEM_OPT`, `KIMI_C1_RESIDUAL_FUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_PREFILL_GROUP_PARALLEL`,
 `KIMI_PREFILL_DOWN_LOCAL_AGG`, `KIMI_PREFILL_DOWN_OWNER_ROWS`, `KIMI_PREFILL_SUPERCHUNK`, `KIMI_PREFILL_KDA_L2`,
-`KIMI_W6A8_REG80`, `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
+`KIMI_W6A8_REG80`, `KIMI_L2_PF_WIDE` (default on since v1.5.2: decode collective wait warps prefetch the next
+attention weights, `KIMI_L2_PF_BYTES` window), `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
 
 Readiness vote (one byte, AND over ranks, `src/engine_api.cu`): bit 0 ready; 1 / 2 `KIMI_DSA_GLOBAL_THRESHOLD`
 (+ `_CHECK`); 3 / 4 `KIMI_LONGCTX_CTRL_SLIM` (+ `_CHECK`); 5 / 6 / 7 `KIMI_DSA_PERSIST_BOUNDS` pool (+ `_CHECK`,
