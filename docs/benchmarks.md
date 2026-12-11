@@ -19,10 +19,10 @@ release.
 |---|---:|---:|
 | One stream, `speedbench quick` median / geomean | **35.14 / 35.82 tok/s** (`v1.5.1`: `35.21 / 35.63`) | **43.58 / 44.29 tok/s** (`v1.5.1`: `44.03 / 44.43`) |
 | First token, median | **490.4 ms** | **501.6 ms** |
-| `speedbench load` total `C=1 / C=16` | **32.7 / 72.6 tok/s** (`v1.5.1`: `32.2 / 67.7`) | not run |
-| `speedbench load` first token `C=16`, median | **3.77 s** (`v1.5.1`: `11.1 s`) | not run |
+| `speedbench load` total `C=1 / C=16` | **32.7 / 72.6 tok/s** (`v1.5.1`: `32.2 / 67.7`) | **40.9 / 83.0 tok/s** |
+| `speedbench load` first token `C=16`, median | **3.77 s** (`v1.5.1`: `11.1 s`) | **3.51 s** |
 | One-stream step at `2.3K` / `6.5K` / `128K` context | **78.2 / 80.1 / 86.8 ms** | not run |
-| Cold prefill at `32K` | **917.2 tok/s** | not run |
+| Cold prefill at `32K` | **917.2 tok/s** | **936.2 / 937.0 tok/s** (`v1.5.1`: `921.1`) |
 | RealMark lane 1 (`16` agentic tasks) | **`948.2`, `34.3 tok/s`, `487.3 s`, `16/16`** | **`972.9`, `41.1 tok/s`, `472.2 s`, `16/16`, `100%` match** |
 | Copy task, one stream | **105.2 / 105.8 tok/s** | not run |
 | Quality guard | **30/30** | **30/30** |
@@ -35,6 +35,7 @@ release.
   the guard, then RealMark) and a second default-mode `quick` with the guard. Two boots of the `v1.5.1` build in the
   same pass, with the same harness and the same GPU clock cap, gave the `v1.5.1` step times, load figures and
   same-boot repeat.
+- **Additional `--turbo` runs.** Load, steady-state and cold-prefill numbers were measured in a separate boot of the released build on `2026-12-11` using the same cluster and harness.
 - **Archived `quick` file.** The JSON of the release boot's `quick` run with the guard (`35.14 / 35.82 tok/s`) was
   not kept. [`kimi_fast_v152_quick.json`](../results/kimi_fast_v152_quick.json) is the second default-mode boot of the
   same binaries: `35.01 / 35.76 tok/s`, guard `30/30`, outputs identical to the release boot. The per-category table
