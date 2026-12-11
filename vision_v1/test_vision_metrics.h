@@ -70,8 +70,20 @@ inline Metrics compare_rows(const std::vector<float>& got, const std::vector<flo
     return m;
 }
 
-inline bool passes_bf16(const Metrics& m) {
-    return m.all_finite && m.rel_l2 <= 5e-2 && m.min_cos >= 0.98 && m.med_cos >= 0.999;
+struct Bf16Limits {
+    double rel_l2 = 0.05;
+    double min_cos = 0.98;
+    std::size_t max_rows_below_098 = 0;
+};
+
+inline std::size_t rows_below_098(const Metrics& m) {
+    return std::count_if(m.rows.begin(), m.rows.end(),
+                         [](const RowMetrics& r) { return r.cosine < 0.98; });
+}
+
+inline bool passes_bf16(const Metrics& m, const Bf16Limits& limits = {}) {
+    return m.all_finite && m.rel_l2 <= limits.rel_l2 && m.min_cos >= limits.min_cos &&
+           m.med_cos >= 0.999 && rows_below_098(m) <= limits.max_rows_below_098;
 }
 
 }  // namespace vision_parity

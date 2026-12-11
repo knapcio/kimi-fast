@@ -38,5 +38,18 @@ int main() {
     flipped[0] = -small[0];
     const Metrics tail = compare_rows(flipped, small, 7, 2);
     CHECK(tail.rel_l2 < 5e-2 && tail.med_cos == 1 && tail.min_cos == -1 && !passes_bf16(tail));
+    // A small number of rotated unit vectors can meet the calibrated floor.
+    // Check the count independently of global L2, median and worst cosine.
+    std::vector<float> units(512, 0);
+    for (std::size_t i = 0; i < units.size(); i += 2) units[i] = 1;
+    auto rotated = units;
+    const Bf16Limits limits{0.055, 0.97, 2};
+    for (int i = 0; i < 3; ++i) {
+        rotated[2*i] = 0.975f;
+        rotated[2*i+1] = std::sqrt(1.0f - 0.975f*0.975f);
+        auto sample = compare_rows(rotated, units, 256, 2);
+        CHECK(!passes_bf16(sample) && passes_bf16(sample, limits) == (i < 2));
+    }
+    CHECK(!passes_bf16(tail, limits) && !passes_bf16(invalid, limits));
     std::puts("PASS: test_vision_metrics_host");
 }

@@ -12,7 +12,7 @@ CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -fPIC -I. -I../include -I../pack_v6 $(
 HOST_CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -DKIMI_VISION_HOST_ONLY -I. -I../spec_boost_v7/host_stubs -I../include -I../pack_v6 $(EXTRA_CXXFLAGS)
 LDFLAGS   := -L$(CUDA_LIB) -lcudart -lcublas
 
-.PHONY: all lib test_host clean
+.PHONY: all lib test_host test_fixtures clean
 
 all: lib test_vision_parity
 
@@ -29,6 +29,16 @@ lib: libkimi_vision.a
 
 test_vision_parity: test_vision_parity.cu libkimi_vision.a kimi_vision.h vision_clip_forward.cuh test_vision_metrics.h
 	$(NVCC) $(NVCCFLAGS) test_vision_parity.cu libkimi_vision.a $(LDFLAGS) -o $@
+
+# Directory containing vision.kimi and the ref/ fixture binaries.
+VISION_FIXTURES ?= .
+fixture_case = $(1):ref/$(1)_patches.bin:ref/$(1)_ref_fp32.bin:ref/$(1)_ref_bf16.bin:$(2)
+test_fixtures: test_vision_parity
+	cd "$(VISION_FIXTURES)" && "$(abspath test_vision_parity)" --self-test --pack vision.kimi --vt-eps 1.192092896e-07 \
+	    --case $(call fixture_case,colors_rgb_900x300,22:66) \
+	    --case $(call fixture_case,alpha_text_800x300,22:58) \
+	    --case $(call fixture_case,grid3x3_840x840,60:60) \
+	    --clip-case $(call fixture_case,clip4_16x24,4:16:24)
 
 test_vision_pack_host: test_vision_pack_host.cpp vision_loader.cpp kimi_vision.h ../pack_v6/kimi_pack_v6.h
 	$(CXX) $(HOST_CXXFLAGS) test_vision_pack_host.cpp vision_loader.cpp -o $@
