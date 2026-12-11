@@ -592,6 +592,8 @@ struct BatchExecArena {
     __nv_bfloat16* mirror_hi = nullptr;       // Tier 1 (>16K..32K): borrowed pf_v7_ws.dev_arena or lazy cudaMalloc
     bool           mirror_hi_owned = false;   // true iff mirror_hi was lazily cudaMalloc'd
     uint32_t       mirror_cap = mla_mirror::base_capacity;
+    // A cached address in the prefill arena costs no storage once mirror points back to tier 0.
+    bool needs_mirror_hi_release() const { return mirror != mirror_lo || mirror_hi_owned; }
     uint64_t       mirror_layer_elems() const { return mla_mirror::layer_elems_for(mirror_cap); }
 #else
     static constexpr uint32_t mirror_cap = mla_mirror::capacity;

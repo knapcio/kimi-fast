@@ -5,7 +5,8 @@ namespace mirror_test {
 namespace mirror = kimi::mla_mirror;
 constexpr uint32_t ranks = 6, layers = 2, keep = KIMI_IDX_KEEP, max_rows = kimi::BatchExecArena::MAX_B;
 constexpr uint32_t page = SCHED_PAGE_TOKENS, width = 576, heads = 16, latent = 512;
-constexpr uint32_t table_pages = mirror::capacity / page + 1u;
+constexpr uint32_t long_context = 65536u;
+constexpr uint32_t table_pages = std::max(mirror::capacity, long_context) / page + 1u;
 constexpr uint64_t stride = uint64_t(layers) * page * width;
 constexpr uint32_t tree_path[] = {7, 1, 3};
 
@@ -68,6 +69,9 @@ struct Rank {
     cudaGraphExec_t serving[2]{}, attention[2]{};
     bool observed_mirror{};
     uint8_t* weights{};
+#if KIMI_MLA_MIRROR_COMPACT
+    __nv_bfloat16* idle_prefill{};
+#endif
 
     void init_model() {
         // Both dense MLA blocks share read-only zero projection weights. The largest matrix is the dense FFN.
@@ -248,6 +252,13 @@ struct Rank {
 
     void pass(uint32_t n, bool candidate, uint32_t m) {
         const bool direct = candidate && mirror::in_window(n);
+#if KIMI_MLA_MIRROR_COMPACT
+        // SimMesh has no control sockets. Supply the result of a successful tier-1 borrow.
+        if (direct && n > mirror::base_capacity && !idle_prefill) {
+            checked(cudaMalloc(&idle_prefill, mirror::full_bytes(layers)));
+            engine.batch_arena.mirror_hi = idle_prefill;
+        }
+#endif
         KimiStepState state{};
         state.kv_len = n;
         state.active_rows = m;
@@ -278,6 +289,19 @@ struct Rank {
             CtxV6BatchGatheredSeqDesc desc{};
             auto& ba = engine.batch_arena;
             download(&desc, ba.d_batch_gath_descs + l * SCHED_MAX_SEQS, sizeof(desc));
+#if KIMI_REMOTE_KV_CACHE
+            if (candidate && n > mirror::capacity) {
+                constexpr uint32_t cache_rows = layers * 6144u;
+                require(ba.rkv.layers == layers && ba.rkv.rows_total == kimi::rkv::kUniqueRows + cache_rows &&
+                        desc.committed_kv_len == ba.rkv.rows_total, "fallback lost addressable delta-cache rows");
+                if (m == 4u) {
+                    // This fixture's four overlapping selections fit in the pool.
+                    kimi::rkv::LayerHdr hdr{};
+                    download(&hdr, ba.rkv.hdr + l, sizeof(hdr));
+                    require(hdr.n > 0u && hdr.epoch == engine.c1_pass_state.epoch, "fallback skipped delta plan");
+                }
+            }
+#endif
             require(desc.d_kv_base == (direct ? ba.mirror + l * ba.mirror_layer_elems() : ba.gathered_kv) &&
                     desc.d_topk_slots == (direct ? ba.dsa_glb_slots : ba.uu_remap_slots) &&
                     desc.d_topk_counts == (direct ? ba.dsa_glb_counts : ba.uu_row_out_cnts) &&
@@ -287,6 +311,14 @@ struct Rank {
         for (const auto& entry : engine.batch_graphs) {
             if (entry.last_use != engine.batch_graph_tick) continue;
             require(bool(entry.key.flags_bits & (1u << 13u)) == direct, "C1 cache selected wrong descriptor graph");
+            if (candidate && n > mirror::capacity) {
+                require(!(entry.key.flags_bits & (1u << 14u)) &&
+                        bool(entry.key.flags_bits & (1u << 12u)) == kimi::rkv::kEnabled,
+                        "out-of-window graph selected wrong gather");
+#if KIMI_MLA_MIRROR_COMPACT
+                require(!engine.batch_arena.needs_mirror_hi_release(), "tier 1 still active after fallback");
+#endif
+            }
 #if !KIMI_MLA_LOCAL_MIRROR_CHECK && !KIMI_REMOTE_KV_CACHE_CHECK
             if (direct) require(entry.key.max_own_bkt == 0u, "mirror graph varies with gather bound");
 #endif
@@ -400,7 +432,7 @@ struct Rank {
         CtxV6BatchGatheredSeqDesc desc{};
         auto& ba = engine.batch_arena;
         download(&desc, ba.d_batch_gath_descs + layer * SCHED_MAX_SEQS, sizeof(desc));
-        if (desc.d_kv_base == ba.mirror + layer * mirror::layer_elems) return true;
+        if (desc.d_kv_base == ba.mirror + layer * ba.mirror_layer_elems()) return true;
         require(desc.d_kv_base == ba.gathered_kv, "unexpected attention source");
         return false;
     }
@@ -478,6 +510,9 @@ struct Rank {
     }
 
     ~Rank() {
+#if KIMI_MLA_MIRROR_COMPACT
+        if (idle_prefill) cudaFree(idle_prefill);
+#endif
         cudaFree(weights);
         cudaFree(ref);
         cudaEventDestroy(begin);
@@ -509,6 +544,8 @@ void shape(Rank* gpu, CommV5SimMesh* mesh, uint32_t n, uint32_t m, uint32_t peak
         const bool candidate = mode != 0;
         if (narrow) pass_all(gpu, n, candidate, m);
         for (uint32_t r = 0; r < ranks; ++r) {
+            if (candidate && narrow && n > mirror::capacity)
+                require(gpu[r].serving[1] == gpu[r].serving[0], "fallback did not reuse the gathered C1 graph");
             if (!narrow) gpu[r].metadata(n, m);
             if (!candidate || !narrow) gpu[r].record(n, m, upper, candidate);
         }
@@ -614,7 +651,7 @@ void check_append(Rank* gpu, uint32_t start, uint32_t count, bool wide, int corr
                 const uint32_t src = wide ? i : tree_path[i];
                 const auto* stage = wide ? ba.stage_mla + l * max_rows * width : gpu[r].engine.ctx_pools[l].d_stage_mla;
                 download(staged, stage + src * width, sizeof(staged));
-                download(mirrored, ba.mirror + l * mirror::layer_elems + pos * width, sizeof(mirrored));
+                download(mirrored, ba.mirror + l * ba.mirror_layer_elems() + pos * width, sizeof(mirrored));
                 for (uint32_t j = 0; j < width; ++j) {
                     const bool fault = int(r) == corrupt_rank && l == 1 && i + 1 == count && j == 0;
                     require((canonical[j] != staged[j]) == fault && (canonical[j] != mirrored[j]) == fault,
@@ -650,7 +687,8 @@ void append(Rank* gpu, uint32_t n, uint32_t count, uint32_t seed) {
         check_selection(gpu, n, true, fault);
 #endif
         flip(altered);
-        flip(gpu[fault].engine.batch_arena.mirror + mirror::layer_elems + (n - 1) * width);
+        auto& ba = gpu[fault].engine.batch_arena;
+        flip(ba.mirror + ba.mirror_layer_elems() + (n - 1) * width);
         check_append(gpu, start, count, wide, -1);
         std::puts("[mla-mirror-test] one-bit nonowner staging fault detected");
     }
@@ -664,6 +702,7 @@ int test() {
     const uint32_t first = mirror::first_length, cap = mirror::capacity;
     struct Case { uint32_t n, append_rows; bool replicas, sweep; bool cross_upper = false; };
     std::vector<Case> cases{{first - 1, 0, true, false}, {first, 0, true, false}, {first, 0, true, true}};
+    if (long_context > cap) cases.insert(cases.begin(), {long_context, 0, false, false});
     if (first < cap) cases.push_back({first + 1, 0, false, false});
     for (uint32_t n : {2304u, 6500u, 32000u, 32769u, 64000u})
         if (first + 1u < n && n < cap - 1u) cases.push_back({n, 0, false, false});

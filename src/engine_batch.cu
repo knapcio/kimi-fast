@@ -3374,7 +3374,7 @@ KimiFastStatus KimiEngine::acquire_mirror_tier(uint32_t rows) {
     if (!mla_mirror::in_window(rows)) return KIMI_FAST_ERR_CUDA;
     if (rows <= mla_mirror::base_capacity) {
         if (!ba.mirror_lo) return KIMI_FAST_ERR_CUDA;
-        if (ba.mirror != ba.mirror_lo || (ba.mirror_hi && ba.mirror_hi_owned)) {
+        if (ba.needs_mirror_hi_release()) {
             release_mirror_hi();
             ba.mirror     = ba.mirror_lo;
             ba.mirror_cap = mla_mirror::base_capacity;
@@ -3719,7 +3719,7 @@ struct C1ShardedPass {
     const uint8_t* s_fc_sl = opt_tap_ov ? e.dspark.fc_s_rows(fc_off) : nullptr;
     uint32_t dsa_send_k{};
 #if KIMI_REMOTE_KV_CACHE
-    const bool rkv_on = (ba.rkv.layers >= n_mla_total && n_mla_total > 0u);  // this arena holds the KV cache pool
+    bool rkv_on = false;
 #endif
 
 #if KIMI_MLA_LOCAL_MIRROR
@@ -3880,6 +3880,8 @@ struct C1ShardedPass {
         meta.max_b_stride   = BatchExecArena::MAX_B;
         meta.uu_unique_cap  = CTX_V6_MAX_TREE_M * KIMI_IDX_KEEP;
 #if KIMI_REMOTE_KV_CACHE
+        // prepare() can be the call that allocated and bound the pool.
+        rkv_on = n_mla_total > 0u && ba.rkv.layers >= n_mla_total;
         if (rkv_on) {
             meta.uu_unique_cap = ba.rkv.rows_total;  // the remap may point into the pool rows
             meta.c1_kv_epoch   = e.c1_pass_state.pass_epoch(sid);
@@ -4715,7 +4717,7 @@ KimiFastStatus run_dynamic_ctx_v6_sharded_pass_ex(
     if (!pass.mirror_on) {
         eng->batch_arena.mirror_len = 0u;
 #if KIMI_MLA_MIRROR_COMPACT
-        eng->release_mirror_hi();
+        if (eng->batch_arena.needs_mirror_hi_release()) eng->release_mirror_hi();
 #endif
     }
 #endif
@@ -5900,7 +5902,7 @@ struct BatchStep {
         }
 #endif
 #endif
-        KimiEngine::BatchDecodeGraphEntry* launch_match = nullptr;
+        cudaGraphExec_t replay_exec = nullptr;
         KimiEngine::BatchDecodeGraphEntry  cold_entry{};
         bool has_cold_entry = false;
         bool log_cap = false;
@@ -5961,9 +5963,14 @@ struct BatchStep {
             }
 #endif
             for (auto& e : engine.batch_graphs) {
-                if (e.key == key) { launch_match = &e; break; }
+                if (e.key == key) {
+                    // Releasing an owned tier below can erase earlier entries in this vector.
+                    replay_exec = e.exec;
+                    e.last_use = ++engine.batch_graph_tick;
+                    break;
+                }
             }
-            if (prep_rc == KIMI_BATCH_OK && !launch_match) {
+            if (prep_rc == KIMI_BATCH_OK && !replay_exec) {
                 cold_entry.key = key;
                 cold_entry.last_use = ++engine.batch_graph_tick;
                 reserve_batch_graphs(engine);
@@ -5997,7 +6004,7 @@ struct BatchStep {
 
         // Agree on BatchPlanDigest + ALL prep/alloc/graph readiness on deterministic sync steps;
         // on steady-decode fast path (0 TCP hops), fail closed via comm error injection on local fault!
-        det_plan_sync = det_plan_sync || dsa_need_realloc || (graph_eligible && !launch_match);
+        det_plan_sync = det_plan_sync || dsa_need_realloc || (graph_eligible && !replay_exec);
         if (engine.has_ctrl && det_plan_sync) {
             int32_t drc = run_plan_digest(prep_rc);
             if (drc != KIMI_BATCH_OK || prep_rc != KIMI_BATCH_OK) {
@@ -6041,16 +6048,14 @@ struct BatchStep {
         }
 #if KIMI_MLA_MIRROR_COMPACT
         else if ((copy_sid != SCHED_INVALID_SEQ || !engine.c1_pass_state.open) &&
-                 ba.mirror_hi && ba.mirror_hi_owned) {
+                 ba.needs_mirror_hi_release()) {
             ba.mirror_len = 0u;
             engine.release_mirror_hi();
         }
 #endif
 #endif
         if (graph_eligible) {
-            if (launch_match) {
-                launch_match->last_use = ++engine.batch_graph_tick;
-            } else {
+            if (!replay_exec) {
                 if (kRawGraphCacheLegacy != 0) evict_batch_graphs_for_capture(engine, false, KIMI_BATCH_GRAPH_CACHE_CAP);
                 engine.batch_graphs.push_back(cold_entry);
                 engine.batch_graph_stats.captures++;
@@ -6064,10 +6069,10 @@ struct BatchStep {
                 if (!record_batched_step_body(true, max_eff_bkt, max_blks_bkt, max_own_bkt, true, prof))
                     return fail_fast_closed(KIMI_BATCH_ERR_CUDA, "profiled_batch_body");
             } else {
-                const auto exec = launch_match ? launch_match->exec : engine.batch_graphs.back().exec;
+                const auto exec = replay_exec ? replay_exec : engine.batch_graphs.back().exec;
                 if (cudaGraphLaunch(exec, st) != cudaSuccess) return fail_fast_closed(KIMI_BATCH_ERR_CUDA);
-                graph_mode = launch_match ? 'r' : 'c';
-                if (launch_match) ++engine.batch_graph_stats.replays;
+                graph_mode = replay_exec ? 'r' : 'c';
+                if (replay_exec) ++engine.batch_graph_stats.replays;
             }
         } else {
             if (!record_batched_step_body(false, max_eff_keys, max_blks_bkt, max_own_bkt, all_sample_greedy, prof)) {

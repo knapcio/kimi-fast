@@ -756,6 +756,31 @@ void test_mirror_startup() {
     }
 }
 
+void test_above_mirror_capacity() {
+    namespace mirror = kimi::mla_mirror;
+    constexpr uint32_t layers = 24u, rows = 6144u;
+    const uint32_t context = std::max(65536u, mirror::capacity + 1u);
+    CHECK(!mirror::in_window(context), "long context selected the mirror");
+    struct alignas(256) Block { unsigned char data[256]; };
+    std::vector<Block> state(ArenaView::state_bytes(layers) / sizeof(Block));
+    ArenaView cache;
+    cache.bind(state.data(), layers);
+    CHECK(cache.rows_total == kUniqueRows + layers * rows &&
+          cache.pool_bytes(layers) == (162ull << 20), "long-context row-cache capacity");
+
+    std::vector<uint64_t> keys;
+    for (uint32_t pos = context - rows; pos < context; ++pos)
+        keys.push_back(make_key(pos / kPageToks, pos / kPageToks, pos % kPageToks));
+    Union u(std::move(keys));
+    const uint32_t epoch = 1u;
+    auto plan = cache.plan_args(layers - 1u, u.keys.data(), u.meta, u.offs, u.cnts, &epoch, nullptr, kWorld);
+    emulate_plan<EnginePlan>(plan);
+    CHECK(!cache.miss_meta[kMetaIdentity] && cache.miss_meta[kMetaRows] == rows &&
+          cache.row_of_u[rows - 1u] == cache.rows_total - 1u, "last cache slot unreachable");
+    emulate_plan<EnginePlan>(plan);
+    CHECK(cache.miss_meta[kMetaRows] == 0u, "repeated full layer must hit all 6144 rows");
+}
+
 void test_mirror_plan() {
     namespace mirror = kimi::mla_mirror;
     const uint32_t first = mirror::first_length, cap = mirror::capacity;
@@ -841,6 +866,7 @@ int main() {
 #endif
     test_mirror_startup();
     test_mirror_plan();
+    test_above_mirror_capacity();
     std::printf("[TEST] ticket rules\n");
     test_ticket();
     test_partial_pass_failure();
