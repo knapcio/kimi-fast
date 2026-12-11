@@ -1109,6 +1109,10 @@ async fn usage_reply(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    parse_usage_reply(&body, stream)
+}
+
+fn parse_usage_reply(body: &str, stream: bool) -> UsageReply {
     let frames: Vec<Value> = if stream {
         let mut frames: Vec<_> = body
             .lines()
@@ -1120,7 +1124,7 @@ async fn usage_reply(
             .map(|s| serde_json::from_str(s).unwrap())
             .collect()
     } else {
-        vec![serde_json::from_str(&body).unwrap()]
+        vec![serde_json::from_str(body).unwrap()]
     };
     let mut reply = UsageReply::default();
     let usage = &frames.last().unwrap()["usage"];
@@ -1164,12 +1168,15 @@ async fn thinking_disabled_replays_captured_preamble_in_json_and_sse() {
     std::fs::create_dir_all(&tmp).unwrap();
     let path = compile_mock_batch_lib(&tmp, &ids, 3);
     let state = usage_test_state(KimiFastLib::load(Some(&path)).unwrap(), &tmp, tokenizer);
-    for stream in [false, true] {
-        let reply = usage_reply(&state, ids.len(), stream, None).await;
-        assert_eq!(reply.reasoning, reasoning);
-        assert_eq!(reply.content, answer);
-        assert_eq!(reply.entries.len(), answer.chars().count());
-    }
+    let json = usage_reply(&state, ids.len(), false, None).await;
+    assert_eq!(json.reasoning, reasoning);
+    assert_eq!(json.content, answer);
+    assert_eq!(json.entries.len(), answer.chars().count());
+
+    let sse = usage_reply(&state, ids.len(), true, None).await;
+    assert!(sse.reasoning.is_empty());
+    assert_eq!(sse.content, format!("{reasoning}{answer}"));
+    assert_eq!(sse.entries.len(), sse.content.chars().count());
     drop(state);
     std::fs::remove_dir_all(tmp).unwrap();
 }
@@ -2309,7 +2316,10 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
     for (enabled, single) in [(false, false), (true, false), (true, true)] {
         let dir = tmp.join(format!("{enabled}-{single}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = compile_batch_mode(&dir, &[13, 14], 1, enabled, single);
+        // plan, close-think/open-response, Hello; the single-image mock supports prefill only.
+        let tokens = [10, 1, 11, 2, 0, 12, 2, 13];
+        let cap = if single { 1 } else { tokens.len() };
+        let path = compile_batch_mode(&dir, &tokens, 1, enabled, single);
         let state = usage_test_state(
             KimiFastLib::load(Some(&path)).unwrap(),
             &dir,
@@ -2324,7 +2334,11 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
             accepts_images.then_some(true)
         );
         for stream in [false, true] {
-            let req = json!({"messages":[{"role":"user","content":images}], "stream":stream,"max_tokens":1});
+            let req = json!({
+                "messages": [{"role":"user","content":images}], "enable_thinking": false,
+                "stream": stream, "stream_options": {"include_usage": true},
+                "temperature": 0, "max_tokens": cap
+            });
             let (status, body) = read_body(
                 dispatch(
                     Method::POST,
@@ -2337,7 +2351,13 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
             .await;
             if accepts_images {
                 assert_eq!(status, StatusCode::OK, "{body}");
-                assert!(!body.contains("error"), "{body}");
+                let reply = parse_usage_reply(&body, stream);
+                let expected = match (single, stream) {
+                    (true, _) => ("", "plan"),
+                    (false, true) => ("", "planHello"),
+                    (false, false) => ("plan", "Hello"),
+                };
+                assert_eq!((reply.reasoning.as_str(), reply.content.as_str()), expected);
             } else {
                 assert_eq!(status, StatusCode::BAD_REQUEST);
                 assert!(body.contains("text-only"));

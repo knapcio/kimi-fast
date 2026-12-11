@@ -2004,14 +2004,14 @@ struct ChatOutputPipeline<'a> {
 impl<'a> ChatOutputPipeline<'a> {
     fn new(
         tok: &'a KimiTokenizer,
-        starts_thinking: bool,
+        parser: ResponseParser,
         stops: Vec<String>,
         collect_lps: bool,
     ) -> Self {
         Self {
             tok,
             decoder: StreamDecoder::new(tok, true),
-            parser: ResponseParser::with_stops(starts_thinking, &stops),
+            parser,
             stop_filter: StopFilter::new(stops),
             events: Vec::new(),
             legacy_events: Vec::new(),
@@ -2339,8 +2339,12 @@ fn run_chat_stream(
         return;
     }
 
-    let mut pipeline =
-        ChatOutputPipeline::new(&state.tokenizer, starts_thinking, stops, top_logprobs.is_some());
+    let mut pipeline = ChatOutputPipeline::new(
+        &state.tokenizer,
+        ResponseParser::new(starts_thinking),
+        stops,
+        top_logprobs.is_some(),
+    );
     let mut tool_calls = StreamToolCalls::default();
     let mut generated_local = 0usize;
     let mut sse_aborted = false;
@@ -2516,8 +2520,12 @@ async fn run_chat_stream_batched(
         }
     };
 
-    let mut pipeline =
-        ChatOutputPipeline::new(&state.tokenizer, starts_thinking, stops, top_logprobs.is_some());
+    let mut pipeline = ChatOutputPipeline::new(
+        &state.tokenizer,
+        ResponseParser::new(starts_thinking),
+        stops,
+        top_logprobs.is_some(),
+    );
     let mut tool_calls = StreamToolCalls::default();
     let mut cached_tokens = 0usize;
     let mut final_res: Result<(usize, bool, SpecStats), String> = Err(
@@ -2726,7 +2734,7 @@ async fn collect_batch_chat_events(
 ) -> Result<ChatResult, String> {
     let mut pipeline = ChatOutputPipeline::new(
         tokenizer,
-        starts_thinking,
+        ResponseParser::buffered(starts_thinking, stops),
         stops.to_vec(),
         collect_logprobs,
     );
@@ -2836,7 +2844,7 @@ fn run_chat_sync(
     log.single_stream_admitted();
     let mut pipeline = ChatOutputPipeline::new(
         &state.tokenizer,
-        starts_thinking,
+        ResponseParser::buffered(starts_thinking, stops),
         stops.to_vec(),
         top_logprobs.is_some(),
     );
@@ -3567,7 +3575,7 @@ mod tests {
         let tok = KimiTokenizer::from_bytes(&serde_json::to_vec(&bl_json).unwrap()).unwrap();
         // Sequence: reasoning ("plan") -> markup -> visible ("caf", C3, A9) -> held stop prefix ("ST", "OP") -> never emitted.
         let toks = [10u32, 1, 11, 2, 0, 12, 2, 13, 14, 15, 18, 19, 13];
-        let mut pipe = ChatOutputPipeline::new(&tok, true, vec!["STOP".into()], true);
+        let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(true), vec!["STOP".into()], true);
         let mut evs = Vec::new();
         for (i, &t) in toks.iter().enumerate() {
             let lp = TokenLogprob {
@@ -3641,10 +3649,25 @@ mod tests {
     }
 
     #[test]
+    fn disabled_thinking_emits_an_sse_content_delta_on_the_first_plain_token() {
+        let tok = pipeline_tokenizer();
+        for collect_lps in [false, true] {
+            let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(false), vec![], collect_lps);
+            let mut events = Vec::new();
+            assert!(pipe.push_token(10, Some(&logprob_for(0, 10)), &mut events));
+            assert_eq!(events.len(), 1);
+            let chunk = tracked_event_to_sse_chunk(
+                events.pop().unwrap(), "id", 0, "kimi", &mut StreamToolCalls::default(),
+            ).unwrap();
+            assert_eq!(chunk["choices"][0]["delta"], json!({ "content": "plan" }));
+        }
+    }
+
+    #[test]
     fn held_stop_prefix_does_not_join_content_across_a_tool_call_or_reasoning() {
         let tok = pipeline_tokenizer();
         for lps in [false, true] {
-            let mut pipe = ChatOutputPipeline::new(&tok, true, vec!["STOP".into()], lps);
+            let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(true), vec!["STOP".into()], lps);
             let mut evs = Vec::new();
             for (i, &t) in CONTENT_TOOL_CONTENT.iter().enumerate() {
                 assert!(pipe.push_token(t, Some(&logprob_for(i, t)), &mut evs), "lps={lps}");
@@ -3682,7 +3705,7 @@ mod tests {
 
         // The same holds across a reasoning span, and a stop inside one channel still matches.
         let toks = [13u32, 18, 0, 11, 2, 10, 1, 11, 2, 0, 12, 2, 19, 13];
-        let mut pipe = ChatOutputPipeline::new(&tok, false, vec!["STOP".into()], false);
+        let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(false), vec!["STOP".into()], false);
         let mut evs = Vec::new();
         for &t in &toks {
             pipe.push_token(t, None, &mut evs);
@@ -3692,7 +3715,7 @@ mod tests {
             (String::new(), String::new(), ToolCallAccumulator::default(), None);
         absorb_tracked_events(&mut evs, &mut r, &mut c, &mut calls, &mut none);
         assert_eq!((r.as_str(), c.as_str(), pipe.stop_matched()), ("plan", "cafSTOPcaf", false));
-        let mut pipe = ChatOutputPipeline::new(&tok, false, vec!["STOP".into()], false);
+        let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(false), vec!["STOP".into()], false);
         let mut evs = Vec::new();
         for &t in &[13u32, 18, 19, 13] {
             if !pipe.push_token(t, None, &mut evs) {
@@ -3708,7 +3731,7 @@ mod tests {
         let reasoning_tokens = 5000usize;
         let mut toks: Vec<u32> = vec![10; reasoning_tokens];
         toks.extend_from_slice(&CONTENT_TOOL_CONTENT[1..]);
-        let mut pipe = ChatOutputPipeline::new(&tok, true, Vec::new(), true);
+        let mut pipe = ChatOutputPipeline::new(&tok, ResponseParser::new(true), Vec::new(), true);
         let mut evs = Vec::new();
         let mut max_pending = 0usize;
         for (i, &t) in toks.iter().enumerate() {
