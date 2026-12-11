@@ -3743,6 +3743,9 @@ struct C1ShardedPass {
                 {L.w_b,                            L.s_b,                            e.b_out,                   16u},
             };
             launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, segs, 6u, KIMI_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            e.check_attn_projection(e.norm_fp8, e.norm_sc, segs, 6u, e.d_state, M, st);
+#endif
             launch_act_quant_bf16_to_mxfp8(e.fa_out, e.fa_fp8, e.fa_sc, M, 128u, e.d_state, st);
             Fp8Seg fb_seg = {L.w_fb, L.s_fb, e.fb_out, 2048u};
             launch_mxfp8_gemv_multi(e.fa_fp8, e.fa_sc, &fb_seg, 1u, 128u, e.d_state, M, nullptr, st, e.weights_v7_repacked);
@@ -3770,6 +3773,9 @@ struct C1ShardedPass {
             if (!e.mla_input(e.norm_fp8, e.norm_sc, mla_in, n_in, e.d_state, M, st, in_graph)) return KIMI_FAST_ERR_CUDA;
 #else
             launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, mla_in, n_in, KIMI_HIDDEN, e.d_state, M, nullptr, st, e.weights_v7_repacked);
+#endif
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            e.check_attn_projection(e.norm_fp8, e.norm_sc, mla_in, n_in, e.d_state, M, st);
 #endif
             launch_rms_norm_quant(e.mla_qa_out, L.q_norm, nullptr, e.mla_qr_fp8, e.mla_qr_sc, 1536u, e.d_state, M, st);
             Fp8Seg q_segs[2] = {
@@ -3984,7 +3990,11 @@ struct C1ShardedPass {
             const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
             const void* pf_next_attn   = nullptr;
             uint32_t    pf_next_attn_b = 0u;
+#if KIMI_L2_PF_WIDE
+            e.next_decode_window(l, with_head, M, pf_next_attn, pf_next_attn_b);
+#else
             e.next_attn_prefetch(l, with_head, pf_cap, pf_next_attn, pf_next_attn_b);
+#endif
 
             AttnResPtrs ap_attn{};
             ap_attn.num_cands = bank_cnt + 1u;
@@ -6453,6 +6463,15 @@ struct BatchStep::Recorder {
     ProfileStages stages{timing, st};
     uint32_t kda_idx = 0u, mla_idx = 0u, bank_cnt = 0u;
 
+#if KIMI_L2_PF_WIDE
+    const decode_l2::Windows* lookahead = nullptr;
+
+    // Only the final piece of a split reduction precedes up_proj.
+    decode_l2::Range ms_piece(uint32_t end) const {
+        return lookahead && end == B_grid ? lookahead->ms : decode_l2::Range{};
+    }
+#endif
+
     bool fail_body(const char* where, uint32_t layer, int32_t code) {
         if ((!in_graph || timing) && engine.has_ctrl && engine.comm) {
             kimi_comm_v5_inject_error(engine.comm, COMM_V5_ERR_STOPPED);
@@ -6479,6 +6498,9 @@ struct BatchStep::Recorder {
     void routed_ms_fused(const __nv_bfloat16* norm_w, const float* partials, const uint32_t* ids,
                          const uint32_t* postwht_mask, uint32_t off, uint32_t m, const uint32_t* d_act,
                          const void* pf, uint32_t pf_b) {
+#if KIMI_L2_PF_WIDE
+        if (lookahead) ms_piece(off + m).assign(pf, pf_b);
+#endif
         uint8_t* q  = ba.routed_fp8 + off * KIMI_ROUTED_HIDDEN;
         uint8_t* sc = ba.routed_sc + off * (KIMI_ROUTED_HIDDEN / 32u);
         if (engine.cms_bf16) {
@@ -6505,6 +6527,9 @@ struct BatchStep::Recorder {
             if (!launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, segs, 6u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked)) {
                 return fail_body("kda_in_gemv", l, int32_t(KIMI_BATCH_ERR_CUDA));
             }
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            engine.check_attn_projection(ba.norm_fp8, ba.norm_sc, segs, 6u, d_bs, B_grid, st);
+#endif
         } else {
             if (!run_fp8(ba.norm_fp8, ba.norm_sc, L.w_qkvg,                     L.s_qkvg,                     ba.q_raw, 2048u, KIMI_HIDDEN) ||
                 !run_fp8(ba.norm_fp8, ba.norm_sc, L.w_qkvg + 2048ull * 7168ull, L.s_qkvg + 2048ull * 224ull,  ba.k_raw, 2048u, KIMI_HIDDEN) ||
@@ -6565,6 +6590,9 @@ struct BatchStep::Recorder {
             if (!projected) {
                 return fail_body("mla_in_gemv", l, int32_t(KIMI_BATCH_ERR_CUDA));
             }
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            engine.check_attn_projection(ba.norm_fp8, ba.norm_sc, m_in, L.w_idx_wk ? 4u : 3u, d_bs, B_grid, st);
+#endif
             if (layer_has_dsa) {
                 Fp8Seg wseg = {L.w_idx_w, L.s_idx_w, ba.dsa_w, 32u};
                 if (!launch_mxfp8_gemv_multi(ba.norm_fp8, ba.norm_sc, &wseg, 1u, KIMI_HIDDEN, d_bs, B_grid, nullptr, st, engine.weights_v7_repacked)) {
@@ -6885,7 +6913,12 @@ struct BatchStep::Recorder {
         stages.cut(ProfileAcc::B_DENSE_FFN);
         const LoadedLayer* next = l + 1u < engine.num_layers ? &engine.layers[l + 1u] : nullptr;
         reduce_residual(prefix_ptr, next ? (next->is_mla ? next->w_qa : next->w_qkvg) : nullptr,
-                        DECODE_L2_PREFETCH_BYTES, COMM_V5_SLOT_MOE_SHARED_AR, ProfileAcc::B_COMM_MS);
+#if KIMI_L2_PF_WIDE
+                        next ? (next->is_mla ? 1536u : 8192u) * KIMI_HIDDEN : 0u,
+#else
+                        DECODE_L2_PREFETCH_BYTES,
+#endif
+                        COMM_V5_SLOT_MOE_SHARED_AR, ProfileAcc::B_COMM_MS);
         return true;
     }
 
@@ -6987,7 +7020,12 @@ struct BatchStep::Recorder {
             DownInputs d{ba.wide_btab, blobs, ba.wide_groups, ba.wide_num_groups, max_g,
                          ba.wide_partials, ba.readback->router_ids, moe_wht, L.moe_layout};
             const bool ok = engine.pipeline.down(d, engine.comm_mem, nullptr, B_grid, L.routed_norm, ba.routed_fp8,
-                                                 ba.routed_sc, nullptr, nullptr, true, nullptr, 0u, st) ||
+                                                 ba.routed_sc, nullptr, nullptr, true,
+#if KIMI_L2_PF_WIDE
+                                                 ms_piece(B_grid).ptr, ms_piece(B_grid).bytes, st) ||
+#else
+                                                 nullptr, 0u, st) ||
+#endif
                             engine.pipeline_failure(in_graph);
             stages.cut(ProfileAcc::B_DOWN_CMS);
             return ok;
@@ -7021,6 +7059,9 @@ struct BatchStep::Recorder {
 
     bool record_moe_experts(const LoadedLayer& L, uint32_t l, __nv_bfloat16* prefix_ptr) {
         const bool wide_decode_forms = step.use_decode_gemv || step.batch.tree_log_decode || (KIMI_WIDE_DECODE_FAST != 0);
+#if KIMI_L2_PF_WIDE
+        lookahead = wide_decode_forms && !step.n_pf ? engine.moe_lookahead(l, B_grid) : nullptr;
+#endif
         const bool shared_overlap = wide_decode_forms && engine.rdma_enabled && engine.tp6_sharded_moe_dense &&
             engine.cfg.world_size == 6u && engine.comm_mem.loopback_mode == 0u &&
             L.shared_gate_k2;
@@ -7105,6 +7146,10 @@ struct BatchStep::Recorder {
                                      ids, moe_wht, L.moe_layout};
                         const void* pf = L.w_up_proj;
                         uint32_t bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
+#if KIMI_L2_PF_WIDE
+                        if (lookahead) ms_piece(off + m).assign(pf, bytes);
+                        else
+#endif
                         turbo_l2_prefetch_target(pf, bytes);
                         // KIMI_C1_SHORT_UNFUSED: the short single-sequence step takes the pipeline's unfused form.
                         bool fused = true;
@@ -7154,10 +7199,22 @@ struct BatchStep::Recorder {
         const LoadedLayer* next = step.use_decode_gemv && l + 1u < engine.num_layers ? &engine.layers[l + 1u] : nullptr;
         const void* pf_next = next ? (next->is_mla ? next->w_qa : next->w_qkvg) : nullptr;
         uint32_t pf_next_bytes = pf_next ? DECODE_L2_PREFETCH_BYTES : 0u;
+#if KIMI_L2_PF_WIDE
+        if (lookahead) lookahead->up.assign(pf_next, pf_next_bytes);
+        else if (next) {
+            pf_next_bytes = std::min(pf_next_bytes, (next->is_mla ? 1536u : 8192u) * KIMI_HIDDEN);
+            turbo_l2_prefetch_target(pf_next, pf_next_bytes);
+        }
+#else
         turbo_l2_prefetch_target(pf_next, pf_next_bytes);
+#endif
         if (shared_overlap) {
             const void* pf_upw = L.w_up_proj;
             uint32_t pf_bytes = std::min(DECODE_L2_PREFETCH_BYTES, L.up_count * KIMI_ROUTED_HIDDEN);
+#if KIMI_L2_PF_WIDE
+            if (lookahead) lookahead->ms.assign(pf_upw, pf_bytes);
+            else
+#endif
             turbo_l2_prefetch_target(pf_upw, pf_bytes);
             if (fuse_routed && step.use_decode_gemv
 #if KIMI_MOE_DOWN_PIPELINED
@@ -7181,10 +7238,14 @@ struct BatchStep::Recorder {
                 stages.cut(ProfileAcc::B_COMM_MS);
             } else if (!fuse_routed) {
                 // Only without TP6 MoE blobs (the routed output is a memset 0): stays on the FP32 wire in every mode.
-                for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M)
+                for (uint32_t off = 0; off < B_grid; off += KIMI_MAX_DECODE_M) {
+#if KIMI_L2_PF_WIDE
+                    if (lookahead) ms_piece(std::min(off + KIMI_MAX_DECODE_M, B_grid)).assign(pf_upw, pf_bytes);
+#endif
                     kimi_comm_v5_ar_f32_plain_fused(&engine.comm_mem, ba.moe_f32 + off * KIMI_ROUTED_HIDDEN,
                         ba.ms_ar_f32 + off * KIMI_ROUTED_HIDDEN, std::min(B_grid - off, KIMI_MAX_DECODE_M) *
                         KIMI_ROUTED_HIDDEN, COMM_V5_SLOT_MOE_SHARED_AR, pf_upw, pf_bytes, st);
+                }
                 stages.cut(ProfileAcc::B_COMM_MS);
                 launch_routed_norm_quant(ba.ms_ar_f32, L.routed_norm, ba.routed_fp8, ba.routed_sc, d_bs, B_grid, st);
             }
@@ -7208,7 +7269,15 @@ struct BatchStep::Recorder {
         if (engine.rdma_enabled) {
             const void* pf_up = step.use_decode_gemv ? static_cast<const void*>(L.w_up_proj) : nullptr;
             uint32_t pf_up_b = pf_up ? 262144u : 0u;
+#if KIMI_L2_PF_WIDE
+            if (lookahead) lookahead->ms.assign(pf_up, pf_up_b);
+            else {
+                pf_up_b = std::min(pf_up_b, DECODE_L2_PREFETCH_BYTES);
+                turbo_l2_prefetch_target(pf_up, pf_up_b);
+            }
+#else
             turbo_l2_prefetch_target(pf_up, pf_up_b);
+#endif
             for (uint32_t r0 = 0u; r0 < B_grid; r0 += 16u) {
                 uint32_t rm = std::min<uint32_t>(16u, B_grid - r0);
                 bool last_sl = (r0 + rm >= B_grid);

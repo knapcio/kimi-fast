@@ -1,10 +1,17 @@
 // engine_decode.cu — Decode forward pass, CUDA graph capture, Gumbel/logprobs & dynamic ctx_v6 pass
 #include "engine_state.h"
 #include "short_routed.cuh"
+#if KIMI_L2_PF_WIDE
+#include "decode_l2_weights.cuh"
+#endif
 #include "../comm_v5/comm_decode_v5.cuh"
 
 #if KIMI_MOE_DOWN_PIPELINED
 #include "decode_pipeline.cuh"
+#endif
+
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+#include "decode_l2_check.cuh"
 #endif
 
 namespace kimi {
@@ -33,6 +40,22 @@ void launch_extract_gumbel_f64_ids(
     extract_gumbel_f64_ids_kernel<<<1, 16, 0, st>>>(pairs, out_ids, M);
 }
 
+
+#if KIMI_L2_PF_WIDE
+bool KimiEngine::init_attn_windows(decode_l2::Plan* device) {
+    decode_l2::Plan plans[l2_layouts][KIMI_NUM_LAYERS]{};
+    for (uint32_t layout = 0; layout < l2_layouts; ++layout) {
+        for (uint32_t l = 0; l < num_layers; ++l) {
+            auto& plan = plans[layout][l];
+            plan = decode_l2::attention_plan(layers[l], cfg.rank, layout != 0, weights_v7_repacked,
+                                             DECODE_L2_PREFETCH_BYTES);
+            attn_windows[layout][l] = plan.windows(device + layout * KIMI_NUM_LAYERS + l);
+        }
+    }
+    return cudaMemcpyAsync(device, plans, sizeof(plans), cudaMemcpyHostToDevice, stream_main) == cudaSuccess &&
+           cudaStreamSynchronize(stream_main) == cudaSuccess;
+}
+#endif
 
 void KimiEngine::next_attn_prefetch(uint32_t l, bool with_head, uint32_t pf_cap,
                                     const void*& p, uint32_t& bytes) const {
@@ -177,6 +200,10 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
     const void* pf_up    = static_cast<const void*>(L.w_up_proj);
     const uint32_t pf_up_raw_b = (L.up_count ? L.up_count : KIMI_HIDDEN) * KIMI_ROUTED_HIDDEN;
     uint32_t       pf_up_b     = (pf_up && pf_cap > 0u) ? std::min<uint32_t>(pf_cap, pf_up_raw_b) : 0u;
+#if KIMI_L2_PF_WIDE
+    if (const auto* windows = moe_lookahead(l, rows)) windows->ms.assign(pf_up, pf_up_b);
+    else
+#endif
     turbo_l2_prefetch_target(pf_up, pf_up_b);
 
     if (use_sh_ov) {
@@ -335,7 +362,11 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
         const void* pf_next_attn   = nullptr;
         uint32_t    pf_next_attn_b = 0u;
+#if KIMI_L2_PF_WIDE
+        next_decode_window(l, with_head, max_m, pf_next_attn, pf_next_attn_b);
+#else
         next_attn_prefetch(l, with_head, pf_cap, pf_next_attn, pf_next_attn_b);
+#endif
 
         // --- Sub-layer A: Block AttnRes + input_layernorm + MXFP8 quant ---
         AttnResPtrs ap_attn{};
@@ -361,6 +392,9 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 {L.w_b,                            L.s_b,                            b_out,                   16u},
             };
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            check_attn_projection(norm_fp8, norm_sc, segs, 6u, d_state, max_m, st);
+#endif
             launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, max_m, 128u, d_state, st);
             Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
             launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, max_m, nullptr, st, weights_v7_repacked);
@@ -399,6 +433,9 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             if (!mla_input(norm_fp8, norm_sc, mla_in_segs, n_in, d_state, max_m, st, prof == nullptr)) return;
 #else
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in_segs, n_in, KIMI_HIDDEN, d_state, max_m, nullptr, st, weights_v7_repacked);
+#endif
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            check_attn_projection(norm_fp8, norm_sc, mla_in_segs, n_in, d_state, max_m, st);
 #endif
             launch_rms_norm_quant(mla_qa_out, L.q_norm, nullptr, mla_qr_fp8, mla_qr_sc, 1536u, d_state, max_m, st);
             Fp8Seg qb_seg = {L.w_qb, L.s_qb, mla_qb_out, 3072u};
@@ -948,7 +985,11 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
         const bool writes = ((l % KIMI_ATTN_RES_BLOCK) == 0u);
         const void* pf_next_attn   = nullptr;
         uint32_t    pf_next_attn_b = 0u;
+#if KIMI_L2_PF_WIDE
+        next_decode_window(l, with_head, M, pf_next_attn, pf_next_attn_b);
+#else
         next_attn_prefetch(l, with_head, pf_cap, pf_next_attn, pf_next_attn_b);
+#endif
 
         AttnResPtrs ap_attn{};
         ap_attn.num_cands = bank_cnt + 1u;
@@ -972,6 +1013,9 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 {L.w_b,                            L.s_b,                            b_out,                   16u},
             };
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, segs, 6u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            check_attn_projection(norm_fp8, norm_sc, segs, 6u, d_state, M, st);
+#endif
             launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, M, 128u, d_state, st);
             Fp8Seg fb_seg = {L.w_fb, L.s_fb, fb_out, 2048u};
             launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, M, nullptr, st, weights_v7_repacked);
@@ -999,6 +1043,9 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
             if (!mla_input(norm_fp8, norm_sc, mla_in, 4u, d_state, M, st, false)) return KIMI_FAST_ERR_CUDA;
 #else
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in, 4u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
+#endif
+#if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
+            check_attn_projection(norm_fp8, norm_sc, mla_in, 4u, d_state, M, st);
 #endif
             if (L.w_idx_w) {
                 launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &mla_in[4], 1u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
