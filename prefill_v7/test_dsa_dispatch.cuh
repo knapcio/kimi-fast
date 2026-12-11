@@ -50,6 +50,57 @@ __global__ void store_rows(const __nv_bfloat16* mla, const __nv_bfloat16* dsa,
     if (threadIdx.x < 128) dsa_pages[size_t(local) * 128 + threadIdx.x] = dsa[size_t(row) * 128 + threadIdx.x];
 }
 
+// Exercise the real certificate, seed, survivor and scorer kernels on a slab
+// from the 8192 -> 12288 pass, both contiguous and on a skewed logical shard.
+static bool test_overflow_page(unsigned hot, bool sharded) {
+    using namespace kimi_v7;
+    constexpr unsigned rows = 64, start = 8192, length = 12288, keep = KIMI_IDX_KEEP;
+    constexpr float big = 0x1p80f;
+    std::vector<unsigned> pages;
+    for (unsigned p = 0; p < length / 256; ++p)
+        if (!sharded || p % world != 5) pages.push_back(p);
+    unsigned n = unsigned(pages.size()) * 256;
+    std::vector<__nv_bfloat16> keys(size_t(n) * DSA_V7_DIM, __float2bfloat16(0));
+    for (unsigned i = 0; i < n; ++i) {
+        bool hot_page = pages[i / 256] == hot;
+        keys[size_t(i) * DSA_V7_DIM] = __float2bfloat16(hot_page && i % 256 == 0 ? big : 0);
+        keys[size_t(i) * DSA_V7_DIM + 1] = __float2bfloat16(hot_page && i % 256 != 0 ? 2 : 1);
+    }
+    std::vector<float> weights(rows * DSA_V7_HEADS);
+    std::vector<__nv_bfloat16> queries(weights.size() * DSA_V7_DIM, __float2bfloat16(0));
+    for (unsigned r = 0; r < rows; ++r) {
+        unsigned head = r * DSA_V7_HEADS;
+        queries[head * DSA_V7_DIM] = __float2bfloat16(big);
+        queries[(head + 1) * DSA_V7_DIM + 1] = __float2bfloat16(1);
+        weights[head + 1] = 1;
+    }
+
+    Storage mem;
+    auto* k = mem.upload(keys);
+    auto* q = mem.upload(queries);
+    auto* w = mem.upload(weights);
+    auto* lps = sharded ? mem.upload(pages) : nullptr;
+    auto* bounds = mem.device<DsaPageBoundsV7>(pages.size());
+    auto* pos = mem.device<unsigned>(rows * keep);
+    auto* scores = mem.device<float>(rows * keep);
+    DsaTcScratch sc{};
+    bool ok = sc.alloc(rows, n, 20) && launch_dsa_build_page_bounds_v7(k, n, bounds, nullptr);
+    auto run = [&](unsigned prune) {
+        return launch_dsa_tc_pruned_topk_v7(q, w, k, bounds, start, rows, n, keep, prune, pos,
+                                            scores, sc, nullptr, nullptr, lps);
+    };
+    ok = ok && run(0);
+    if (ok) {
+        const auto exact = t10_d2h(pos, rows * keep);
+        const auto values = t10_d2h(scores, rows * keep);
+        ok = exact[(rows - 1) * keep] == hot * 256 + 1 && values[(rows - 1) * keep] == 2 &&
+             run(1) && t10_d2h(pos, rows * keep) == exact && t10_d2h(scores, rows * keep) == values;
+    }
+    sc.free();
+    std::printf("[26] 2^80 outlier page=%u sharded=%u %s\n", hot, unsigned(sharded), ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 struct Rank {
     Storage memory;
     PrefillV7Workspace ws{};
@@ -328,6 +379,8 @@ struct Mesh {
 
 static bool test_dsa_dispatch() {
     bool ok = true;
+    for (unsigned hot : {27u, 32u})
+        for (bool sharded : {false, true}) ok &= dispatch_test::test_overflow_page(hot, sharded);
     for (const auto& shape : {std::pair<unsigned, unsigned>{4096, 12288}, {4096, 16384}, {4096, 49152},
                               {4096, 53248}, {1024, 48128}, {1024, 52224}, {65, 86272}, {65, 102401}}) {
         dispatch_test::Mesh mesh(shape.first, shape.second);

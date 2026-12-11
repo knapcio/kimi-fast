@@ -1,6 +1,7 @@
 // comm_prefill_v5.cu — High-Throughput Prefill Collectives, Bulk AllGather & Breakthroughs A/B
 // Preserves deterministic rank 0..ranks-1 FP32 reduction order across 8 in-flight prefill slots (0..7)
 // with atomic per-slot phase claims and independent 64-bit seqs.
+#include "../prefill_v7/dsa_dispatch.h"
 #include "../sched_v7/sched_page.h"
 #include "kimi_comm_v5.h"
 #include "router_rows.h"

@@ -18,6 +18,8 @@ configuration, for A/B runs).
   `KIMI_TURBO_KDA_FP16`.
 - New in `v1.5.2`: `KIMI_L2_PF_WIDE`, `KIMI_WIDE_DECODE_FAST`, `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`,
   `KIMI_PREFILL_KDA_L2` and `KIMI_STATIC_ROW_FUSE` (fused-kernel chains `2` and `3`).
+- `KIMI_PREFILL_DSA_THRESH` now defaults to `1`. The 8,192 / 32,768 / 32,768 cutoffs improved measured cold prefill
+  by 2.2–4.3% on 14K–58K prompts with identical outputs.
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`) and the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304`
   to `KIMI_MLA_MIRROR_CAPACITY_TOKENS=16384` (`v1.5.1`: `8192` to `16384`).
 
@@ -29,7 +31,7 @@ configuration, for A/B runs).
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the default build's wire bytes crc `0x5f09149c` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the v1.5.2 default build's wire bytes crc `0x5f09149c` and NVMe fingerprint crc
 `0x44986f72` (`v1.5.1` default build: wire crc `0xac174627`). The fingerprint differs from the all-off one
 (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by exactly `KIMI_WIDE_DECODE_FAST`
 (`use_prefill_v7` bit 4), so a `v1.5.2` default build uses a different NVMe key from `v1.5.0` and `v1.5.1`. `--turbo`
@@ -68,7 +70,8 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
 | | 16 | `KIMI_PREFILL_DSA_THRESH` (when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
-| | 17..31 | free | | |
+| | 17 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed) | effective | no |
+| | 18..31 | free | | |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 The live `mla_mirror_window` word at byte 48 is zero with the mirror off or with the `v1.5.1` window of `8,192` to

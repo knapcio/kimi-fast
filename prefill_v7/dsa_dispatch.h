@@ -3,7 +3,7 @@
 
 // Tune the exact prefill DSA selector. All cutoffs are strict (length > cutoff).
 #ifndef KIMI_PREFILL_DSA_THRESH
-#define KIMI_PREFILL_DSA_THRESH 0
+#define KIMI_PREFILL_DSA_THRESH 1
 #endif
 #ifndef KIMI_PREFILL_DSA_THRESH_CHECK
 #define KIMI_PREFILL_DSA_THRESH_CHECK 0
@@ -13,6 +13,12 @@ static_assert(!KIMI_PREFILL_DSA_THRESH_CHECK ||
               (KIMI_PREFILL_DSA_THRESH && KIMI_PREFILL_DSA_THRESH_CHECK == 1));
 
 namespace kimi_v7 {
+// Effective dimensions after applying the workspace budget. Both staging buffers
+// and the query/score tiling participate in sharded collective decisions.
+struct PrefillWorkspaceGeometry {
+    uint32_t mla_tokens, dsa_tokens, slab_rows, wave_pages, chunk_rows, kv_tokens;
+};
+
 struct DsaDispatch {
     uint32_t two_stage, prune_keys, prune_slab;
     constexpr bool prune_shard(uint32_t n) const { return n > prune_keys; }
@@ -28,10 +34,10 @@ struct DsaPathCounts {
 #define KIMI_PREFILL_DSA_TWO_STAGE_MIN_TOKENS 8192
 #endif
 #ifndef KIMI_PREFILL_DSA_PRUNE_MIN_KEYS
-#define KIMI_PREFILL_DSA_PRUNE_MIN_KEYS 16384
+#define KIMI_PREFILL_DSA_PRUNE_MIN_KEYS 32768
 #endif
 #ifndef KIMI_PREFILL_DSA_SLAB_PRUNE_MIN
-#define KIMI_PREFILL_DSA_SLAB_PRUNE_MIN 16384
+#define KIMI_PREFILL_DSA_SLAB_PRUNE_MIN 32768
 #endif
 constexpr DsaDispatch prefill_dsa_dispatch{KIMI_PREFILL_DSA_TWO_STAGE_MIN_TOKENS,
     KIMI_PREFILL_DSA_PRUNE_MIN_KEYS, KIMI_PREFILL_DSA_SLAB_PRUNE_MIN};

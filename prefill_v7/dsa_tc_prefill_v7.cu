@@ -435,7 +435,7 @@ void dsa_qblock_page_ub_kernel(
     }
 
     if (lane == 0u) {
-        out_page_ub[uint64_t(qb) * num_pages + pg] = total_ub + outer_abs * 1e-4f + 1e-4f;
+        out_page_ub[uint64_t(qb) * num_pages + pg] = dsa_pruning_bound(total_ub + outer_abs * 1e-4f + 1e-4f);
     }
 }
 

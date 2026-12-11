@@ -269,6 +269,32 @@ constexpr uint32_t kStartupSwitchNearTailCkpt        = 1u << 14;
 constexpr uint32_t kStartupSwitchL2PrefetchCheck     = 1u << 15;
 // Agrees the presence of the four-word DSA dispatch record before its exchange.
 constexpr uint32_t kStartupSwitchDsaDispatch         = 1u << 16;
+// Sharded prefill ranks compare their final workspace plans after the readiness vote.
+constexpr uint32_t kStartupPrefillGeometry = 1u << 17;
+struct StartupPrefillGeometry {
+    kimi_v7::PrefillWorkspaceGeometry primary, packed;
+};
+static_assert(sizeof(StartupPrefillGeometry) == 48 &&
+              std::has_unique_object_representations<StartupPrefillGeometry>::value);
+
+// The readiness channel reduces bytes with AND. For each geometry bit,
+// either its value or its complement must survive on every rank.
+struct StartupPrefillGeometryVote {
+    uint8_t value[sizeof(StartupPrefillGeometry)], complement[sizeof(StartupPrefillGeometry)];
+
+    bool unanimous() const {
+        for (size_t i = 0; i < sizeof(value); ++i)
+            if ((value[i] | complement[i]) != 0xff) return false;
+        return true;
+    }
+};
+inline StartupPrefillGeometryVote startup_geometry_vote(const StartupPrefillGeometry& geometry) {
+    StartupPrefillGeometryVote vote{};
+    std::memcpy(vote.value, &geometry, sizeof(geometry));
+    for (size_t i = 0; i < sizeof(geometry); ++i) vote.complement[i] = uint8_t(~vote.value[i]);
+    return vote;
+}
+
 struct StartupDsaDispatch {
     kimi_v7::DsaDispatch limits;
     uint32_t check;
@@ -292,7 +318,7 @@ constexpr uint32_t kStartupSwitchBits[] = {
     kStartupSwitchDecodePipeline, kStartupSwitchDecodePipelineCheck, kStartupSwitchMlaRankPartialLse,
     kStartupSwitchPackedPrefill, kStartupSwitchDownTwoPass, kStartupSwitchDownCheck, kStartupSwitchCompactRouterRows,
     kStartupSwitchRouterRowsCheck, kStartupSwitchShortSuffixDecode, kStartupSwitchPartialTip, kStartupSwitchLoneDecoder,
-    kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchDsaDispatch};
+    kStartupSwitchNearTailCkpt, kStartupSwitchL2PrefetchCheck, kStartupSwitchDsaDispatch, kStartupPrefillGeometry};
 static_assert(startup_bits_disjoint(kStartupSwitchBits, sizeof(kStartupSwitchBits) / sizeof(kStartupSwitchBits[0])),
               "two switch_flags switches share a bit");
 

@@ -241,9 +241,7 @@ bool KimiEngine::report_dsa_bounds(bool release) {
 }
 #endif
 
-bool KimiEngine::ensure_pf_v7_ws() {
-    pf_v7_ws.replicas = pf_replicas.shared ? &pf_replicas : nullptr;
-    if (pf_v7_ws.initialized) return true;
+kimi_prefill_v7::PrefillV7Config KimiEngine::pf_v7_config() const {
     kimi_prefill_v7::PrefillV7Config pcfg{};
     uint32_t pf_kv_len         = kv_cap;
     if (sharded_kv) {
@@ -262,11 +260,17 @@ bool KimiEngine::ensure_pf_v7_ws() {
     pcfg.sharded_kv_bulk_tmp   = sharded_kv;
 #if KIMI_PREFILL_SUPERCHUNK
     pcfg.superchunk = pf_super_enabled;
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
+#endif
+    return pcfg;
+}
+
+bool KimiEngine::ensure_pf_v7_ws() {
+    pf_v7_ws.replicas = pf_replicas.shared ? &pf_replicas : nullptr;
+    if (pf_v7_ws.initialized) return true;
+#if KIMI_PREFILL_SUPERCHUNK && KIMI_PREFILL_SUPERCHUNK_CHECK
     pf_v7_ws.moe_sc.check_rank = cfg.rank;
 #endif
-#endif
-    return pf_v7_ws.alloc(pcfg);
+    return pf_v7_ws.alloc(pf_v7_config());
 }
 
 #if KIMI_PACKED_PREFILL

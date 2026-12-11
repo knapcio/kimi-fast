@@ -25,7 +25,6 @@ static __host__ __device__ inline bool sched_page_decode_local(
     return true;
 }
 
-#if KIMI_PREFILL_DSA_THRESH
 // Owner lists are sorted by logical page, and can describe prefix plus append.
 static __host__ __device__ inline uint32_t sched_prefix_page_count(
     const uint32_t* logical, uint32_t count, uint32_t prefix_len) {
@@ -39,4 +38,3 @@ static __host__ __device__ inline uint32_t sched_prefix_page_count(
     }
     return lo;
 }
-#endif

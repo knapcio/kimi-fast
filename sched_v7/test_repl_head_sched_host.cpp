@@ -15,9 +15,7 @@
 //   - two schedulers of different ranks fed the same calls end with identical pools, caches and page tables;
 //   - the single-pass eviction picks the same victims in the same order as a fresh scan before every victim.
 #include "sched_v7.h"
-#if KIMI_PREFILL_DSA_THRESH
 #include "sched_page.h"
-#endif
 #include "sched_internal.h"
 
 #include <algorithm>
@@ -1044,7 +1042,6 @@ void time_budget(uint32_t lanes, uint32_t len, bool device) {
                 lanes, len, outputs, overload ? "refused" : "admitted", samples[0][7], samples[1][7]);
 }
 
-#if KIMI_PREFILL_DSA_THRESH
 static void test_prefix_page_count() {
     CHECK(sched_prefix_page_count(nullptr, 0, 8192) == 0);
     for (unsigned rank = 0; rank < 6; ++rank) {
@@ -1061,12 +1058,9 @@ static void test_prefix_page_count() {
         }
     }
 }
-#endif
 
 int run_admission_tests(bool device) {
-#if KIMI_PREFILL_DSA_THRESH
     test_prefix_page_count();
-#endif
     for (uint32_t r = 0; r < kWorld; ++r) {
         test_republished_page_budget(r, device);
         test_shared_page_budget(r, device);

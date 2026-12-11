@@ -74,6 +74,9 @@ struct PrefillV7Config {
     bool     sharded_kv_bulk_tmp   = false;   // Alloc reusable 1-layer 64K contiguous MLA+DSA temp buffer (88 MiB, sharded_kv only)
 };
 
+// Also used at startup when the ordinary workspace will be allocated lazily.
+kimi_v7::PrefillWorkspaceGeometry plan_prefill_workspace(PrefillV7Config cfg);
+
 struct PrefillV7Profile {
     bool     enabled      = false;
     double   ms_embed     = 0.0;

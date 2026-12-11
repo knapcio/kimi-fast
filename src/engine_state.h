@@ -1675,6 +1675,7 @@ struct KimiEngine {
     bool report_dsa_bounds(bool release);
 #endif
 #endif
+    kimi_prefill_v7::PrefillV7Config pf_v7_config() const;
     kimi_prefill_v7::PrefillV7Workspace pf_v7_ws;
 #if KIMI_PACKED_PREFILL
     kimi_prefill_v7::PrefillV7Workspace packed_pf_ws;

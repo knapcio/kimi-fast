@@ -1674,6 +1674,7 @@ struct EngineInit {
         // Configured switches whose effective state is compared elsewhere: enable_dspark gates C=1 drafting and the
         // wide-copy dispatch (copy_rows) even on ranks without a loaded drafter.
 #ifdef KIMI_HAS_PREFILL_V7
+        if (eng->use_prefill_v7 && eng->sharded_kv) local_d.switch_flags |= kimi::kStartupPrefillGeometry;
         constexpr auto down_mode = kimi_v7::kDownBuild;
 #else
         constexpr auto down_mode = kimi_v7::DownBuild::Single;
@@ -2331,6 +2332,36 @@ struct EngineInit {
     }
 #endif
 
+#ifdef KIMI_HAS_PREFILL_V7
+    KimiFastStatus agree_prefill_geometry() {
+        auto allocated = [](const kimi_prefill_v7::PrefillV7Workspace& ws) -> kimi_v7::PrefillWorkspaceGeometry {
+            if (!ws.initialized) return {};
+            return {ws.sh_tmp_cap, ws.sh_tmp_dsa_cap, ws.cfg.dsa_slab_m, ws.cfg.dsa_wave_pages,
+                    ws.cfg.max_chunk_m, ws.cfg.max_kv_len};
+        };
+        kimi::StartupPrefillGeometry local{};
+        local.primary = eng->pf_v7_ws.initialized ? allocated(eng->pf_v7_ws)
+            : kimi_prefill_v7::plan_prefill_workspace(eng->pf_v7_config());
+#if KIMI_PACKED_PREFILL
+        local.packed = allocated(eng->packed_pf_ws);
+#endif
+        const auto vote = kimi::startup_geometry_vote(local);
+        kimi::StartupPrefillGeometryVote agreed{};
+        if (!kimi_comm_v5_ctrl_allreduce_and_bytes(eng->comm, reinterpret_cast<const uint8_t*>(&vote),
+                reinterpret_cast<uint8_t*>(&agreed), sizeof(vote))) return KIMI_FAST_ERR_RDMA;
+        if (agreed.unanimous()) return KIMI_FAST_OK;
+        auto report = [&](const char* name, const kimi_v7::PrefillWorkspaceGeometry& ws) {
+            std::fprintf(stderr, "[kimi_fast r%u] inconsistent sharded prefill geometry: %s local "
+                         "MLA/DSA tokens=%u/%u slab rows=%u wave pages=%u chunk rows=%u KV tokens=%u\n",
+                         cfg->rank, name, ws.mla_tokens, ws.dsa_tokens, ws.slab_rows, ws.wave_pages,
+                         ws.chunk_rows, ws.kv_tokens);
+        };
+        report("primary", local.primary);
+        report("packed", local.packed);
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
+#endif
+
     // A C=1 wide copy runs only on an existing batch arena and otherwise falls back to narrow decode, whose MoE
     // arithmetic differs. Allocated lazily, the arena would exist only after an earlier concurrent request (or a
     // sharded-KV C=1 one), so the same request could take either path. It also must exist on every rank or on none:
@@ -2342,7 +2373,7 @@ struct EngineInit {
     // Runs after the startup digest: the allocation condition uses only digested values, and every rank with the
     // control channel votes (a rank with nothing to allocate votes success). StartupDigest spec_dyn_m bit 30 keeps
     // builds without this vote out of the cluster.
-    // The vote is also the last one at startup, so it carries the remaining serving allocations: the public handle
+    // The readiness vote carries the remaining serving allocations: the public handle
     // (`host_ok`), a follower's command payload buffer and the engine session history.
     KimiFastStatus reserve_copy_arena(bool host_ok) {
         const bool reserve_arena = eng->sched != nullptr;
@@ -2509,6 +2540,12 @@ struct EngineInit {
             delete eng;
             return KIMI_FAST_ERR_OOM;
         }
+#ifdef KIMI_HAS_PREFILL_V7
+        if (eng->has_ctrl && (local_d.switch_flags & kimi::kStartupPrefillGeometry)) {
+            const auto rc = agree_prefill_geometry();
+            if (rc != KIMI_FAST_OK) { delete eng; return rc; }
+        }
+#endif
 #if defined(KIMI_HAS_PREFILL_V7) && KIMI_DSA_GLOBAL_THRESHOLD
         eng->pf_v7_ws.dsa_threshold_vote = all_ready;
 #endif

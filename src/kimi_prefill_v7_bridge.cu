@@ -1061,12 +1061,26 @@ static bool shrink_v7_budget_step(PrefillV7Config& cfg, uint32_t& req_sh_mla, ui
     return true;
 }
 
-bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
-    free();
-    if (c.max_chunk_m == 0u || c.max_chunk_m > kimi_v7::MOE_V7_MAX_M) return false;
-    if (c.max_kv_len == 0u) return false;
+static uint32_t prefill_sp_ranks(const PrefillV7Config& cfg) {
+    return cfg.rdma_enabled && cfg.world_size >= 2u && cfg.world_size <= COMM_V5_MAX_RANKS ? cfg.world_size : 1u;
+}
 
-    cfg = c;
+static uint32_t prefill_bank_rows(uint32_t rows, uint32_t ranks) {
+    // Two-half ping-pong ownership can require one extra row.
+    return ranks > 1u ? (rows + ranks - 1u) / ranks + 1u : rows;
+}
+
+static uint32_t mla_head_group(const PrefillV7Config& cfg) { return cfg.max_chunk_m <= 1536u ? 8u : 4u; }
+
+static size_t prefill_bound_bytes(const PrefillV7Config& cfg) {
+    return size_t((cfg.max_kv_len + kimi_v7::DSA_V7_PAGE_TOKENS - 1u) / kimi_v7::DSA_V7_PAGE_TOKENS)
+         * sizeof(kimi_v7::DsaPageBoundsV7);
+}
+
+static constexpr size_t moe_sign_bytes = size_t(KIMI_NUM_LAYERS) * sizeof(kimi_v7::MoeV7SignMeta);
+
+kimi_v7::PrefillWorkspaceGeometry plan_prefill_workspace(PrefillV7Config cfg) {
+    if (!cfg.max_chunk_m || cfg.max_chunk_m > kimi_v7::MOE_V7_MAX_M || !cfg.max_kv_len) return {};
     if (cfg.dsa_slab_m == 0u) cfg.dsa_slab_m = 1024u;
     if (cfg.dsa_slab_m > cfg.max_chunk_m) cfg.dsa_slab_m = cfg.max_chunk_m;
     cfg.dsa_slab_m = ((cfg.dsa_slab_m + 63u) / 64u) * 64u;
@@ -1075,9 +1089,6 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
 
     // Auto-cap dsa_wave_pages / dsa_slab_m so total workspace stays strictly <= 1.50 GiB
     // even at M=4096, kv_len=65536+, need_dspark_taps=true!
-    const uint32_t mla_hgrp = (cfg.max_chunk_m <= 1536u) ? 8u : 4u;
-    const uint32_t max_pages = (cfg.max_kv_len + kimi_v7::DSA_V7_PAGE_TOKENS - 1u) / kimi_v7::DSA_V7_PAGE_TOKENS;
-    const size_t   est_bounds_bytes = size_t(max_pages) * sizeof(kimi_v7::DsaPageBoundsV7);
     const bool want_s1_ov = cfg.sharded_kv_bulk_tmp && cfg.rdma_enabled;
     uint32_t req_sh_mla = cfg.sharded_kv_bulk_tmp ? std::min(cfg.max_kv_len, SH_TMP_MLA_CAP) : 0u;
     uint32_t req_sh_dsa = cfg.sharded_kv_bulk_tmp
@@ -1089,9 +1100,8 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
              + size_t(dsa_cap) * KIMI_IDX_DIM * sizeof(__nv_bfloat16)
              + (size_t(COMM_V5_MAX_RANKS) * SH_BULK_LP_STRIDE_CAP + COMM_V5_MAX_RANKS) * sizeof(uint32_t);
     };
-    const size_t   est_moe_sign_bytes = size_t(KIMI_NUM_LAYERS) * sizeof(kimi_v7::MoeV7SignMeta);
-    const size_t   base_fixed_scratch = calc_v7_fixed_scratch_bytes(cfg, mla_hgrp, est_bounds_bytes,
-                                                                    est_moe_sign_bytes);
+    const size_t base_fixed_scratch = calc_v7_fixed_scratch_bytes(cfg, mla_head_group(cfg),
+                                                                  prefill_bound_bytes(cfg), moe_sign_bytes);
     constexpr size_t BUDGET_CAP_BYTES = 1536ull * 1024ull * 1024ull;  // 1.50 GiB default ceiling
     const size_t init_s1_alt_bytes = want_s1_ov ? (size_t(cfg.dsa_slab_m) * KIMI_IDX_KEEP * sizeof(float)) : 0ull;
     const size_t budget_cap = BUDGET_CAP_BYTES
@@ -1105,22 +1115,10 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
         + ((req_sh_mla > 262144u) ? (size_t(req_sh_mla - 262144u) * 576ull * sizeof(__nv_bfloat16)) : 0ull)
         + ((req_sh_dsa > 81920u)  ? (size_t(req_sh_dsa - 81920u)  * KIMI_IDX_DIM * sizeof(__nv_bfloat16)) : 0ull);
 
-    const uint32_t sp_ranks = (cfg.rdma_enabled && cfg.world_size >= 2u && cfg.world_size <= COMM_V5_MAX_RANKS)
-        ? cfg.world_size : 1u;
-    seq_parallel_bank = (sp_ranks >= 2u);
-    // +1 row handles 2-half ping-pong SP ownership: ceil(M0/world) + ceil(M1/world) <= ceil(M/world) + 1
-    bank_rows_cap = seq_parallel_bank
-        ? (((cfg.max_chunk_m + sp_ranks - 1u) / sp_ranks) + 1u)
-        : cfg.max_chunk_m;
-
-    const size_t M = size_t(cfg.max_chunk_m);
-    const size_t B_ROWS = size_t(bank_rows_cap);
-    auto est_arena_for_slab = [&](uint32_t slab_m) -> size_t {
-        return est_v7_arena_for_slab(cfg, seq_parallel_bank, M, B_ROWS, slab_m);
-    };
-
+    const uint32_t ranks = prefill_sp_ranks(cfg);
+    const auto bank_rows = prefill_bank_rows(cfg.max_chunk_m, ranks);
     auto est_total_bytes = [&]() -> size_t {
-        return est_arena_for_slab(cfg.dsa_slab_m)
+        return est_v7_arena_for_slab(cfg, ranks > 1, cfg.max_chunk_m, bank_rows, cfg.dsa_slab_m)
              + base_fixed_scratch
              + calc_sh_tmp_bytes(req_sh_mla, req_sh_dsa)
              + calc_dsa_tc_bytes(cfg.dsa_slab_m, cfg.max_kv_len, cfg.dsa_wave_pages)
@@ -1137,24 +1135,37 @@ bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
                      "(M=%u, kv=%u, sp=%d, taps=%d, sh_mla=%u, sh_dsa=%u); refusing allocation\n",
                      double(est_total_bytes()) / (1024.0 * 1024.0),
                      double(budget_cap) / (1024.0 * 1024.0),
-                     cfg.max_chunk_m, cfg.max_kv_len, int(seq_parallel_bank),
+                     cfg.max_chunk_m, cfg.max_kv_len, int(ranks > 1),
                      int(cfg.need_dspark_taps), req_sh_mla, req_sh_dsa);
-        return false;
+        return {};
     }
+    return {req_sh_mla, req_sh_dsa, cfg.dsa_slab_m, cfg.dsa_wave_pages, cfg.max_chunk_m, cfg.max_kv_len};
+}
 
+bool PrefillV7Workspace::alloc(const PrefillV7Config& c) {
+    free();
+    const auto plan = plan_prefill_workspace(c);
+    if (!plan.chunk_rows) return false;
+    cfg = c;
+    cfg.dsa_slab_m = plan.slab_rows;
+    cfg.dsa_wave_pages = plan.wave_pages;
+    const auto sp_ranks = prefill_sp_ranks(cfg);
+    seq_parallel_bank = sp_ranks > 1;
+    bank_rows_cap = prefill_bank_rows(cfg.max_chunk_m, sp_ranks);
 #if KIMI_PREFILL_SUPERCHUNK
     if (cfg.superchunk && cfg.max_chunk_m != kimi_v7::MOE_V7_MAX_M) return false;
     arena_rows = cfg.capacity();
-    const uint32_t capacity_bank = seq_parallel_bank ? (arena_rows + sp_ranks - 1u) / sp_ranks + 1u : arena_rows;
+    const uint32_t capacity_bank = prefill_bank_rows(arena_rows, sp_ranks);
     if (!layout_arena(arena_rows, capacity_bank, true)) return false;
 #else
-    if (!layout_arena(M, B_ROWS, true)) return false;
+    if (!layout_arena(cfg.max_chunk_m, bank_rows_cap, true)) return false;
 #endif
 
     // 2. Allocate kernel scratches (bounded & L2-friendly!)
-    dsa_bounds_bytes = est_bounds_bytes;
+    dsa_bounds_bytes = prefill_bound_bytes(cfg);
 
-    if (!alloc_scratches(mla_hgrp, est_moe_sign_bytes, want_s1_ov, req_sh_mla, req_sh_dsa)) return false;
+    if (!alloc_scratches(mla_head_group(cfg), moe_sign_bytes, cfg.sharded_kv_bulk_tmp && cfg.rdma_enabled,
+                         plan.mla_tokens, plan.dsa_tokens)) return false;
 
 #if KIMI_PREFILL_SUPERCHUNK
     if (cfg.superchunk && !select_arena_rows(cfg.max_chunk_m)) return false;
