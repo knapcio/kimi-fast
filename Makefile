@@ -496,8 +496,9 @@ FORCE:
 SUB_EXTRA = EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)"
 
 ifeq ($(call kimi_switch_on,KIMI_WIDE_COPY_ADAPTIVE),1)
-$(CU_SRCS:.cu=.o): spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/spec_horizon.hpp
+$(CU_SRCS:.cu=.o): spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/wide_copy_model.hpp spec_boost_v7/spec_horizon.hpp
 endif
+src/engine_api.o src/engine_batch.o: src/wide_copy_step.h
 src/engine_batch.o: src/batch_plan_digest.h
 src/engine_api.o src/engine_batch.o src/engine_decode.o src/engine_prefill.o: spec_boost_v7/copy_index.hpp spec_boost_v7/seq_irls.hpp \
 	spec_boost_v7/c1_draft_prime.hpp spec_boost_v7/session_history.hpp spec_boost_v7/seq_sam.hpp src/engine_state.h \
@@ -675,7 +676,7 @@ build/test_prefill_down_owner_host: bench/test_prefill_down_owner_host.cpp src/p
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Ispec_boost_v7/host_stubs $< -o $@
 
 # StartupDigest layout, pass-band / horizon encodings and the pinned default NVMe fingerprint input (no GPU).
-build/test_startup_digest_host: bench/test_startup_digest_host.cpp include/kimi_prefix_images.h include/kimi_retained_memory.h src/startup_digest.h prefill_v7/dsa_dispatch.h src/edv_special.h include/kimi_fast.h src/mla_local_mirror.h src/profile_schedule.h prefill_v7/moe_down_plan.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h include/kimi_dspark_tip.h include/kimi_prefill_dynk.h include/kimi_decode_dynk.h src/decode_pipeline_layout.h src/remote_kv_cache.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
+build/test_startup_digest_host: bench/test_startup_digest_host.cpp spec_boost_v7/wide_copy_model.hpp include/kimi_prefix_images.h include/kimi_retained_memory.h src/startup_digest.h prefill_v7/dsa_dispatch.h src/edv_special.h include/kimi_fast.h src/mla_local_mirror.h src/profile_schedule.h prefill_v7/moe_down_plan.h sched_v7/sched_policy_version.h sched_v7/cold_prefix.h include/kimi_dspark_tip.h include/kimi_prefill_dynk.h include/kimi_decode_dynk.h src/decode_pipeline_layout.h src/remote_kv_cache.h $(FLAGS_STAMP) nvme_cache_v8/nvme_cache.cpp nvme_cache_v8/kimi_nvme_cache.h | build
 	$(CXX) -O2 -std=c++17 -Wall -Wextra $(EXTRA_CXXFLAGS) -Isrc -Isched_v7 -Invme_cache_v8 bench/test_startup_digest_host.cpp nvme_cache_v8/nvme_cache.cpp -lpthread -o $@
 
 # Check the selected build and the complete C1 policy matrix independently of the pinned digest.
@@ -951,7 +952,7 @@ build/host/test_vision_inject: bench/test_vision_inject_host.cpp include/kimi_vi
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) -DKIMI_VISION=1 $(filter-out -DKIMI_VISION=%,$(EXTRA_CXXFLAGS)) $< -o $@
 
-build/host/test_wide_copy: include/kimi_wide_copy_switch.h src/batch_plan_digest.h spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/spec_horizon.hpp spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_index.hpp $(SAM_HOST_SRCS) $(FLAGS_STAMP) | build
+build/host/test_wide_copy: include/kimi_wide_copy_switch.h src/batch_plan_digest.h spec_boost_v7/wide_copy_policy.hpp spec_boost_v7/wide_copy_model.hpp spec_boost_v7/spec_horizon.hpp spec_boost_v7/test_wide_copy.cpp spec_boost_v7/copy_index.hpp $(SAM_HOST_SRCS) $(FLAGS_STAMP) | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) $(EXTRA_CXXFLAGS) -D__host__= -D__device__= spec_boost_v7/test_wide_copy.cpp $(SAM_HOST_SRCS) -o $@
 

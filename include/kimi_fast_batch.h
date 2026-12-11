@@ -178,6 +178,10 @@ int32_t kimi_fast_batch_step(
 // Optional wide result extension. The first 16 tokens remain inline. When
 // num_tokens exceeds 16, tail[i] contains the remaining tokens for result i.
 #define KIMI_BATCH_TAIL_TOKENS 48u
+// For a single stepped sequence, cap wide commits at the first sampled stop ID, included in the result.
+int32_t kimi_fast_batch_step_wide_stops(KimiFastHandle* h, const uint32_t* active_seqs, uint32_t n_active,
+                                       KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS],
+                                       const uint32_t* stop_ids, uint32_t n_stops);
 int32_t kimi_fast_batch_step_wide(KimiFastHandle* h, const uint32_t* active_seqs, uint32_t n_active,
                                  KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS]);
 

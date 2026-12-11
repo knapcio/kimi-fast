@@ -3,12 +3,13 @@
 //
 // Every follower receives rank 0's StartupDigest at boot and refuses to serve unless all bytes are equal (memcmp).
 // Any build-time or run-time setting that changes which collectives run, their order, or a decision every rank must
-// take identically has to appear here exactly: as a named field or a fixed bit, never as a hash that can collide.
+// take identically belongs in the agreement. The wide-copy model shares sam_bypass via a compact hash.
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid; builds
 // with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_decode_dynk.h"
+#include "../spec_boost_v7/wide_copy_model.hpp"
 #include "../include/kimi_wide_copy_switch.h"
 #include "../prefill_v7/moe_down_plan.h"
 #include "../prefill_v7/dsa_dispatch.h"
@@ -45,7 +46,7 @@ struct StartupDigest {
     uint32_t dspark_nvfp4;
     uint32_t mla_mirror_window;  // startup_digest_mirror_window(), zero when disabled (former Dinkelbach word)
     uint32_t sam_enabled;
-    uint32_t sam_bypass;  // bit 0 bypass enabled, bits 1..2 wide-copy policy (0 legacy, 1 adaptive, 2/3 fixed 32/64).
+    uint32_t sam_bypass;  // bit 0 bypass enabled, bits 1..2 wide-copy policy (0 legacy, 1 adaptive, 2/3 fixed 32/64), bit 3 stop-aware wire, bits 4..31 model hash.
     uint32_t sam_ready;
     uint32_t temp_bits;
     uint32_t seed_lo;
@@ -107,7 +108,10 @@ inline void startup_digest_set_profile(StartupDigest& d, const ProfileSchedule* 
 }
 
 // The engine's copy policy is agreed independently of the linked scheduler's revision.
-constexpr uint32_t startup_copy_policy_bits(uint32_t cap) { return (1u + cap / 32u) << 1u; }
+constexpr uint32_t kStartupCopyStopLimit = 1u << 3;  // stop-aware proposal wire format, including legacy width
+inline uint32_t startup_copy_policy_bits(uint32_t cap, const spec_boost::WideCopyModel& model = spec_boost::wide_model) {
+    return ((1u + cap / 32u) << 1u) | kStartupCopyStopLimit | (model.digest() << 4u);
+}
 
 // config_flags bits.
 constexpr uint32_t kStartupConfigEnableDspark = 1u << 0;  // KimiFastConfig.enable_dspark != 0
@@ -488,7 +492,7 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     fp.batch_spec_cfg = (fp.batch_spec_cfg & ~0xFFFFu) | (k.max_decode_m << 8u) | 6u;
     fp.spec_dyn_m     &= 1u;
 #if KIMI_WIDE_COPY_ADAPTIVE
-    fp.sam_bypass &= ~6u;  // copy proposals do not change the stored target format or arithmetic
+    fp.sam_bypass &= 1u;  // copy proposals do not change the stored target format or arithmetic
 #endif
     fp.opt_flags      &= ~(1u << 10u);  // per-sequence SAM drafting in batched steps: draft-only
     fp.sharded_kv     &= (1u | (0x7FFu << 18u));

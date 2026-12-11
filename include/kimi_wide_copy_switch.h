@@ -1,8 +1,8 @@
 /* include/kimi_wide_copy_switch.h — defaults of KIMI_WIDE_COPY_ADAPTIVE and KIMI_WIDE_COPY_FIXED_CAP (C and C++).
  *
- * KIMI_WIDE_COPY_ADAPTIVE (default 1 since v1.6.0): per-sequence wide-copy bet size (24/32/40/48/64 rows) chosen by
+ * KIMI_WIDE_COPY_ADAPTIVE (default 1 since v1.6.0): per-sequence wide-copy bet size (24/32/40/48/64 or the exact available width) chosen by
  * expected accepted tokens per millisecond against the narrow horizon; host-side and lossless
- * (spec_boost_v7/wide_copy_policy.hpp). KIMI_WIDE_COPY_FIXED_CAP=32 or 64 takes the largest fitting level up to that
+ * (spec_boost_v7/wide_copy_policy.hpp). KIMI_WIDE_COPY_FIXED_CAP=32 or 64 takes the available width up to that
  * cap instead (A/B builds). Every unit that tests the switch includes this header, so struct layouts (CopyBet), the
  * batch ABI and the startup agreement see one value. */
 #ifndef KIMI_WIDE_COPY_SWITCH_H

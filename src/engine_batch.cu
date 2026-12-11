@@ -1,5 +1,6 @@
 // engine_batch.cu — Continuous batching, sched_v7 sync, sharded KV & Unique-Union compact RDMA
 #include "engine_state.h"
+#include "wide_copy_step.h"
 #include "batch_plan_digest.h"
 #include "../sched_v7/page_restore.h"
 #include "../sched_v7/tip_retry.h"
@@ -6306,16 +6307,9 @@ struct BatchStep {
                     result.seq_emitted_cnt[si]     = 1u;
                 }
             } else if (copy_count[sid] && rc > 1u) {
-                uint32_t k = 0u;
-                do {
-                    const uint32_t r = rs + k;
-                    cm.accepted_rows[k] = r;
-                    cm.accepted_tokens[k] = batch.rows[r].token_id;
-                    cm.bonus_token = sampled_toks[seq_sample_offset[si] + k];
-                    result.seq_emitted_toks[si][k++] = cm.bonus_token;
-                } while (k < rc && batch.rows[rs + k].token_id == cm.bonus_token);
-                cm.accepted_count = result.seq_emitted_cnt[si] = k;
-                cm.winning_kda_slot = batch.rows[rs + k - 1u].kda_out_slot;
+                const uint32_t k = commit_copy_prefix(batch.rows, rs, std::min(rc, engine.wide_commit_limit),
+                    sampled_toks + seq_sample_offset[si], cm, result.seq_emitted_toks[si]);
+                result.seq_emitted_cnt[si] = k;
                 result.seq_drafted_cnt[si] = rc - 1;
                 result.seq_acc_draft[si] = k - 1;
             } else if (seq_tree_idx[sid] >= 0 && rc > 1u) {

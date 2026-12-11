@@ -211,10 +211,16 @@ static bool check_wide_policy() {
     auto choice = [&](uint32_t kv, uint32_t available, uint32_t cap) {
         return choose_wide(h, kv, available, cap, copy_gate_min_match, narrow, 0);
     };
-    if (choice(2047, 64, 0).rows != 24 || choice(2048, 64, 0).rows != 40 ||
-        choice(20479, 64, 0).rows != 40 || choice(20480, 64, 0).rows != 24) return false;
-    if (choice(20480, 23, 0).rows || choice(20480, 64, 32).rows != 32 ||
-        choice(20480, 63, 64).rows != 48 || choice(20480, 64, 64).rows != 64) return false;
+    // A pure copy runs the same legal rows as fixed-64, from cold start and through
+    // partial pages in every cost band. No narrow draft is needed on these steps.
+    for (auto kv : {513u, 8192u, 32768u}) {
+        for (uint32_t rows = 17; rows <= 64; ++rows) {
+            if (!h.full_width_probe() || choice(kv, rows, 0).rows != rows ||
+                choice(kv, rows, 64).rows != rows || choice(kv, rows, 32).rows != std::min(rows, 32u)) return false;
+            h.observe(rows, rows - 1);
+        }
+    }
+    h = {};
     for (uint32_t cap : {0u, 32u, 64u}) {
         if (choose_wide(h, 20480, 64, cap, copy_gate_min_match - 1, narrow, 0).rows) return false;
     }
@@ -234,7 +240,19 @@ static bool check_wide_policy() {
     if (h.size != 8 || h.next != 2 || choice(20480, 64, 0).rows != 64) return false;
     for (unsigned i = 0; i < 8; ++i) h.observe(64, 0);
     if (!choice(20480, 64, 0).lost_to_narrow || choice(20480, 64, 0).rows) return false;
+    // Price against scalar decode. Only completed narrow steps age the stale observations.
+    h.narrow_rate = h.horizon_rate(1, 1, nullptr, 0);
+    for (unsigned i = 0; i < wide_model.reprobe_after; ++i) {
+        if (!choose_wide(h, 32768, 63, 0, copy_gate_min_match, h.narrow_rate, wide_draft_ms).lost_to_narrow)
+            return false;
+        h.narrow(1, 1, nullptr, 1);
+    }
+    if (choice(32768, 63, 0).rows != 63) return false;
+    h.observe(63, 62);
+    if (h.narrow_steps || choice(32768, 64, 0).rows != 64) return false;
+
     h = {};
+    h.observe(64, 23);
     auto best = choice(20480, 64, 0);
     narrow = best.rate / 1.049;
     if (!choice(20480, 64, 0).lost_to_narrow) return false;
@@ -244,7 +262,7 @@ static bool check_wide_policy() {
     // A cached loss cannot override a current winning horizon. Charging the
     // same candidate to a wide step can also reverse a near-break-even bet.
     h.narrow_rate = 0.03;
-    if (choose_wide(h, 20480, 64, 0, copy_gate_min_match, 0.07, 0).rows) return false;
+    if (choose_wide(h, 20480, 64, 0, copy_gate_min_match, best.rate * 2, 0).rows) return false;
     if (choose_wide(h, 20480, 64, 0, copy_gate_min_match, best.rate / 1.051, wide_draft_ms).rows) return false;
 
     DSparkDraftTree tree{};
@@ -260,6 +278,11 @@ static bool check_wide_policy() {
     if (stats.bets[0] != 2 || stats.kept[0] != 23 || stats.bets[4] != 1 || stats.kept[4] != 31 ||
         stats.censored != 1 || stats.elapsed_us != 1600) return false;
 
+    stats.commit(63, 62, 200);
+    if (stats.bets[4] != 2 || stats.kept[4] != 93 || stats.elapsed_us != 1800) return false;
+    // The exact available width also competes on the scored (non-probe) route.
+    for (unsigned i = 0; i < 8; ++i) h.observe(64, 62);
+    if (h.full_width_probe() || choice(8192, 63, 0).rows != 63) return false;
     return true;
 }
 

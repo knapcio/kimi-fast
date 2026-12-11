@@ -682,6 +682,7 @@ typedef struct {
     uint32_t  total_releases;
     uint32_t  total_prefix_hits;
     uint32_t  stochastic_acquires;
+    uint32_t  first_stop;
 } MockBatchHandle;
 
 static const uint32_t SCRIPT[] = { REPLY_TOKENS };
@@ -699,6 +700,7 @@ static void write_stats(const MockBatchHandle* h) {
     fprintf(f, "max_c=%u\nlive=%u\nacquires=%u\nreleases=%u\nprefix_hits=%u\nstochastic=%u\n",
             h->max_observed_c, live, h->total_acquires, h->total_releases,
             h->total_prefix_hits, h->stochastic_acquires);
+    fprintf(f, "first_stop=%u\n", h->first_stop);
     fclose(f);
 }
 
@@ -964,6 +966,14 @@ int32_t kimi_fast_batch_step(
     }
     write_stats(h);
     return KIMI_BATCH_OK;
+}
+
+int32_t kimi_fast_batch_step_wide_stops(KimiFastHandle* handle, const uint32_t* ids, uint32_t n,
+                                       KimiBatchSeqResult* out, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS],
+                                       const uint32_t* stops, uint32_t n_stops) {
+    (void)tail;
+    if (n == 1 && n_stops) ((MockBatchHandle*)handle)->first_stop = stops[0];
+    return kimi_fast_batch_step(handle, ids, n, out);
 }
 
 int32_t kimi_fast_seq_release(KimiFastHandle* handle, uint32_t seq_id) {
@@ -1273,6 +1283,8 @@ async fn chat_usage_xtml_boundaries() {
             }
         }
     }
+    let stats = std::fs::read_to_string(tmp.join("batch_stats.txt")).unwrap();
+    assert_eq!(parse_stat(&stats, "first_stop"), state.tokenizer.stop_ids()[0]);
     drop(state);
     std::fs::remove_dir_all(tmp).unwrap();
 }

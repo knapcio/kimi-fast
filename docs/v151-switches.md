@@ -27,8 +27,8 @@ configuration, for A/B runs).
   64K/128K, identical outputs, 270 MiB reserved per rank at boot instead of 432 MiB); `KIMI_VISION` (image input built
   in, front cargo feature `KIMI_VISION` likewise default on; images are served only when `vision.kimi` lies next to
   the rank-0 pack and the memory plan fits, so without the pack the engine stays text-only; text-path device code
-  unchanged, see below); `KIMI_WIDE_COPY_ADAPTIVE` (per-sequence wide-copy bet of 24/32/40/48/64 rows chosen by
-  expected accepted tokens per millisecond, host-side and lossless; against the same build with it off: quick outputs
+  unchanged, see below); `KIMI_WIDE_COPY_ADAPTIVE` (per-sequence wide-copy bet of 24/32/40/48/64 rows or the exact legal width chosen by
+  expected accepted tokens per millisecond, host-side and lossless; in the original pre-fix comparison against the same build with it off: quick outputs
   identical 30/30, agentic benchmark 990.1 points / 35.8 tok/s / 462.1 s against 943.3 / 33.8 / 490.5 s, one-stream
   copy test slightly slower, 96–104 against 104–108 tok/s; `KIMI_WIDE_COPY_FIXED_CAP=32` or `64` fixes the cap for A/B
   builds); and for `--turbo` only `KIMI_TURBO_DECODE_DYNK` and `KIMI_TURBO_EDV_SPECIAL_GUARD` (fixed 75 %: RealMark
@@ -47,7 +47,7 @@ configuration, for A/B runs).
 
 Layout `KIMIV819`, 240 bytes, compared byte for byte at startup (rank 0 broadcasts, every follower acks). The NVMe
 prefix-cache key hashes a canonical copy of the first 136 bytes (`KIMIV807` layout, unchanged). Pinned by
-`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0x420e45f1` and NVMe fingerprint crc
+`bench/test_startup_digest_host`: the `v1.6.0` default build's wire bytes crc `0x2b7bd2e6` and NVMe fingerprint crc
 `0x80295202` (`v1.5.2`: `0x5f09149c` / `0x44986f72`; `v1.5.1` default build: wire crc `0xac174627`). The fingerprint
 differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` default build use) by
 `KIMI_PARTIAL_TIP_CACHE` (`switch_flags` bit 12) and `KIMI_WIDE_DECODE_FAST` (`use_prefill_v7` bit 4), so the default
@@ -175,7 +175,8 @@ requests are scheduled as before and batch with image requests; one image reques
 injection until its last image row is prefilled (a second one gets the prefix-wait status and retries).
 `KIMI_WIDE_COPY_ADAPTIVE` (`work/a151-n18-widecopy-bet`) changes copy proposals, so scheduling: it claims no
 `switch_flags` bit (the word is full) but adds its revision above and sets StartupDigest `sam_bypass` bits 1..2 (copy
-policy 1 adaptive, 2 / 3 fixed 32 / 64), which the NVMe fingerprint masks out because the stored KV does not change.
+policy 1 adaptive, 2 / 3 fixed 32 / 64). Bit 3 identifies the stop-aware proposal format for all modes. Bits 4..31 carry
+a hash of the wide levels, context bands, timing and survival coefficients, and re-probe interval. The NVMe fingerprint retains only bit 0 of this word.
 No branch held back from `v1.6.0` claims a policy bit.
 
 | Bit | Switch |

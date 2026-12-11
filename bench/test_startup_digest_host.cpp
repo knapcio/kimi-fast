@@ -98,7 +98,7 @@ StartupDigest all_off_build_digest(kimi_v7::DownBuild down = kimi_v7::DownBuild:
     d.dspark_nvfp4 = fbits(0.45f);
     d.mla_mirror_window = 0u;
     d.sam_enabled = 1u;
-    d.sam_bypass = 1u;
+    d.sam_bypass = 1u | kimi::kStartupCopyStopLimit;
     d.sam_ready = 1u;
     d.temp_bits = fbits(0.0f);
     d.seed_lo = 42u;
@@ -220,7 +220,7 @@ constexpr uint32_t kAllOffFingerprintCrc = 0x06a76a15u;  // crc32c(fingerprint i
 // all-off ones except word 12 (KIMI_PARTIAL_TIP_CACHE) and word 19 (use_prefill_v7 bit 4, KIMI_WIDE_DECODE_FAST).
 // v1.5.2's default build had wire crc 0x5f09149c and fingerprint crc 0x44986f72 (word 19 only); v1.5.1's had wire crc
 // 0xac174627 and the all-off fingerprint.
-constexpr uint32_t kDefaultWireCrc = 0x420e45f1u;
+constexpr uint32_t kDefaultWireCrc = 0x2b7bd2e6u;
 constexpr uint32_t kDefaultFingerprintWords[34] = {
     0x56383037u, 0x4b494d49u, 0x00000006u, 0x0000005du, 0x00000001u, 0x00000001u,
     0x00001000u, 0x00000006u, 0x00000004u, 0x00000005u, 0x00000001u, 0x3ee66666u,
@@ -232,7 +232,7 @@ constexpr uint32_t kDefaultFingerprintWords[34] = {
 constexpr uint32_t kDefaultFingerprintCrc = 0x80295202u;
 constexpr uint32_t kDefaultShortPriorCrc = 0x55ac4362u;
 // crc32c of all 240 wire bytes of the all-off build above (KIMIV819 layout; switch_flags and profile_every 0).
-constexpr uint32_t kAllOffWireCrc = 0x2b5ab2c8u;
+constexpr uint32_t kAllOffWireCrc = 0x62d0e6adu;
 
 uint32_t fingerprint_crc(const StartupDigest& d) {
     const StartupDigest fp = kimi::startup_digest_fingerprint_input(d, default_cache_key());
@@ -431,6 +431,7 @@ void test_fingerprint_pinned() {
     const StartupDigest d = all_off_build_digest();
     uint32_t wire[34];
     std::memcpy(wire, &d, sizeof(wire));
+    wire[offsetof(StartupDigest, sam_bypass) / 4] &= ~kimi::kStartupCopyStopLimit;
     for (uint32_t i = 2u; i < 34u; i++) {
         CHECK(wire[i] == kLegacyWireWords[i], "all-off wire word %u = 0x%08x, was 0x%08x", i, wire[i],
               kLegacyWireWords[i]);
@@ -1513,6 +1514,34 @@ static void test_switch_bits() {
     std::printf("  decision-policy version of this build: %u (0x%x)\n", v, v);
 }
 
+static void test_copy_model_digest() {
+    // Change one policy input at a time. Rank agreement must fail, while the
+    // historical NVMe fingerprint and the low mode/bypass bits stay identical.
+    auto check_model = [](const kimi::spec_boost::WideCopyModel& model) {
+        auto root = default_build_digest(), peer = root;
+        peer.sam_bypass = (root.sam_bypass & 1u) | kimi::startup_copy_policy_bits(0, model);
+        CHECK(!kimi::startup_records_match(root, peer), "wide model skew passed startup");
+        CHECK((root.sam_bypass & 7u) == (peer.sam_bypass & 7u) && same_fingerprint_input(root, peer),
+              "wide model changed mode or NVMe key");
+    };
+    auto model = kimi::spec_boost::wide_model;
+    for (auto& level : model.levels) { ++level; check_model(model); --level; }
+    for (auto& band : model.bands) { ++band; check_model(model); --band; }
+    for (auto& band : model.verify_us)
+        for (auto& coefficient : band) { ++coefficient; check_model(model); --coefficient; }
+    for (auto* field : {&model.draft_us, &model.bypass_us, &model.reprobe_after, &model.initial_narrow_tokens}) {
+        ++*field; check_model(model); --*field;
+    }
+    for (auto& end : model.prior_ends) { ++end; check_model(model); --end; }
+    for (auto* field : {&model.short_decay, &model.prior_weight, &model.narrow_margin,
+                        &model.long_prior[0], &model.long_prior[1], &model.long_prior[2], &model.long_prior[3]}) {
+        const double saved = *field;
+        *field = saved + .125;
+        check_model(model);
+        *field = saved;
+    }
+}
+
 int main() {
     test_pipeline_wire_layout();
     test_pipeline_check_vote();
@@ -1523,6 +1552,7 @@ int main() {
     test_pass_band_encoding();
     test_horizon_collision();
     test_dspark_prior();
+    test_copy_model_digest();
     test_fingerprint_pinned();
     test_turbo_prefill_dynk();
     test_turbo_decode_dynk();

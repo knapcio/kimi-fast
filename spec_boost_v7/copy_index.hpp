@@ -20,6 +20,16 @@ inline uint32_t copy_row_limit(uint32_t pos, uint32_t context, uint32_t limit, u
     return limit;
 }
 
+// Only matching draft tokens can take verification past a sampled stop. A differing
+// target sample already ends the chain. Count the row that emits the stop (its input is
+// the preceding token), so KV, recurrent state and next input agree with scalar decode.
+inline uint32_t copy_commit_limit(const uint32_t* drafts, uint32_t rows,
+                                  const uint32_t* stops, uint32_t n_stops) {
+    for (uint32_t i = 0; n_stops && i + 1 < rows; ++i)
+        if (std::find(stops, stops + n_stops, drafts[i]) != stops + n_stops) return i + 1;
+    return rows;
+}
+
 // Tokens the live tail shares with the text that precedes a copy source: the length of the common suffix of
 // history[0, n) and history[0, src), counted up to `cap`. A source CopyIndex::propose() returns shares at least its
 // eight index tokens.

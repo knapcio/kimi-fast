@@ -19,6 +19,8 @@
 #include "sched_internal.h"
 #include "restore_ancestors.h"
 #include "prefill_pick.h"
+#include "../src/remote_kv_cache.h"
+#include "../spec_boost_v7/copy_index.hpp"
 #include "../src/batch_step_control.h"
 
 #include <algorithm>
@@ -167,6 +169,86 @@ struct StepControlEngine {
     int32_t sync_ctrl_status(int32_t rc) { CHECK(rc != KIMI_BATCH_OK); return rc; }
     friend void stop_control_mesh(StepControlEngine* e, int32_t) { e->comm->fault = COMM_V5_ERR_STOPPED; }
 };
+
+// Run the same proposal, wire decoding and commit builder as the two ranks. The
+// stop is the final sample; the KDA root and KV path end on its predecessor.
+void test_copy_stop_commit() {
+    SchedRowDesc rows[64]{};
+    uint32_t drafts[63], samples[64], emitted[64];
+    for (unsigned i = 0; i < 64; ++i) {
+        rows[i].token_id = 100 + i;
+        rows[i].kda_out_slot = 600 + i;
+        samples[i] = 101 + i;
+        if (i < 63) drafts[i] = samples[i];
+    }
+    const uint32_t stops[] = {144, 120};
+    for (uint32_t width : {24u, 64u}) {
+        using kimi::ctrl::WideCopyPlan;
+        WideCopyPlan leader{width, kimi::spec_boost::copy_commit_limit(drafts, width, stops, 2), true}, peer{};
+        CHECK(WideCopyPlan::decode(leader.word(), peer) && peer.rows == width && peer.needs_horizon);
+        SchedSeqCommitReq commit{};
+        CHECK(kimi::commit_copy_prefix(rows, 0, peer.commit_limit, samples, commit, emitted) == 20);
+        CHECK(commit.accepted_count == 20 && commit.winning_kda_slot == 619 && commit.bonus_token == 120);
+        for (unsigned i = 0; i < commit.accepted_count; ++i)
+            CHECK(commit.accepted_rows[i] == i && commit.accepted_tokens[i] == 100 + i && emitted[i] == 101 + i);
+        samples[0] = 144; // an unexpected stop is already a target mismatch
+        CHECK(kimi::commit_copy_prefix(rows, 0, peer.commit_limit, samples, commit, emitted) == 1);
+        CHECK(commit.winning_kda_slot == 600 && commit.bonus_token == 144);
+        samples[0] = 101;
+        CHECK(kimi::spec_boost::copy_commit_limit(drafts, width, nullptr, 0) == width);
+    }
+}
+
+void test_copy_handoff_refusal() {
+    auto e = make_engine(64);
+    const auto sid = run_prefill(e.get(), make_prompt(kPage, 17));
+    CHECK(sid != SCHED_INVALID_SEQ);
+    if (sid == SCHED_INVALID_SEQ) return;
+    auto& seq = e->seqs[sid];
+    const auto pages = seq.kv_pages;
+    const auto root = seq.kda_root_slot;
+    // Keep the root shared even if its cache entry is evicted. Occupy every other slot.
+    e->kda_pool.retain(root);
+    while (!e->kda_pool.free_list.empty()) e->kda_pool.alloc_slot();
+    const auto free_pages = e->kv_pool.repl_free;
+    for (unsigned retry = 0; retry < 2; ++retry) {
+        uint32_t slot, need;
+        CHECK(sched_v7_c1_prepare_step(e.get(), sid, kPage + 1, 0, 0, &slot, &need, 0) == SCHED_OK);
+        CHECK(seq.kv_pages.size() == pages.size() + 1);
+        bool wide = false;
+        int rc = kimi::ctrl::verify_or_handoff_copy(e.get(), sid, pages.size(), wide,
+            [&] { wide = true; return KIMI_BATCH_OK; },
+            [&] {
+                const auto st = sched_v7_prepare_writable_kda_root(e.get(), sid, &slot, 0);
+                return st == SCHED_ERR_ADMISSION ? KIMI_BATCH_ERR_ADMISSION : KIMI_BATCH_ERR_STATE;
+            });
+        CHECK(rc == KIMI_BATCH_ERR_ADMISSION && seq.kv_pages == pages && e->kv_pool.repl_free == free_pages);
+        CHECK(seq.kda_root_slot == root && seq.committed_pos == kPage);
+    }
+}
+
+void test_copy_handoff_ticket() {
+    kimi::rkv::Ticket state;
+    uint64_t generation = 0;
+    uint32_t fills = 0, previous_epoch = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        bool wide = false;
+        auto probe = [&] { ++generation; wide = true; return KIMI_BATCH_OK; };
+        auto copy = [&] {
+            CHECK(state.open);
+            const auto epoch = state.pass_epoch(7);
+            fills += epoch != previous_epoch;
+            previous_epoch = epoch;
+            state.pass_launched();
+            return KIMI_BATCH_OK;
+        };
+        auto step = [&] { return kimi::ctrl::verify_or_handoff_copy(nullptr, 7, 0, wide, probe, copy); };
+        CHECK(kimi::ctrl::run_with_decode_ticket(kimi::rkv::TicketStep(state, 7, &generation, nullptr, nullptr),
+                                                step) == KIMI_BATCH_OK);
+        CHECK(state.continues(7, generation));
+    }
+    CHECK(fills == 1);
+}
 
 void test_decode_step_control_messages() {
     for (uint32_t context : {65536u, 131072u}) {
@@ -1969,6 +2051,9 @@ int main(int argc, char** argv) {
     CHECK(sched_v7_decision_policy_version(0u) == SCHED_V7_DECISION_POLICY_VERSION);
     CHECK(sched_v7_decision_policy_version(1u) ==
           SCHED_V7_DECISION_POLICY_VERSION + SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP + 2u);
+    test_copy_stop_commit();
+    test_copy_handoff_refusal();
+    test_copy_handoff_ticket();
     test_decode_step_control_messages();
     test_short_requests_window();
     test_shared_entry_kept();

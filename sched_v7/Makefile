@@ -103,12 +103,12 @@ test_onepass_sched_near_tail_host: test_onepass_sched_host.cpp prefill_plan.h li
 
 # Scheduler test of replicated head pages (eviction of cached replicated leaves at admission) on the metadata-only
 # scheduler: needs the CUDA toolkit (headers, cudart) but no GPU.
-test_repl_head_sched_host: test_repl_head_sched_host.cpp ../src/batch_step_control.h ../src/engine_ctrl.h ../comm_v5/kimi_comm_v5.h prefill_pick.h restore_ancestors.h tip_retry.h libkimi_sched_v7.a $(FLAGS_STAMP)
+test_repl_head_sched_host: test_repl_head_sched_host.cpp ../src/wide_copy_step.h ../src/remote_kv_cache.h ../spec_boost_v7/copy_index.hpp ../src/batch_step_control.h ../src/engine_ctrl.h ../comm_v5/kimi_comm_v5.h prefill_pick.h restore_ancestors.h tip_retry.h libkimi_sched_v7.a $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) $< libkimi_sched_v7.a $(LDFLAGS) -o $@
 
 ifeq ($(HOST_STUBS),1)
 # Compile the production page allocator, radix cache and scheduler with device calls trapped.
-test_kv_admission_cpu: test_repl_head_sched_host.cpp ../src/batch_step_control.h ../src/engine_ctrl.h ../comm_v5/kimi_comm_v5.h prefill_pick.h tip_retry.h restore_ancestors.h seq_pool.cpp prefix_cache.cpp batch_sched.cpp \
+test_kv_admission_cpu: test_repl_head_sched_host.cpp ../src/wide_copy_step.h ../src/remote_kv_cache.h ../spec_boost_v7/copy_index.hpp ../src/batch_step_control.h ../src/engine_ctrl.h ../comm_v5/kimi_comm_v5.h prefill_pick.h tip_retry.h restore_ancestors.h seq_pool.cpp prefix_cache.cpp batch_sched.cpp \
                        test_cuda_stubs.h sched_internal.h ../include/kimi_retained_memory.h sched_v7.h sched_page.h cold_prefix.h sched_policy_version.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -I../spec_boost_v7/host_stubs -D__host__= -D__device__= \
 	    -include test_cuda_stubs.h $(filter %.cpp,$^) -o $@

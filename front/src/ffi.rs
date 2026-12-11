@@ -427,6 +427,9 @@ type FnBatchStepWide = unsafe extern "C" fn(
     *mut KimiBatchSeqResult,
     *mut BatchTail,
 ) -> i32;
+type FnBatchStepWideStops = unsafe extern "C" fn(
+    *mut KimiFastHandle, *const u32, u32, *mut KimiBatchSeqResult, *mut BatchTail, *const u32, u32,
+) -> i32;
 type FnSeqRelease = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> i32;
 type FnSeqSetLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32, u32) -> i32;
 type FnSeqStepLogprobs =
@@ -446,6 +449,7 @@ struct BatchVtable {
     acquire_images_hashed: Option<FnAcquireImagesHashed>,
     seq_acquire: FnSeqAcquire,
     batch_step: FnBatchStep,
+    batch_step_wide_stops: Option<FnBatchStepWideStops>,
     batch_step_wide: Option<FnBatchStepWide>,
     seq_release: FnSeqRelease,
     seq_set_logprobs: Option<FnSeqSetLogprobs>,
@@ -666,6 +670,9 @@ impl KimiFastLib {
                             batch_step: unsafe {
                                 std::mem::transmute::<*mut c_void, FnBatchStep>(step)
                             },
+                            batch_step_wide_stops: opt_sym("kimi_fast_batch_step_wide_stops").map(|ptr| unsafe {
+                                std::mem::transmute::<*mut c_void, FnBatchStepWideStops>(ptr)
+                            }),
                             batch_step_wide: opt_sym("kimi_fast_batch_step_wide").map(
                                 |ptr| unsafe {
                                     std::mem::transmute::<*mut c_void, FnBatchStepWide>(ptr)
@@ -2051,7 +2058,12 @@ fn run_batch_worker(
         let mut tails = [[0; BATCH_TAIL_TOKENS]; KIMI_BATCH_MAX_CONCURRENCY];
         // Safety: the worker owns the handle and both output arrays cover every active sequence.
         let rc = unsafe {
-            if let Some(step) = vtable.batch_step_wide {
+            if let Some(step) = vtable.batch_step_wide_stops {
+                // A wide bet is possible only for a single stepped sequence.
+                let stops = if n_active == 1 { active[first_member].stop_ids.as_slice() } else { &[] };
+                step(guard.handle, seq_ids.as_ptr(), n_active as u32, results.as_mut_ptr(),
+                     tails.as_mut_ptr(), stops.as_ptr(), stops.len() as u32)
+            } else if let Some(step) = vtable.batch_step_wide {
                 step(
                     guard.handle,
                     seq_ids.as_ptr(),
@@ -2115,7 +2127,7 @@ fn run_batch_worker(
         let mut finished_indices: Vec<usize> = Vec::new();
         for (res_idx, res) in results.iter().take(n_active).enumerate() {
             let active_idx = first_member + routes[res_idx];
-            let tail: &[u32] = if vtable.batch_step_wide.is_some() {
+            let tail: &[u32] = if vtable.batch_step_wide_stops.is_some() || vtable.batch_step_wide.is_some() {
                 &tails[res_idx]
             } else {
                 &[]
@@ -3281,6 +3293,7 @@ mod tests {
                     acquire_images_hashed: None,
                     seq_acquire,
                     batch_step,
+                    batch_step_wide_stops: None,
                     batch_step_wide: None,
                     seq_release,
                     seq_set_logprobs: None,

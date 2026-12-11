@@ -1121,6 +1121,7 @@ struct KimiEngine {
     void invalidate_dspark_prime() { c1_prime.invalidate(); }
 
     size_t wide_kda_extra_per_layer = 0u;
+    uint32_t wide_commit_limit = KIMI_MAX_VERIFY_ROWS;
     bool wide_results = false;
     uint32_t result_tail[SCHED_MAX_SEQS][KIMI_BATCH_TAIL_TOKENS]{};
 
@@ -1163,7 +1164,7 @@ struct KimiEngine {
         }
         if (has_ctrl && !(cfg.rank ? kimi_comm_v5_recv_ctrl(comm, &rows, sizeof(rows))
                                    : kimi_comm_v5_bcast_ctrl(comm, &rows, sizeof(rows)))) return false;
-        if (rows > available || (rows && std::find(std::begin(spec_boost::wide_levels),
+        if (rows > available || (rows && rows != available && std::find(std::begin(spec_boost::wide_levels),
                 std::end(spec_boost::wide_levels), rows) == std::end(spec_boost::wide_levels))) return false;
         m.copy_count = rows;
         copy_needs_horizon = false;
@@ -1174,7 +1175,7 @@ struct KimiEngine {
         if (!adaptive_wide || !m.copy_bet.rows) return;
         const auto& bet = m.copy_bet;
         m.copy_count = std::min(bet.rows, limit);
-        if (m.copy_count < spec_boost::wide_levels[0] || bet.match < spec_boost::copy_gate_min_match ||
+        if (m.wide_history.full_width_probe() || bet.match < spec_boost::copy_gate_min_match ||
             KIMI_WIDE_COPY_FIXED_CAP) {
             record_copy_choice(m, spec_boost::choose_wide(m.wide_history, m.committed_pos(), m.copy_count,
                 KIMI_WIDE_COPY_FIXED_CAP, bet.match, m.wide_history.narrow_rate, 0));

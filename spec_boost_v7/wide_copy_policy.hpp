@@ -1,24 +1,27 @@
 // Fixed-storage survival estimate for a sequence's speculative copy continuations.
 #pragma once
 #include "copy_index.hpp"
+#include "wide_copy_model.hpp"
 #include "spec_horizon.hpp"
 #include <cstdio>
 
 namespace kimi::spec_boost {
 
-inline constexpr uint32_t wide_levels[] = {24, 32, 40, 48, 64};
-inline constexpr uint32_t wide_long_context = 20u * 1024u;
-inline constexpr unsigned wide_levels_n = sizeof(wide_levels) / sizeof(*wide_levels);
-
-// Median one-pass candidate time, including readback. The narrow horizon fit already includes it.
-inline constexpr double wide_draft_ms = 5.0;
-
 struct WideHistory {
     uint8_t rows[8]{}, kept[8]{}, size{}, next{};
     // Three output tokens for a six-row horizon until the first narrow commit.
-    double narrow_rate = 3.0 / kHorizonStepMs;
+    double narrow_rate = double(wide_model.initial_narrow_tokens) / kHorizonStepMs;
+    uint32_t narrow_steps{};  // committed narrow steps since the last wide observation
+
+    // Start at the fixed width and continue at that width while the target copies.
+    // After divergence, price against the live horizon until another probe succeeds.
+    bool full_width_probe() const {
+        const auto last = (next + 7u) % 8u;
+        return !size || kept[last] + 1u == rows[last] || narrow_steps >= wide_model.reprobe_after;
+    }
 
     void observe(uint32_t launched, uint32_t accepted) {
+        narrow_steps = 0;
         rows[next] = uint8_t(launched);
         kept[next] = uint8_t(accepted);
         next = (next + 1u) % 8u;
@@ -40,14 +43,14 @@ struct WideHistory {
     void narrow(uint32_t logical, uint32_t launched, const DSparkDraftTree* tree, uint32_t emitted) {
         SpecHorizonPolicy p{};
         p.static_buckets = false;
+        if (narrow_steps < wide_model.reprobe_after) ++narrow_steps;
         narrow_rate = horizon_rate(logical, launched, tree, emitted / spec_horizon_step_cost(launched, p));
     }
 };
 
 // Wide-verify fits in microseconds (intercept, per launched row). Refit on current silicon.
 inline double wide_ms(uint32_t rows, uint32_t kv) {
-    constexpr uint32_t us[][2] = {{26000, 6690}, {120000, 6100}, {110000, 8570}};
-    const auto& band = us[kv < 2048 ? 0 : kv < wide_long_context ? 1 : 2];
+    const auto& band = wide_model.verify_us[kv < wide_model.bands[0] ? 0 : kv < wide_model.bands[1] ? 1 : 2];
     return (band[0] + rows * band[1]) * 0.001;
 }
 
@@ -64,9 +67,13 @@ inline WideChoice choose_wide(const WideHistory& h, uint32_t kv, uint32_t availa
                               uint32_t match, double narrow_rate, double draft_ms) {
     WideChoice best{0, 0, narrow_rate, false};
     const uint32_t cap = fixed_cap ? std::min(fixed_cap, available) : available;
-    if (cap < wide_levels[0] || match < copy_gate_min_match) return best;
+    if (cap <= CopyIndex::min_draft || cap > CopyIndex::max_rows || match < copy_gate_min_match) return best;
+    if (h.full_width_probe()) {
+        best.rows = cap;
+        best.rate = cap / (wide_ms(cap, kv) + draft_ms);
+        return best;
+    }
     double km = 1, short_prior = 1, expected = 1;
-    constexpr double decay = 0.9798900904714711; // 0.85^(1/8)
     unsigned level = 0;
     for (uint32_t k = 1; k < cap && level < wide_levels_n; ++k) {
         unsigned risk = 0, failures = 0;
@@ -76,24 +83,23 @@ inline WideChoice choose_wide(const WideHistory& h, uint32_t kv, uint32_t availa
             failures += k > h.kept[i];
         }
         if (risk) km *= double(risk - failures) / risk;
-        short_prior *= decay;
+        short_prior *= wide_model.short_decay;
         double prior = short_prior;
-        if (kv >= wide_long_context) {
-            if (k <= 4) prior = 1.0;
-            else if (k <= 24) prior = 0.6;
-            else if (k <= 31) prior = 0.05;
-            else prior = 0.0;
+        if (kv >= wide_model.bands[1]) {
+            const auto& ends = wide_model.prior_ends;
+            prior = wide_model.long_prior[std::lower_bound(std::begin(ends), std::end(ends), k) - ends];
         }
-        expected += (2 * prior + h.size * km) / (2 + h.size);
-        if (k + 1 != wide_levels[level]) continue;
-        const uint32_t rows = wide_levels[level++];
+        expected += (wide_model.prior_weight * prior + h.size * km) / (wide_model.prior_weight + h.size);
+        const uint32_t rows = k + 1;
+        if (rows == wide_levels[level]) ++level;
+        else if (rows != cap) continue;
         const double rate = expected / (wide_ms(rows, kv) + draft_ms);
         if (fixed_cap || rate > best.rate) {
             best.rate = rate;
             best.rows = rows;
         }
     }
-    if (!fixed_cap && best.rate <= best.narrow * 1.05) {
+    if (!fixed_cap && best.rate <= best.narrow * wide_model.narrow_margin) {
         best.lost_to_narrow = true;
         best.rows = 0;
     }
@@ -106,11 +112,12 @@ struct WideCounters {
 
     void commit(uint32_t rows, uint32_t accepted, uint64_t us) {
         for (unsigned i = 0; i < wide_levels_n; ++i) {
-            if (wide_levels[i] != rows) continue;
+            if (rows > wide_levels[i]) continue;
             ++bets[i];
             kept[i] += accepted;
             censored += accepted + 1 == rows;
             elapsed_us += us;
+            break;
         }
     }
 

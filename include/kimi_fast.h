@@ -194,7 +194,7 @@ KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t kv
 #endif
 
 #if KIMI_WIDE_COPY_ADAPTIVE
-// Committed bets by row count (24, 32, 40, 48, 64), followed by accepted draft tokens in that order.
+// Committed bets by row-count upper bound (24, 32, 40, 48, 64), followed by accepted drafts in those buckets.
 KimiFastStatus kimi_fast_wide_copy_histogram(KimiFastHandle* h, uint64_t out[10]);
 #endif
 

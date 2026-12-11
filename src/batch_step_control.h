@@ -1,5 +1,6 @@
 #pragma once
 
+#include "wide_copy_step.h"
 #include "engine_ctrl.h"
 #include "../comm_v5/kimi_comm_v5.h"
 #include "../sched_v7/tip_retry.h"
@@ -10,7 +11,7 @@ namespace kimi::ctrl {
 // Rank zero owns the copy proposal. All ranks enter the same target path even
 // when only rank zero has a corpus match. The small no-copy packet stays fixed.
 template<class Engine>
-bool broadcast_batch_step(Engine& e, const uint32_t* ids, uint32_t count) {
+bool broadcast_batch_step(Engine& e, const uint32_t* ids, uint32_t count, WideCopyPlan plan = {}) {
     struct {
         CtrlCmd cmd;
         uint32_t words[KIMI_BATCH_MAX_CONCURRENCY + 4u * KIMI_MAX_VERIFY_ROWS];
@@ -18,15 +19,11 @@ bool broadcast_batch_step(Engine& e, const uint32_t* ids, uint32_t count) {
     packet.cmd = {CTRL_BATCH_STEP, 0, count, uint32_t(e.wide_results)};
     std::copy_n(ids, count, packet.words);
     size_t words = count;
-    if (e.wide_results) {
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t rows = e.copy_rows(ids[i], KIMI_MAX_VERIFY_ROWS);
-            if (!rows) continue;
-            packet.cmd.seq_id |= 1u << i;
-            packet.words[words++] = rows;
-            std::copy_n(e.batch_seqs[ids[i]].copy_tokens, rows - 1, packet.words + words);
-            words += rows - 1;
-        }
+    if (plan.rows) {
+        packet.cmd.seq_id = 1u; // only the single stepped sequence may have a wide proposal
+        packet.words[words++] = plan.word();
+        std::copy_n(e.batch_seqs[ids[0]].copy_tokens, plan.rows - 1, packet.words + words);
+        words += plan.rows - 1;
     }
     return kimi_comm_v5_bcast_ctrl(e.comm, &packet, sizeof(CtrlCmd) + words * sizeof(uint32_t)) != 0;
 }

@@ -71,7 +71,6 @@ static bool check_route(const kimi::KimiEngine& e, uint32_t sid, Shape s, const 
         return !rows && m.wide_stats.refused == 1 && r.drafted_tokens > 0 &&
                e.prev_draft_tree.beam_passes_used > 0 && e.prev_draft_tree.num_nodes == r.drafted_tokens + 1;
     }
-    if (s.proposal < 24) return !rows && r.drafted_tokens < KIMI_MAX_DECODE_M;
     if (!rows || m.wide_history.rows[0] != rows || m.wide_history.kept[0] != r.accepted_draft_tokens) return false;
     if (!KIMI_WIDE_COPY_FIXED_CAP && s.proposal == 64 && rows >= s.proposal) return false;
 #endif

@@ -1755,7 +1755,7 @@ struct EngineInit {
             local_d.dspark_nvfp4          = dspark_2pass_c0_bits;
             local_d.mla_mirror_window     = 0u;
             local_d.sam_enabled           = eng->sam_enabled ? 1u : 0u;
-            local_d.sam_bypass            = eng->sam_bypass_enabled ? 1u : 0u;
+            local_d.sam_bypass            = kimi::kStartupCopyStopLimit | uint32_t(eng->sam_bypass_enabled);
 #if KIMI_WIDE_COPY_ADAPTIVE
             local_d.sam_bypass |= kimi::startup_copy_policy_bits(KIMI_WIDE_COPY_FIXED_CAP);
 #endif
@@ -2990,7 +2990,7 @@ bool receive_batch_step(kimi::KimiEngine& e, const CtrlCmd& cmd, uint32_t* ids) 
     if (!kimi_comm_v5_recv_ctrl(e.comm, ids, cmd.count * sizeof(uint32_t))) return false;
     e.wide_results = cmd.start_pos != 0;
 #if KIMI_WIDE_COPY_ADAPTIVE
-    e.copy_needs_horizon = e.adaptive_wide && !KIMI_WIDE_COPY_FIXED_CAP && cmd.seq_id;
+    e.copy_needs_horizon = false;
 #endif
     for (uint32_t i = 0; i < cmd.count && e.wide_results; ++i) {
         if (ids[i] >= SCHED_MAX_SEQS) return false;
@@ -2998,11 +2998,18 @@ bool receive_batch_step(kimi::KimiEngine& e, const CtrlCmd& cmd, uint32_t* ids) 
         m.copy_history_len = uint32_t(m.all_tokens.size());
         m.copy_count = 0;
         if (!(cmd.seq_id & (1u << i))) continue;
-        uint32_t rows;
-        if (!kimi_comm_v5_recv_ctrl(e.comm, &rows, sizeof(rows)) ||
-            rows <= KIMI_MAX_DECODE_M || rows > KIMI_MAX_VERIFY_ROWS ||
-            !kimi_comm_v5_recv_ctrl(e.comm, m.copy_tokens, (rows - 1u) * sizeof(uint32_t))) return false;
-        m.copy_count = rows;
+        uint32_t word;
+        WideCopyPlan plan{};
+        if (!kimi_comm_v5_recv_ctrl(e.comm, &word, sizeof(word)) || !WideCopyPlan::decode(word, plan) ||
+            !kimi_comm_v5_recv_ctrl(e.comm, m.copy_tokens, (plan.rows - 1u) * sizeof(uint32_t))) return false;
+        e.wide_commit_limit = plan.commit_limit;
+#if KIMI_WIDE_COPY_ADAPTIVE
+        if (plan.needs_horizon && (!e.adaptive_wide || KIMI_WIDE_COPY_FIXED_CAP)) return false;
+        e.copy_needs_horizon = plan.needs_horizon;
+#else
+        if (plan.needs_horizon) return false;
+#endif
+        m.copy_count = plan.rows;
     }
     return true;
 }
@@ -3942,7 +3949,8 @@ static KimiFastStatus compare_c1_copy(kimi::KimiEngine* eng, const KimiStepState
     const bool buckets = !(eng->graphs_captured && !eng->ctx_pools.empty() && state.kv_len >= KIMI_IDX_KEEP);
     const uint32_t rows = state.active_rows;
     const uint32_t launch = kimi::spec_boost::spec_horizon_launch_rows(rows, buckets);
-    const double draft_ms = !tree ? 0.0 : bypassed ? 0.1 : kimi::spec_boost::wide_draft_ms;
+    const double draft_ms = !tree ? 0.0 : bypassed ? kimi::spec_boost::wide_model.bypass_us * .001
+                                                  : kimi::spec_boost::wide_draft_ms;
     if (!eng->finish_copy_choice(state.seq_id, rows, launch, tree, draft_ms)) return KIMI_FAST_ERR_RDMA;
     take_copy = eng->batch_seqs[state.seq_id].copy_count != 0;
     if (take_copy) return KIMI_FAST_OK;
@@ -6707,39 +6715,44 @@ static void c1_stop_mesh(void* ctx) {
 }
 #endif
 
-#if KIMI_WIDE_COPY_ADAPTIVE
 int32_t exec_isolated_copy(kimi::KimiEngine*, uint32_t, uint32_t, KimiBatchSeqResult*);
-#endif
 
-int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out_res) {
-    C1DecodeStep step{eng, sid, out_res};
-#if KIMI_REMOTE_KV_CACHE || KIMI_MLA_LOCAL_MIRROR || KIMI_MLA_RANK_PARTIAL_LSE
-#if KIMI_MLA_LOCAL_MIRROR
-    auto pass_step = eng->begin_mirror_step(sid, c1_stop_mesh);
-#else
-    kimi::rkv::TicketStep pass_step(eng->c1_pass_state, sid, &eng->c1_work_gen, c1_stop_mesh, eng);
-#endif
-    int32_t rc = step.prepare();
-    if (rc == KIMI_BATCH_OK) rc = step.reserve();
-#if KIMI_MLA_LOCAL_MIRROR_CHECK
-    const bool mirrored = rc == KIMI_BATCH_OK && step.sharded_dyn_step && eng->mirror_active(sid, step.prev_pos);
-#endif
-    if (rc == KIMI_BATCH_OK) rc = step.verify_and_commit();
-#if KIMI_MLA_LOCAL_MIRROR_CHECK
-    if (rc == KIMI_BATCH_OK && mirrored && eng->mirror_report(false) != KIMI_FAST_OK) rc = KIMI_BATCH_ERR_CUDA;
-#endif
-    pass_step.finish(rc == KIMI_BATCH_OK, rc == KIMI_BATCH_ERR_ADMISSION);
-#else
+static int32_t run_c1_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out) {
+    C1DecodeStep step{eng, sid, out};
     int32_t rc = step.prepare();
     if (rc != KIMI_BATCH_OK) return rc;
     rc = step.reserve();
     if (rc != KIMI_BATCH_OK) return rc;
-    rc = step.verify_and_commit();
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    const bool mirrored = step.sharded_dyn_step && eng->mirror_active(sid, step.prev_pos);
 #endif
 #if KIMI_WIDE_COPY_ADAPTIVE
-    if (rc == KIMI_BATCH_OK && step.take_copy) return exec_isolated_copy(eng, sid, step.prev_pos, out_res);
+    rc = kimi::ctrl::verify_or_handoff_copy(eng->sched, sid, step.info.num_kv_pages, step.take_copy,
+        [&] { return step.verify_and_commit(); },
+        [&] { return exec_isolated_copy(eng, sid, step.prev_pos, out); });
+    if (step.take_copy) return rc;  // the batched verifier checks its own mirror
+#else
+    rc = step.verify_and_commit();
+#endif
+#if KIMI_MLA_LOCAL_MIRROR_CHECK
+    if (rc == KIMI_BATCH_OK && mirrored && eng->mirror_report(false) != KIMI_FAST_OK) rc = KIMI_BATCH_ERR_CUDA;
 #endif
     return rc;
+}
+
+int32_t exec_batch_c1_fast_decode(kimi::KimiEngine* eng, uint32_t sid, KimiBatchSeqResult* out,
+                                  uint32_t copy_pos = UINT32_MAX) {
+    auto run = [&] {
+        return copy_pos == UINT32_MAX ? run_c1_decode(eng, sid, out) : exec_isolated_copy(eng, sid, copy_pos, out);
+    };
+#if KIMI_MLA_LOCAL_MIRROR
+    return kimi::ctrl::run_with_decode_ticket(eng->begin_mirror_step(sid, c1_stop_mesh), run);
+#elif KIMI_REMOTE_KV_CACHE || KIMI_MLA_RANK_PARTIAL_LSE
+    return kimi::ctrl::run_with_decode_ticket(
+        kimi::rkv::TicketStep(eng->c1_pass_state, sid, &eng->c1_work_gen, c1_stop_mesh, eng), run);
+#else
+    return run();
+#endif
 }
 
 // A concurrent prefill borrows the engine's sampling settings for its forward.
@@ -7095,23 +7108,17 @@ int32_t exec_isolated_copy(kimi::KimiEngine* eng, uint32_t sid, uint32_t pos, Ki
         int32_t rc = release_borrowed_arena(eng) ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
         unwind.armed = false;
         if (eng->has_ctrl) rc = eng->sync_ctrl_status(rc);
-        return rc == KIMI_BATCH_OK ? exec_batch_c1_fast_decode(eng, sid, out) : abort_step(*eng, rc);
+        return rc == KIMI_BATCH_OK ? run_c1_decode(eng, sid, out) : abort_step(*eng, rc);
     }
 #if KIMI_SPEC_STEP_LOG > 0
     const uint32_t rows = eng->copy_rows(sid, SCHED_MAX_BATCH_ROWS);
     const auto t0 = std::chrono::steady_clock::now();
-#endif
-#if KIMI_MLA_LOCAL_MIRROR
-    auto ticket = eng->begin_mirror_step(sid, c1_stop_mesh);
 #endif
     int32_t rc = eng->exec_batched_forward_v8(&sid, 1, res);
     unwind.armed = false;
     // An asynchronous commit failure must never surface as accepted tokens.
     if (!release_borrowed_arena(eng) && (rc == KIMI_BATCH_OK || rc == KIMI_BATCH_ERR_ADMISSION))
         rc = KIMI_BATCH_ERR_CUDA;
-#if KIMI_MLA_LOCAL_MIRROR
-    ticket.finish(rc == KIMI_BATCH_OK, rc == KIMI_BATCH_ERR_ADMISSION);
-#endif
     if (rc != KIMI_BATCH_OK) res->num_tokens = 0;
 #if KIMI_SPEC_STEP_LOG > 0
     if (eng->cfg.rank == 0u) {
@@ -7455,7 +7462,7 @@ static int32_t exec_batch_step_group(uint32_t total_active,
                 && !eng->copy_needs_horizon
 #endif
             )
-                return exec_isolated_copy(eng, sid, info.committed_pos, out_results);
+                return exec_batch_c1_fast_decode(eng, sid, out_results, info.committed_pos);
 #if KIMI_SPEC_STEP_LOG > 0
             trace_wide_hold(eng, sid, info.committed_pos, "c1");
 #endif
@@ -8532,12 +8539,14 @@ int32_t kimi_fast_seq_acquire(
                          out_seq_id, out_prefix_hit_tokens, 0);
 }
 
-int32_t kimi_fast_batch_step_wide(
+int32_t kimi_fast_batch_step_wide_stops(
     KimiFastHandle* h,
     const uint32_t* active_seqs,
     uint32_t n_active,
-    KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS])
+    KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS],
+    const uint32_t* stop_ids, uint32_t n_stops)
 {
+    if (n_stops && !stop_ids) return KIMI_BATCH_ERR_INVALID_ARG;
     try {
     if (!h || !h->eng) return KIMI_BATCH_ERR_INVALID_ARG;
     auto* eng = h->eng;
@@ -8576,12 +8585,18 @@ int32_t kimi_fast_batch_step_wide(
     // A peer may have arrived or left since a refused step at the same history length.
     if (eng->cfg.rank == 0u && eng->wide_results) eng->batch_seqs[active_seqs[0]].copy_history_len = 0u;
 #endif
+    WideCopyPlan plan{};
+    if (eng->wide_results) {
+        const auto sid = active_seqs[0];
+        plan.rows = eng->copy_rows(sid, KIMI_MAX_VERIFY_ROWS);
+        plan.commit_limit = kimi::spec_boost::copy_commit_limit(eng->batch_seqs[sid].copy_tokens, plan.rows,
+                                                                stop_ids, n_stops);
+        eng->wide_commit_limit = plan.commit_limit;
 #if KIMI_WIDE_COPY_ADAPTIVE
-    // Without a control packet, stage the proposal before choosing a local verifier too.
-    if (!eng->has_ctrl && eng->adaptive_wide && eng->wide_results)
-        eng->copy_rows(active_seqs[0], KIMI_MAX_VERIFY_ROWS);
+        plan.needs_horizon = eng->copy_needs_horizon;
 #endif
-    if (eng->cfg.rank == 0u && eng->has_ctrl && !broadcast_batch_step(*eng, active_seqs, n_active))
+    }
+    if (eng->cfg.rank == 0u && eng->has_ctrl && !broadcast_batch_step(*eng, active_seqs, n_active, plan))
         return abort_step(*eng, KIMI_BATCH_ERR_RDMA);
     int32_t rc = step_status_after_fault(eng, exec_batch_step_local(eng, active_seqs, n_active, out_results));
 #if KIMI_UNION_BITMAP_CHECK || KIMI_KDA_LINEAR_FAST_CHECK
@@ -8637,6 +8652,11 @@ int32_t kimi_fast_batch_step_wide(
         std::fprintf(stderr, "[kimi_fast] Unknown C++ exception in kimi_fast_batch_step\n");
         return KIMI_BATCH_ERR_CUDA;
     }
+}
+
+int32_t kimi_fast_batch_step_wide(KimiFastHandle* h, const uint32_t* ids, uint32_t count,
+                                 KimiBatchSeqResult* out, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS]) {
+    return kimi_fast_batch_step_wide_stops(h, ids, count, out, tail, nullptr, 0);
 }
 
 int32_t kimi_fast_batch_step(KimiFastHandle* h, const uint32_t* seqs, uint32_t count, KimiBatchSeqResult* results) {
