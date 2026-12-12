@@ -95,6 +95,13 @@ tool-call probe (`probe.py`).
   `8`-call tool-call set over HTTP and SSE. It is now part of the `--turbo` release checks
   ([docs/quality.md](docs/quality.md#5---turbo-quality)).
 
+**Tests**
+
+- The front test `chat_usage_xtml_boundaries` (`front/tests/mock_ffi.rs`) failed now and then on slow machines: a
+  sequence release could truncate the mock engine's statistics file while the test read it. The mock now writes the
+  file atomically, and the concurrency and cancellation tests wait for explicit signals from the mock instead of
+  relying on timing. Test code only.
+
 ### Measured
 
 | | `v1.6.0 --turbo` | **`v1.6.1 --turbo`** |
