@@ -1119,23 +1119,31 @@ static TrimProbe* find_trim_probe(const SamGraceCtx* ctx) {
     return nullptr;
 }
 
-extern "C" decltype(sam_grace_fuse_tree) __real_sam_grace_fuse_tree;
 extern "C" decltype(sam_grace_fuse_tree_skeleton_floor) __real_sam_grace_fuse_tree_skeleton_floor;
 extern "C" decltype(sam_grace_observe_path) __real_sam_grace_observe_path;
 
 // Batched fusion calls sam_grace_fuse_tree_skeleton_floor (spec_boost_v7/seq_sam.hpp), the C=1 path
 // sam_grace_fuse_tree: both are substituted for the probed contexts.
 static KimiFastStatus fake_trim_fusion(TrimProbe* p, DSparkDraftTree* tree, SamFuseStats* stats);
+#endif
 
+#if KIMI_BATCH_DRAFT_TRIM || (KIMI_TURBO_EDV_SPECIAL_GUARD && KIMI_TURBO_CONTROL_VETO)
+extern "C" decltype(sam_grace_fuse_tree) __real_sam_grace_fuse_tree;
 extern "C" KimiFastStatus __wrap_sam_grace_fuse_tree(const SamGraceCtx* ctx, const uint32_t* history,
         uint32_t len, uint32_t budget, uint32_t greedy, DSparkDraftTree* tree, KimiStepState* state,
         SamFuseStats* stats) {
-    auto* p = find_trim_probe(ctx);
-    if (!p || budget != 3 || !stats)
-        return __real_sam_grace_fuse_tree(ctx, history, len, budget, greedy, tree, state, stats);
-    return fake_trim_fusion(p, tree, stats);
+#if KIMI_TURBO_EDV_SPECIAL_GUARD && KIMI_TURBO_CONTROL_VETO
+    if (edv_special_test::probe_child != UINT32_MAX && budget >= 3 && tree && stats && !state)
+        return edv_special_test::propose(*tree, *stats);
+#endif
+#if KIMI_BATCH_DRAFT_TRIM
+    if (auto* p = find_trim_probe(ctx); p && budget == 3 && stats) return fake_trim_fusion(p, tree, stats);
+#endif
+    return __real_sam_grace_fuse_tree(ctx, history, len, budget, greedy, tree, state, stats);
 }
+#endif
 
+#if KIMI_BATCH_DRAFT_TRIM
 extern "C" KimiFastStatus __wrap_sam_grace_fuse_tree_skeleton_floor(const SamGraceCtx* ctx,
         const uint32_t* history, uint32_t len, uint32_t budget, uint32_t greedy, DSparkDraftTree* tree,
         KimiStepState* state, SamFuseStats* stats, uint32_t skeleton_min_window) {
@@ -3113,6 +3121,14 @@ static int test_profile_steps() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--control-veto") == 0) {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD && KIMI_TURBO_CONTROL_VETO
+        return edv_special_test::serving(get_model_dir());
+#else
+        std::fputs("Rebuild with the special guard and control veto enabled\n", stderr);
+        return 77;
+#endif
+    }
     if (argc == 2 && std::strcmp(argv[1], "--dynk-special-guard") == 0) {
 #if KIMI_TURBO_EDV_SPECIAL_GUARD && KIMI_TURBO_DECODE_DYNK
         return edv_special_test::run(get_model_dir(), true);

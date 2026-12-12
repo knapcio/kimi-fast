@@ -10,8 +10,8 @@ inline void check(cudaError_t status) {
 }
 
 #if KIMI_TURBO_BATCH_EDV
-// Two segments with disjoint expert sets per row. With U=40, pinning three full rows
-// exhausts the first segment's budget. The second keeps the legacy selection.
+// Three full rows exceed U=40 on their own. The remaining draft fits
+// entirely in its own budget. The second segment keeps the legacy selection.
 bool segmented() {
     constexpr uint32_t rows = 8, picks = rows * KIMI_TOP_K;
     std::array<uint32_t, picks> original{}, legacy{}, guarded{};
@@ -53,9 +53,7 @@ bool segmented() {
         const uint32_t r = i / KIMI_TOP_K;
         if (r >= 4) {
             if (guarded[i] != legacy[i] || std::memcmp(&old_gates[i], &new_gates[i], 4)) return false;
-        } else if (r != 2) {
-            if (guarded[i] != original[i] || std::memcmp(&gates[i], &new_gates[i], 4)) return false;
-        } else if (guarded[i] != (i % KIMI_TOP_K == 0 ? original[i] : UINT32_MAX)) {
+        } else if (guarded[i] != original[i] || std::memcmp(&gates[i], &new_gates[i], 4)) {
             return false;
         }
     }
@@ -162,6 +160,159 @@ bool shape(kimi::KimiEngine& e, uint32_t rows, uint32_t marker, bool present, bo
     return ok;
 }
 
+#if KIMI_TURBO_CONTROL_VETO
+// Probe the two-layer target before committing anything. Designate the
+// observed child winner as the tokenizer marker, then replay the same tree.
+bool control_veto(KimiFastHandle* h) {
+    auto& e = *h->eng;
+    KimiStepState tree{};
+    tree.active_rows = 2;
+    tree.flags = 3;
+    tree.tokens[0] = 103;
+    tree.tree_parent[0] = -1;
+    tree.positions[1] = 1;
+    tree.ancestor_mask[0] = 1;
+    tree.ancestor_mask[1] = 3;
+    uint32_t out[KIMI_MAX_DECODE_M]{}, n = 0;
+    e.edv_special_ids.clear();
+    auto verify = [&]() { return kimi_fast_step_verify(h, &tree, out, &n) == KIMI_FAST_OK; };
+    if (!verify() || !n || out[0] >= KIMI_VOCAB) return false;
+    tree.tokens[1] = out[0];
+    if (!verify() || n != 2 || out[1] >= KIMI_VOCAB) return false;
+    const auto marker = out[1];
+    e.edv_special_ids.push_back(marker);
+    for (int i = 0; i < 2; ++i) {
+        if (!verify() || n != 1 || out[0] != tree.tokens[1] || e.single_veto.staged.pending != marker ||
+            e.single_veto.retry(1) || e.veto_stats.attempted) return false;
+    }
+    const uint32_t path[] = {0, 1};
+    if (kimi_fast_commit(h, 0, path, 2) != KIMI_FAST_ERR_INVALID_ARG ||
+        e.veto_stats.attempted || kimi_fast_commit(h, 0, path, 1) != KIMI_FAST_OK ||
+        !e.single_veto.retry(1)) return false;
+    tree.tokens[0] = out[0];
+    tree.positions[0] = tree.kv_len = 1;
+    tree.positions[1] = 2;
+    if (kimi_fast_step_verify(h, &tree, out, &n) != KIMI_FAST_ERR_INVALID_ARG ||
+        !e.single_veto.retry(1) || e.veto_stats.resolved) return false;
+    tree.active_rows = tree.flags = 1;
+    if (!verify() || n != 1 || out[0] >= KIMI_VOCAB || e.single_veto.retry(1)) return false;
+    const auto& stats = e.veto_stats;
+    return stats.attempted == 1 && stats.resolved == 1 && stats.changed == uint64_t(out[0] != marker);
+}
+
+// Keep the real DSpark forward and replace only the proposals at SAM fusion.
+// The two siblings give EDV 48 potential picks over a budget of 36.
+static uint32_t probe_child = UINT32_MAX;
+static unsigned probe_calls = 0;
+inline KimiFastStatus propose(DSparkDraftTree& tree, SamFuseStats& stats) {
+    ++probe_calls;
+    tree.num_nodes = 3;
+    for (uint32_t i = 1; i < 3; ++i) {
+        tree.tokens[i] = (probe_child + i - 1) % KIMI_VOCAB;
+        tree.parents[i] = 0;
+        tree.depths[i] = 1;
+        tree.ancestor_mask[i] = 1u | (1u << i);
+        tree.path_prob[i] = tree.draft_prob[i] = i == 1 ? .75f : .25f;
+    }
+    stats = {};
+    stats.sam_nodes_added = 2;
+    stats.sam_node_mask = 6;
+    return KIMI_FAST_OK;
+}
+
+// First force a mismatch, then execute the next position without a drafter
+// for an independent scalar reference. Replay with a matching first child
+// to learn the draft winner, then designate that winner as a control token.
+bool serving_case(KimiFastHandle* h, float temp) {
+    auto& e = *h->eng;
+    uint32_t prompt[32];
+    for (unsigned i = 0; i < 32; ++i) prompt[i] = 103 + 271 * i;
+    uint32_t root = 0, child = 0, marker = 0, reference = 0;
+    const auto before = e.veto_stats;
+    e.edv_special_ids.clear();
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        if (pass == 2) e.edv_special_ids.push_back(marker);
+        uint32_t sid, hit;
+        if (kimi_fast_seq_acquire(h, prompt, 32, 42, temp, 1.f, 16, &sid, &hit)) return false;
+        KimiBatchSeqResult r{};
+        auto step = [&]() { return !kimi_fast_batch_step(h, &sid, 1, &r) && !r.status; };
+        do {
+            if (!step()) return false;
+        } while (r.flags & KIMI_BATCH_RES_PREFILLING);
+        if (r.num_tokens != 1 || (pass && r.tokens[0] != root)) return false;
+        root = r.tokens[0];
+        probe_child = pass ? child : 1013;
+        probe_calls = 0;
+        const bool ok = step();
+        probe_child = UINT32_MAX;
+        if (!ok || probe_calls != 1 || r.drafted_tokens != 2 || !e.edv_armed ||
+            e.last_host_state.active_rows != 3 || !e.last_verify_tree_filtered ||
+            r.num_tokens != (pass == 1 ? 2u : 1u) || (pass && r.tokens[0] != child)) return false;
+        if (pass == 1) {
+            marker = r.tokens[1];
+            if (marker >= KIMI_VOCAB) return false;
+        } else {
+            child = r.tokens[0];
+            auto& veto = e.batch_seqs[sid].veto;
+            if (!e.c1_prime.may_draft(sid, 33) || r.kv_pos != 33 || child >= KIMI_VOCAB) return false;
+            if (!pass) e.invalidate_dspark_prime();
+            else if (veto.pending != marker || e.veto_stats.attempted != before.attempted + 1) return false;
+            if (!step() || r.drafted_tokens || r.num_tokens != 1 || r.kv_pos != 34 ||
+                e.last_host_state.active_rows != 1 || e.last_host_state.tokens[0] != child ||
+                e.edv_armed || e.last_verify_tree_filtered || veto.retry()) return false;
+            if (!pass) reference = r.tokens[0];
+            else {
+                std::printf("control-veto T=%.2f rows=3 retry_rows=%u draft=%u root=%u reference=%u\n",
+                            temp, e.last_host_state.active_rows, marker, r.tokens[0], reference);
+                if (r.tokens[0] != reference || e.veto_stats.resolved != before.resolved + 1 ||
+                    e.veto_stats.changed != before.changed + (reference != marker)) return false;
+            }
+        }
+        if (kimi_fast_seq_release(h, sid)) return false;
+    }
+    return true;
+}
+
+int serving(const char* model) {
+    setenv("KIMI_FAST_LAYERS", "10", 1);
+    setenv("KIMI_FAST_SPEC_BUDGET", "6", 1);
+    KimiFastConfig cfg{};
+    cfg.pack_path = model;
+    cfg.world_size = cfg.enable_dspark = 1;
+    cfg.max_context = 2048;
+    uint32_t marker = 1009;
+    KimiFastHandle* h = nullptr;
+    if (kimi_fast_init_edv_special(&cfg, 0, &marker, 1, &h) != KIMI_FAST_OK || !h) return 1;
+    std::unique_ptr<KimiFastHandle, decltype(&kimi_fast_free)> handle(h, kimi_fast_free);
+    auto& e = *h->eng;
+    if (!e.has_dspark_ctx() || !e.sam_ctx || !e.edv_max_u || !e.graphs_captured ||
+        !e.verify_graphs[1][0].exec || e.num_layers != 10) return 1;
+    // At this position DSpark would normally replace the caller's rows.
+    // A pending retry must reject the bad position before begin_c1_verify.
+    KimiStepState bad{};
+    bad.active_rows = bad.ancestor_mask[0] = 1;
+    bad.tree_parent[0] = -1;
+    bad.positions[0] = e.kv_cap;
+    bad.kv_len = e.single_veto.position = 32;
+    e.single_veto.committed.pending = marker;
+    if (kimi_fast_step_verify(h, &bad, nullptr, nullptr) != KIMI_FAST_ERR_INVALID_ARG ||
+        e.single_veto.start != 0 || !e.single_veto.retry(32)) return 1;
+    e.single_veto = {};
+    e.sam_bypass_enabled = false;
+    // Map all five taps into the reduced model and recapture both root graphs.
+    for (unsigned i = 0; i < DSPARK_NUM_TAPS; ++i) e.dspark.tap_layers[i] = 2 * (i + 1);
+    for (auto& mode : e.verify_graphs) {
+        check(cudaGraphExecDestroy(mode[0].exec));
+        mode[0].exec = nullptr;
+    }
+    e.graphs_captured = false;
+    if (!e.capture_graphs()) return 1;
+    const bool ok = serving_case(h, 0.f) && serving_case(h, .8f);
+    std::printf("control-veto DSpark serving %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif
+
 int run(const char* model, bool dynk_only = false) {
 #if KIMI_TURBO_BATCH_EDV
     if (!dynk_only && !segmented()) {
@@ -186,6 +337,12 @@ int run(const char* model, bool dynk_only = false) {
             ok &= shape(e, rows, marker, true, dynk_only, exercised);
         ok &= shape(e, 8, marker, false, dynk_only, exercised);
     }
+#if KIMI_TURBO_CONTROL_VETO
+    if (ok && !dynk_only) {
+        ok = control_veto(h);
+        std::printf("control-veto draft cut and root retry %s\n", ok ? "PASS" : "FAIL");
+    }
+#endif
     kimi_fast_free(h);
     if (!exercised) std::fprintf(stderr, "unguarded routing did not change the protected child's logits\n");
     return ok && exercised ? 0 : 1;

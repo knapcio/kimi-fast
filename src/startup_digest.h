@@ -7,6 +7,7 @@
 // The NVMe prefix-cache fingerprint hashes a canonicalised copy of the first kStartupDigestFingerprintBytes bytes
 // (the KIMIV807 layout) so settings that never change stored prefill state keep existing disk entries valid; builds
 // with KIMI_SHORT_SUFFIX_DECODE_PASS also hash the effective per-layer MoE WHT masks (startup_digest_fingerprint_bytes).
+#include "../sched_v7/sched_policy_version.h"
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_decode_dynk.h"
 #include "../spec_boost_v7/wide_copy_model.hpp"
@@ -285,8 +286,20 @@ constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyShift = 17u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPolicyMask  = 3u << kStartupSwitchTurboDecodeDynkPolicyShift;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPctShift  = 19u;
 constexpr uint32_t kStartupSwitchTurboDecodeDynkPctMask   = 0x7Fu << kStartupSwitchTurboDecodeDynkPctShift;
-// Bit 26 is effective for either guarded EDV or guarded decode dynamic K.
+// Bit 26 marks tokenizer membership. Policy bit 31 gates the extended bitmap
+// record, so a rank using the original root-inclusive guard fails at the digest.
 constexpr uint32_t kStartupSwitchEdvSpecial = 1u << 26;
+constexpr uint32_t kControlFreePins = 1u, kControlVeto = 2u;
+constexpr uint32_t startup_control_policy(bool turbo, bool guarded, bool veto) {
+    return turbo ? (guarded ? kControlFreePins : 0u) | (veto ? kControlVeto : 0u) : 0u;
+}
+
+inline void startup_apply_control_policy(StartupDigest& d, uint32_t policy) {
+    if (!policy) return;
+    d.switch_flags |= kStartupSwitchEdvSpecial;
+    d.sched_policy_version |= SCHED_V7_POLICY_BIT_TURBO_CONTROL;
+}
+
 constexpr uint32_t startup_decode_dynk_bits(bool compiled, uint32_t pct, bool turbo) {
     if (!compiled) return 0u;
     const uint32_t pct_bits = (pct << kStartupSwitchTurboDecodeDynkPctShift) & kStartupSwitchTurboDecodeDynkPctMask;
@@ -450,6 +463,7 @@ struct StartupDigestCacheKey {
     uint32_t spec_depth_D;    // KIMI_FAST_SPEC_DEPTH value (default 5), not the live depth
     uint32_t max_decode_m;    // KIMI_MAX_DECODE_M
     uint32_t kda_slab_slots;  // historical default slot count; 0 keeps the digest value (explicit KIMI_FAST_KDA_SLOTS)
+    uint32_t control_policy = 0u;
     uint32_t edv_special_hash = 0u;  // tokenizer membership agreed separately on the control mesh
 };
 
@@ -502,6 +516,11 @@ inline StartupDigest startup_digest_fingerprint_input(const StartupDigest& d, co
     if ((d.config_flags & kStartupConfigMoeDownQ1417) != 0u) fp.sched_ready |= 1u << kStartupFingerprintMoeDownQ1417Bit;
     // Replace the transport-only window with the historical arithmetic switch mask.
     fp.mla_mirror_window = d.switch_flags & kStartupSwitchFingerprintMask;
+    // Bits 27..28 of the canonical copy only. Their live switch_flags
+    // counterparts describe prefill protocols and are masked out above.
+    static_assert(!(kStartupSwitchFingerprintMask & ((kControlFreePins | kControlVeto) << 27)));
+    if (d.sched_policy_version & SCHED_V7_POLICY_BIT_TURBO_CONTROL)
+        fp.mla_mirror_window |= k.control_policy << 27;
     if (k.kda_slab_slots != 0u) fp.kda_slab_slots = k.kda_slab_slots;
     std::memset(reinterpret_cast<unsigned char*>(&fp) + kStartupDigestFingerprintBytes, 0,
                 sizeof(fp) - kStartupDigestFingerprintBytes);

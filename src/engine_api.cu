@@ -1165,7 +1165,7 @@ struct EngineInit {
             if (cfg->rank == 0u) {
 #if KIMI_TURBO_EDV_SPECIAL_GUARD
                 std::fprintf(stderr, "[turbo r0] Foveated-EDV MoE ON: target %u experts/layer, %zu control token IDs. "
-                             "Pinned experts take priority when their union exceeds the target.\n",
+                             "In guarded windows full rows are outside the target.\n",
                              edv_max_u, eng->edv_special_ids.size());
 #else
                 std::fprintf(stderr, "[turbo r0] Foveated-EDV MoE ON (lossy draft rows, opt-in): <= %u unique "
@@ -1985,9 +1985,8 @@ struct EngineInit {
         // --turbo BF16-wire c_ms call shape (rows per call, grid): other collectives, same output bits.
         if (eng->cms_bf16) local_d.config_flags |= kimi::kStartupConfigTurboCmsWide;
 #endif
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
-        if (eng->turbo && (eng->edv_max_u || kimi::decode_dynk::kEnabled))
-            local_d.switch_flags |= kimi::kStartupSwitchEdvSpecial;
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
+        kimi::startup_apply_control_policy(local_d, eng->control_policy());
 #endif
 #if KIMI_TURBO_BATCH_EDV
         // --turbo batched Foveated-EDV: other draft-row outputs and a per-layer filter launch in batched steps.
@@ -2080,17 +2079,17 @@ struct EngineInit {
             });
         }
 #endif
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
         if (st == KIMI_FAST_OK && (local_d.switch_flags & kimi::kStartupSwitchEdvSpecial)) {
             // Confirm membership exactly before serving, even for ID lists with the same cache hash.
-            uint32_t bitmap[(KIMI_VOCAB + 31u) / 32u]{};
-            for (uint32_t id : eng->edv_special_ids) bitmap[id / 32u] |= 1u << (id % 32u);
+            uint32_t bitmap[1 + (KIMI_VOCAB + 31u) / 32u]{eng->control_policy()};
+            for (uint32_t id : eng->edv_special_ids) bitmap[1 + id / 32u] |= 1u << (id % 32u);
             st = exchange_startup_record("EDV control tokens", bitmap,
                 [](FILE* f, const char* prefix, const auto& local, const auto& root) {
                     for (size_t i = 0; i < std::size(local); ++i) {
                         if (local[i] != root[i]) {
-                            std::fprintf(f, "%s EDV control IDs %zu..%zu: local=%08x root=%08x\n",
-                                         prefix, i * 32, i * 32 + 31, local[i], root[i]);
+                            std::fprintf(f, "%s turbo control record word %zu (policy at 0): local=%08x root=%08x\n",
+                                         prefix, i, local[i], root[i]);
                             break;
                         }
                     }
@@ -2251,7 +2250,8 @@ struct EngineInit {
             // Canonical KIMIV807 fingerprint input (masks and their rationale: startup_digest_fingerprint_input).
             // Full unmasked local_d is checked across ranks under KIMI_V8_DIGEST_MAGIC ("KIMIV818").
             kimi::StartupDigestCacheKey key{};
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
+            key.control_policy = eng->control_policy();
             if (local_d.switch_flags & kimi::kStartupSwitchEdvSpecial)
                 key.edv_special_hash = kimi::edv_special_hash(eng->edv_special_ids);
 #endif
@@ -2465,9 +2465,9 @@ struct EngineInit {
 
         if (auto zrc = enable_z2b_lm_head(); zrc != KIMI_FAST_OK) return zrc;
         int32_t captured = eng->capture_graphs() ? KIMI_BATCH_OK : KIMI_BATCH_ERR_CUDA;
-#if KIMI_TREE_DEEP_CHAIN
-        // The continuation buckets make capture depend on the agreed depth: every rank fails or none does.
-        if (eng->has_ctrl) captured = eng->sync_ctrl_status(captured);
+#if KIMI_TREE_DEEP_CHAIN || KIMI_TURBO_CONTROL_VETO
+        // All ranks must finish capturing the additional buckets before serving.
+        if (eng->has_ctrl && (KIMI_TREE_DEEP_CHAIN || eng->turbo)) captured = eng->sync_ctrl_status(captured);
 #endif
         if (captured != KIMI_BATCH_OK) {
             delete eng;
@@ -2853,7 +2853,7 @@ struct EngineInit {
 // versioned options are validated before initialization.
 static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t enable_turbo, bool kv_admission_cap,
                                           KimiFastHandle** out_handle
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
                                           , const uint32_t* ids = nullptr, uint32_t count = 0u
 #endif
                                           ) {
@@ -2870,15 +2870,15 @@ static KimiFastStatus kimi_fast_init_impl(const KimiFastConfig* cfg, uint32_t en
             return KIMI_FAST_ERR_INVALID_ARG;
         }
 #endif
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
-        if (enable_turbo && (kimi::turbo_edv_max_u() || kimi::decode_dynk::kEnabled) && !ids) {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
+        if (enable_turbo && (KIMI_TURBO_CONTROL_VETO || kimi::turbo_edv_max_u() || kimi::decode_dynk::kEnabled) && !ids) {
             std::fprintf(stderr, "[kimi_fast] guarded turbo routing requires tokenizer special IDs at init\n");
             return KIMI_FAST_ERR_INVALID_ARG;
         }
 #endif
         eng = new (std::nothrow) kimi::KimiEngine();
         if (!eng) return KIMI_FAST_ERR_OOM;
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
         if (count) eng->edv_special_ids.assign(ids, ids + count);
 #endif
         eng->cfg = *cfg;
@@ -2954,7 +2954,7 @@ KimiFastStatus kimi_fast_init(const KimiFastConfig* cfg, KimiFastHandle** out_ha
     return kimi_fast_init_impl(cfg, 0u, false, out_handle);
 }
 
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
 KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t cap, const uint32_t* ids,
                                          uint32_t count, KimiFastHandle** out_handle) {
     if (cap > 1u || !ids || count > KIMI_VOCAB) return KIMI_FAST_ERR_INVALID_ARG;
@@ -3798,6 +3798,12 @@ static KimiFastStatus run_verify_ares_checked(kimi::KimiEngine* eng, Pass&& pass
             rc = KIMI_FAST_ERR_CUDA;
     }
 #endif
+#if KIMI_TURBO_CONTROL_VETO
+    if constexpr (SingleStep) {
+        if (rc == KIMI_FAST_OK && eng->turbo && eng->last_verify_inplace)
+            eng->single_veto.commit(eng->single_veto.limit, eng->veto_stats);
+    }
+#endif
     if (rc != KIMI_FAST_OK) {
         eng->has_pending_tree_commit = false;
         eng->last_verify_inplace = false;
@@ -3884,6 +3890,12 @@ static bool verify_drafts(const kimi::KimiEngine* eng, const KimiStepState* host
            host_state->active_rows == 1u && spec_cap >= 2u;
 }
 
+#if KIMI_TURBO_CONTROL_VETO
+static uint32_t single_verify_cap(const kimi::KimiEngine* eng, const KimiStepState& state) {
+    return eng->turbo && eng->single_veto.retry(state.kv_len) ? 1u : 0u;
+}
+#endif
+
 // Per-step C=1 verify state: drafter work stamp, pending estimator / SAM updates and the step's IRLS (and deep-chain)
 // fit.
 static void begin_c1_verify(kimi::KimiEngine* eng, const KimiStepState* host_state, bool scheduler_backed) {
@@ -3897,6 +3909,9 @@ static void begin_c1_verify(kimi::KimiEngine* eng, const KimiStepState* host_sta
     eng->deep_verify = false;
     eng->deep_fit = eng->deep_rows && !eng->turbo && eng->sampling_temp == 0.f
         ? &eng->deep_fits[eng->c1_irls ? host_state->seq_id : SCHED_MAX_SEQS] : nullptr;
+#endif
+#if KIMI_TURBO_CONTROL_VETO
+    if (!scheduler_backed && eng->turbo) eng->single_veto.begin(host_state->kv_len, host_state->active_rows);
 #endif
     if (!scheduler_backed) eng->c1_sam_sid = SCHED_INVALID_SEQ;
 }
@@ -3968,6 +3983,20 @@ static bool valid_verify_rows(const KimiStepState& state, bool captured, uint32_
     return true;
 }
 
+// A caller-supplied tree uses the same path order as a drafted tree.
+static uint32_t match_verify_rows(const kimi::KimiEngine* eng, const KimiStepState& state,
+                                  uint32_t* path, uint32_t* tokens) {
+    uint32_t count = 1u, cur = 0u;
+    path[0] = 0u;
+    tokens[0] = eng->graphs_captured ? eng->h_pinned_tokens[0] : state.tokens[0];
+    for (uint32_t i = 1u; eng->graphs_captured && i < state.active_rows; ++i) {
+        if (state.tree_parent[i] != int32_t(cur) || state.tokens[i] != tokens[count - 1u]) continue;
+        path[count] = cur = i;
+        tokens[count++] = eng->h_pinned_tokens[i];
+    }
+    return count;
+}
+
 KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* host_state,
                                  uint32_t* out_accepted_tokens, uint32_t* out_num_accepted,
                                  double* out_draft_ms = nullptr,
@@ -3989,6 +4018,18 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
     if (!scheduler_backed && yield_batch_mirror(eng) != KIMI_FAST_OK) return KIMI_FAST_ERR_CUDA;
 #endif
     begin_c1_verify(eng, host_state, scheduler_backed);
+#if KIMI_TURBO_CONTROL_VETO
+    auto& veto = scheduler_backed ? eng->batch_seqs[host_state->seq_id].veto : eng->single_veto.staged;
+    auto& stats = scheduler_backed ? eng->veto_stats : eng->single_veto.delta;
+    const bool root_retry = eng->turbo && veto.retry();
+    // The scheduler already reserved a single row. Manual retries must
+    // pass the same root-only check before broadcast on rank zero.
+    if (!scheduler_backed) max_accept_cap = single_verify_cap(eng, *host_state);
+    // Followers also need the winner for caller-supplied trees and root retries.
+    const bool veto_readback = root_retry || (eng->turbo && host_state->active_rows > 1u);
+#else
+    constexpr bool veto_readback = false;
+#endif
     if (out_used_sharded_dyn) *out_used_sharded_dyn = false;
     const uint32_t pos_cap = (scheduler_backed && eng->sharded_kv) ? eng->max_context_tokens : eng->kv_cap;
     const uint32_t spec_cap = kimi::spec_boost::spec_horizon_row_cap(
@@ -4116,7 +4157,7 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         }
         if (eng->timing_on && out_accepted_tokens) cudaEventRecord(eng->ev_t1, eng->stream_main);
         // A failed submission would leave the previous step's tokens in the pinned buffer for the accept decision.
-        if ((out_accepted_tokens || run_dspark_spec || top_logprobs > 0u) &&
+        if ((out_accepted_tokens || run_dspark_spec || top_logprobs > 0u || veto_readback) &&
             cudaMemcpyAsync(eng->h_pinned_tokens, eng->d_out_tokens, eff_state.active_rows * sizeof(uint32_t),
                             cudaMemcpyDeviceToHost, eng->stream_main) != cudaSuccess) {
             return KIMI_FAST_ERR_CUDA;
@@ -4128,19 +4169,15 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
         if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_FAST_ERR_RDMA;
 
-        uint32_t acc_draft[KIMI_MAX_DECODE_M] = {};
-        uint32_t acc_path[KIMI_MAX_DECODE_M]  = {};
+        uint32_t acc_draft[KIMI_MAX_DECODE_M]{}, acc_path[KIMI_MAX_DECODE_M]{};
         uint32_t n_draft = 0u, bonus = 0u;
-        // Note: h_pinned_tokens already holds exact greedy argmax (T=0) OR exact coupled FP64
-        // Philox4x32 Gumbel-Max argmax (T>0) at each tree node's exact abs_pos = kv_len + depth!
-        // Matching children against h_pinned_tokens[cur] is output-identical to no-draft target decode.
+        // Greedy or coupled Gumbel-Max winners at kv_len + depth, shared by every rank.
         KimiFastStatus vrc = dspark_tree_verify_lossless(
             nullptr, eng->h_pinned_tokens, KIMI_VOCAB, &draft_tree,
             DSPARK_VERIFY_GREEDY, 0.0f, 1.0f, 0u, 0ull, host_state->kv_len,
             acc_draft, acc_path, &n_draft, &bonus);
         if (vrc != KIMI_FAST_OK) return vrc;
-        uint32_t total_out = n_draft + 1u;
-        if (total_out > KIMI_MAX_DECODE_M) total_out = KIMI_MAX_DECODE_M;
+        uint32_t total_out = std::min<uint32_t>(n_draft + 1u, KIMI_MAX_DECODE_M);
         if (max_accept_cap > 0u && total_out > max_accept_cap) {
             total_out = max_accept_cap;
             if (n_draft >= total_out) {
@@ -4149,6 +4186,12 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
             }
         }
 
+#if KIMI_TURBO_CONTROL_VETO
+        if (eng->turbo) {
+            veto.trim_tree(eng->edv_special_ids, acc_draft, total_out, n_draft, bonus, stats);
+            if (!scheduler_backed) eng->single_veto.limit = total_out;
+        }
+#endif
         if (top_logprobs > 0u && eng->graphs_captured && eng->w_lm_head && eng->final_norm) {
             KimiFastStatus lrc = eng->enqueue_extract_logprobs(acc_path, total_out, top_logprobs, eng->stream_main);
             if (lrc != KIMI_FAST_OK) return lrc;
@@ -4222,30 +4265,18 @@ KimiFastStatus exec_verify_local(kimi::KimiEngine* eng, const KimiStepState* hos
         eng->session.append(eng->sam_ctx, eff_state.tokens, 1u);
     }
 
-    if ((out_accepted_tokens && out_num_accepted) || (top_logprobs > 0u && eng->graphs_captured) || out_acc_path) {
+    if ((out_accepted_tokens && out_num_accepted) || (top_logprobs > 0u && eng->graphs_captured) || out_acc_path || veto_readback) {
         if (cudaStreamSynchronize(eng->stream_main) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
         if (eng->comm && kimi_comm_v5_get_error(eng->comm) != COMM_V5_OK) return KIMI_FAST_ERR_RDMA;
-        uint32_t acc = 1u;
         uint32_t path_buf[KIMI_MAX_DECODE_M] = {};
         uint32_t em_toks[KIMI_MAX_DECODE_M] = {};
-        uint32_t cur = 0u;
-        path_buf[0] = 0u;
-        em_toks[0]  = eng->graphs_captured ? eng->h_pinned_tokens[0] : eff_state.tokens[0];
-        while (eng->graphs_captured && acc < eff_state.active_rows) {
-            const uint32_t pred = em_toks[acc - 1u];
-            int32_t match_idx = -1;
-            for (uint32_t ci = cur + 1u; ci < eff_state.active_rows; ci++) {
-                if (eff_state.tree_parent[ci] == int32_t(cur) && eff_state.tokens[ci] == pred) {
-                    match_idx = int32_t(ci);
-                    break;
-                }
-            }
-            if (match_idx < 0) break;
-            cur = uint32_t(match_idx);
-            path_buf[acc] = cur;
-            em_toks[acc]  = eng->h_pinned_tokens[cur];
-            acc++;
+        uint32_t acc = match_verify_rows(eng, eff_state, path_buf, em_toks);
+#if KIMI_TURBO_CONTROL_VETO
+        if (veto_readback) {
+            acc = veto.limit(eng->edv_special_ids, em_toks, acc, em_toks[acc - 1u], stats);
+            if (!scheduler_backed && (root_retry || veto.retry())) eng->single_veto.limit = acc;
         }
+#endif
         if (top_logprobs > 0u && eng->graphs_captured && eng->w_lm_head && eng->final_norm) {
             KimiFastStatus lrc = eng->enqueue_extract_logprobs(path_buf, acc, top_logprobs, eng->stream_main);
             if (lrc != KIMI_FAST_OK) return lrc;
@@ -4322,6 +4353,9 @@ KimiFastStatus exec_prefill_local(kimi::KimiEngine* eng, uint32_t seq_id, const 
         if (eng->has_dspark_ctx()) {
             eng->reset_dspark_ctx();
         }
+#if KIMI_TURBO_CONTROL_VETO
+        eng->single_veto = {};
+#endif
 #if KIMI_TURBO_DECODE_DYNK
         eng->single_dynk = {};
 #endif
@@ -6122,6 +6156,9 @@ struct C1DecodeStep {
 
         // P0 #3 & #4: Reserve KV pages + writable KDA root + sharded dynamic arena BEFORE executing in-place KDA!
         step_accept_cap = (allow_dspark_step && pre_dsa_rem >= 2u && rem_to_cap >= 2u) ? KIMI_MAX_DECODE_M : 1u;
+#if KIMI_TURBO_CONTROL_VETO
+        if (eng->turbo && m.veto.retry()) step_accept_cap = 1u;
+#endif
         if (rem_gen > 0u && step_accept_cap > rem_gen) step_accept_cap = rem_gen;
         if (step_accept_cap > rem_to_cap) step_accept_cap = rem_to_cap;
         if (prev_pos < KIMI_IDX_KEEP && step_accept_cap > pre_dsa_rem) step_accept_cap = pre_dsa_rem;
@@ -7691,6 +7728,9 @@ int32_t exec_batch_step_local(kimi::KimiEngine* eng, const uint32_t* ids, uint32
 // ownership state the others do not share.
 int32_t exec_batch_release_local(kimi::KimiEngine* eng, uint32_t seq_id) {
     if (!eng || !eng->sched) return KIMI_BATCH_ERR_STATE;
+#if KIMI_TURBO_CONTROL_VETO
+    eng->report_control_veto("release");
+#endif
 #if KIMI_TURBO_DECODE_DYNK
     eng->report_dynk_steps("release");
 #endif
@@ -7936,8 +7976,13 @@ KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* hos
     if (!host_state || !validate_tree_topology(*host_state)) return KIMI_FAST_ERR_INVALID_ARG;
     // exec_verify_local rejects a verified row at or past the context capacity; followers treat that as fatal, so
     // reject before broadcasting. The caller's positions are verified only when the step does not draft.
+    uint32_t accept_cap = 0u;
+#if KIMI_TURBO_CONTROL_VETO
+    accept_cap = single_verify_cap(eng, *host_state);
+    if (accept_cap && host_state->active_rows > accept_cap) return KIMI_FAST_ERR_INVALID_ARG;
+#endif
     const uint32_t ss_spec_cap = kimi::spec_boost::spec_horizon_row_cap(
-        eng->dspark_budget_B(), host_state->kv_len, eng->kv_cap, KIMI_IDX_KEEP, 0u);
+        eng->dspark_budget_B(), host_state->kv_len, eng->kv_cap, KIMI_IDX_KEEP, accept_cap);
     for (uint32_t i = 0u; i < host_state->active_rows && !verify_drafts(eng, host_state, true, ss_spec_cap); i++) {
         if (eng->graphs_captured && host_state->positions[i] >= eng->kv_cap) return KIMI_FAST_ERR_INVALID_ARG;
     }
@@ -8068,6 +8113,9 @@ KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,
         eng->last_verify_inplace = false;
         return KIMI_FAST_OK;
     }
+#if KIMI_TURBO_CONTROL_VETO
+    if (eng->turbo && count > eng->single_veto.limit) return KIMI_FAST_ERR_INVALID_ARG;
+#endif
     if (!validate_commit_args(eng, accepted_node_indices, count, true)) {
         return KIMI_FAST_ERR_INVALID_ARG;
     }
@@ -8083,6 +8131,9 @@ KimiFastStatus kimi_fast_commit(KimiFastHandle* h, uint32_t seq_id,
     if (yield_batch_mirror(eng) != KIMI_FAST_OK) return KIMI_FAST_ERR_CUDA;
 #endif
     KimiFastStatus rc = exec_commit_local(eng, accepted_node_indices, count, true);
+#if KIMI_TURBO_CONTROL_VETO
+    if (rc == KIMI_FAST_OK && eng->turbo) eng->single_veto.commit(count, eng->veto_stats);
+#endif
 #if KIMI_TURBO_DECODE_DYNK
     if (rc == KIMI_FAST_OK && eng->turbo && eng->last_verify_tree_filtered)
         eng->commit_dynk(eng->single_dynk, count - 1u);
@@ -8245,6 +8296,9 @@ KimiFastStatus kimi_fast_run_follower(KimiFastHandle* h) {
             if (yield_batch_mirror(eng) != KIMI_FAST_OK) return KIMI_FAST_ERR_CUDA;
 #endif
             KimiFastStatus crc = exec_commit_local(eng, path, cmd.count, true);
+#if KIMI_TURBO_CONTROL_VETO
+            if (crc == KIMI_FAST_OK && eng->turbo) eng->single_veto.commit(cmd.count, eng->veto_stats);
+#endif
 #if KIMI_TURBO_DECODE_DYNK
             if (crc == KIMI_FAST_OK && eng->turbo && eng->last_verify_tree_filtered)
                 eng->commit_dynk(eng->single_dynk, cmd.count - 1u);
@@ -8855,6 +8909,9 @@ void kimi_fast_free(KimiFastHandle* h) {
                              (unsigned long long)eng->pf_forced_redos, (unsigned long long)eng->pf_merged_passes,
                              int(KIMI_PREFILL_ONE_PASS_FORCE_REDO));
             }
+#endif
+#if KIMI_TURBO_CONTROL_VETO
+            eng->report_control_veto("shutdown");
 #endif
 #if KIMI_TURBO_DECODE_DYNK
             eng->report_dynk_steps("shutdown");

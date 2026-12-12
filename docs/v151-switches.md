@@ -70,6 +70,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 11 / 12 / 13 / 14 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_KDA_FP16` / `_FC1_BTAB` | compiled | no (effective bits below) |
 | | 15 | `KIMI_TURBO_PREFILL_DYNK` | effective | yes (copy: use_prefill_v7 3) |
 | mla_mirror_window (48) | 0..17 / 18..31 | `KIMI_MLA_MIRROR_FIRST_TOKENS` / `KIMI_MLA_MIRROR_CAPACITY_TOKENS` | compiled | no |
+| mla_mirror_window (canonical copy only) | 27 / 28 | guarded rows outside the EDV budget / control veto | effective | yes |
 | use_prefill_v7 | 2 | `KIMI_PREFILL_ALPHA_ON_WEIGHTS` | effective | yes |
 | | 4 | `KIMI_WIDE_DECODE_FAST` | compiled | yes |
 | | 22..23 | `KIMI_TURBO_PREFILL_FP8` | effective | yes |
@@ -91,7 +92,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 16 | `KIMI_TURBO_DECODE_DYNK` (v1.6.0) | compiled | no |
 | | 17..18 | decode dynamic K policy (3 for union-aware draft rows, 0 when inactive; 1 and 2 retired) | effective | yes |
 | | 19..25 | decode dynamic K mode: 101 adaptive (default), 102..107 fixed level 0..5 (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL`), 0 inactive; `n14` builds put the mass threshold 1..100 here | effective | yes (the tuning record is exchanged after the digest) |
-| | 26 | `KIMI_TURBO_EDV_SPECIAL_GUARD` (v1.6.0) | effective for EDV or decode dynamic K | yes (also hashes tokenizer IDs) |
+| | 26 | tokenizer membership for guarded EDV or decode dynamic K, or `KIMI_TURBO_CONTROL_VETO` | effective | yes (sorted ID hash in canonical `spec_dyn_m8_bits`) |
 | | 27 | `KIMI_PREFILL_DSA_THRESH` (v1.6.0; when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
 | | 28 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed, v1.6.0) | effective | no |
 | | 29 | `KIMI_MLA_MIRROR_COMPACT` (v1.6.0; bit 19 on its branch, 17 and 18 earlier protocols without the hard-error allocation vote) | compiled | no |
@@ -197,7 +198,7 @@ No branch held back from `v1.6.0` claims a policy bit.
 | 28 | `KIMI_COALESCE_COLD_PREFIX` (default 1) |
 | 29 | run-time KV admission cap (`--kv-admission-cap`), adds 2 to the base for the ordered allocation quote |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
-| 31 | free |
+| 31 | Turbo control policy, set in `StartupDigest.sched_policy_version` only when active. The post-digest tokenizer record starts with a uint32 policy word before the ID bitmap. Bit 0 selects `KIMI_TURBO_EDV_SPECIAL_GUARD` with full rows outside the budget and bit 1 selects `KIMI_TURBO_CONTROL_VETO`. |
 
 ## Other shared tables
 

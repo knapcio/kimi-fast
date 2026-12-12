@@ -34,6 +34,7 @@
 //                                              default off): sched_v7_decision_policy_version(cap) adds it
 //   bit 30      KIMI_PREFILL_NEAR_TAIL_CKPT    the penultimate full page gets its own checkpoint from two full pages on
 //                                              (chunk boundaries and prefix hits; sched_v7/prefill_plan.h)
+//   bit 31      effective turbo control policy (added by startup_apply_control_policy in the engine digest)
 // The acceptance-estimator switches KIMI_IRLS_SHORT_PRIOR / KIMI_IRLS_FIRST_REFIT are agreed through
 // StartupDigest.dspark_irls_variant (src/startup_digest.h), not here.
 #pragma once
@@ -127,6 +128,8 @@
 #define SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX (1u << 28)
 #define SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP     (1u << 29)
 #define SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT       (1u << 30)
+// Effective only in the startup digest when the turbo control policy record follows.
+#define SCHED_V7_POLICY_BIT_TURBO_CONTROL        (1u << 31)
 
 // KIMI_WIDE_COPY_MIN_MATCH as bits 16..23 (0 for the default 16).
 #define SCHED_V7_POLICY_MIN_MATCH_BITS(min_match)                                                                    \
@@ -177,7 +180,7 @@ constexpr uint32_t kSchedV7PolicySwitchBitTable[] = {
     SCHED_V7_POLICY_BIT_TREE_DEEP_CHAIN,  SCHED_V7_POLICY_BIT_SHORT_SUFFIX,
     SCHED_V7_POLICY_BIT_SUPERCHUNK,       SCHED_V7_POLICY_BIT_PACKED_PREFILL,       SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE,
     SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE, SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX, SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP,
-    SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT,
+    SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT,   SCHED_V7_POLICY_BIT_TURBO_CONTROL,
 };
 constexpr bool sched_v7_policy_bits_distinct() {
     uint32_t seen = SCHED_V7_POLICY_MIN_MATCH_MASK;

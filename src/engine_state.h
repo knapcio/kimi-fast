@@ -330,6 +330,9 @@ struct BatchStepGpuMeta {
 
 // Per-sequence serving metadata tracked alongside sched_v7
 struct BatchSeqMeta {
+#if KIMI_TURBO_CONTROL_VETO
+    ControlVeto veto;
+#endif
     std::shared_ptr<const prefix::Images> cache_images;
 #if KIMI_TURBO_DECODE_DYNK
     decode_dynk::Policy dynk;
@@ -1187,6 +1190,9 @@ struct KimiEngine {
 
     uint32_t copy_rows(uint32_t sid, uint32_t limit) {
         auto& m = batch_seqs[sid];
+#if KIMI_TURBO_CONTROL_VETO
+        if (turbo && m.veto.retry()) return 0u;
+#endif
         if (!wide_results || !sam_enabled || !sam_bypass_enabled || !cfg.enable_dspark || !m.in_decode ||
             m.top_logprobs || m.all_tokens.empty()) return 0u;
         const uint32_t pos = uint32_t(m.all_tokens.size() - 1u);
@@ -1324,8 +1330,22 @@ struct KimiEngine {
     // 0 disarms it; written only together with the step state (same pinned-buffer generation).
     float*         d_edv_path_prob = nullptr;
     float*         h_pinned_edv_path_prob = nullptr;
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
     std::vector<uint32_t> edv_special_ids;
+    uint32_t control_policy() const {
+        return startup_control_policy(turbo != nullptr, KIMI_TURBO_EDV_SPECIAL_GUARD &&
+                                      (edv_max_u || decode_dynk::kEnabled), KIMI_TURBO_CONTROL_VETO);
+    }
+#endif
+#if KIMI_TURBO_CONTROL_VETO
+    SingleControlVeto single_veto;
+    ControlVetoStats veto_stats;
+    void report_control_veto(const char* when) const {
+        if (!cfg.rank && turbo)
+            std::fprintf(stderr, "[turbo r0] control-veto %s attempted=%llu resolved=%llu changed=%llu\n", when,
+                         (unsigned long long)veto_stats.attempted, (unsigned long long)veto_stats.resolved,
+                         (unsigned long long)veto_stats.changed);
+    }
 #endif
     uint32_t       edv_max_u = 0u;
     bool           edv_renorm = true;  // kimi::turbo_edv_renorm() of this build (meaningful only with edv_max_u > 0)
