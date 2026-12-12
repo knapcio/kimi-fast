@@ -11,7 +11,7 @@ firecrab-io; the original drafter works too.
 There is no framework underneath: a C++/CUDA engine, raw RDMA networking and a small Rust server that speaks the
 OpenAI API.
 
-**Current version: v1.6.0** ·
+**Current version: v1.6.1** ·
 [Changelog](CHANGELOG.md) · [Benchmarks](docs/benchmarks.md) · [RealMark](docs/realmark.md) · [Running it](docs/running.md) ·
 [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Credits](CREDITS.md)
 
@@ -46,7 +46,8 @@ same bytes. The precision the engine runs at is written down in the [precision c
 scored `991.5` points on the long-context agentic [RealMark](docs/realmark.md) lane 1 at `42.1 tok/s` in `461.3 s`
 (`16/16` tasks) on release build `23f770d` (default mode: `979.1` at `36.3 tok/s`), and found `5/5` needles at both
 `31.9K` and `126.9K` tokens of context on the same build. That is not a full benchmark suite, so try it on your own
-tasks before you rely on it.
+tasks before you rely on it. `v1.6.1` fixes malformed tool calls that `v1.6.0 --turbo` could emit with thinking
+disabled, and adds a tool-call gate to the `--turbo` release checks ([changelog](CHANGELOG.md#v161-2026-12-12)).
 
 ## 📊 Numbers
 

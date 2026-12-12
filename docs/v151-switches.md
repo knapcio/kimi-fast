@@ -1,10 +1,10 @@
-# Build switches (v1.5.1 to v1.6.0): startup agreement and decision policy
+# Build switches (v1.5.1 to v1.6.1): startup agreement and decision policy
 
-This file lists how the six ranks agree on the build switches of the `v1.5.1`, `v1.5.2` and `v1.6.0` packages: which
-field or bit of the startup agreement carries each one, and whether it changes the NVMe prefix-cache key. It is the
-one table of StartupDigest `switch_flags` bits and the one table of decision-policy bits and versions: a branch takes
-its bits here when it is merged, and bits are never reused between releases. The file keeps its `v151` name because
-other documents link to it. The Makefile describes what each switch does;
+This file lists how the six ranks agree on the build switches of the `v1.5.1`, `v1.5.2`, `v1.6.0` and `v1.6.1`
+packages: which field or bit of the startup agreement carries each one, and whether it changes the NVMe prefix-cache
+key. It is the one table of StartupDigest `switch_flags` bits and the one table of decision-policy bits and versions:
+a branch takes its bits here when it is merged, and bits are never reused between releases. The file keeps its `v151`
+name because other documents link to it. The Makefile describes what each switch does;
 [internals.md](internals.md#default-build-switches) explains the default ones.
 
 **Default on.** `KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk` lists the switches whose header default is `1`. A
@@ -40,7 +40,8 @@ configuration, for A/B runs).
   with `KIMI_MLA_MIRROR_COMPACT=0`) and the adaptive decode dynamic K level (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=-1`,
   `v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
 
-**Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`). The run-time options
+**Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`) and `KIMI_TURBO_CONTROL_VETO`
+(`v1.6.1`; experimental, off, known defects: do not enable, see below). The run-time options
 `--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
 
 ## StartupDigest (`src/startup_digest.h`)
@@ -54,9 +55,11 @@ differs from the all-off one (`0x06a76a15`, which `v1.5.0` and the `v1.5.1` defa
 build uses a different NVMe key from `v1.5.0`, `v1.5.1` and `v1.5.2`. `--turbo` keys entries of its own as before; in
 `v1.6.0` they also carry `KIMI_PARTIAL_TIP_CACHE`, the decode dynamic K policy and mode (adaptive) and the
 control-token guard (bits 17..26 below, and the hash of the tokenizer's control-token IDs), so they differ from
-`v1.5.2`'s (model in the test: `0x27b96c10` to `0x20ea3806`; `0x8a0558f1` with the fixed 75 % threshold of `n14`). Columns: **compiled** bits are set
-whenever the switch is built in; **effective** bits only when it acts (for example with `--turbo`); **NVMe** says
-whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
+`v1.5.2`'s (model in the test: `0x27b96c10` to `0x20ea3806`; `0x8a0558f1` with the fixed 75 % threshold of `n14`).
+`v1.6.1` adds the turbo control policy (guarded rows outside the EDV budget) to `--turbo` entries: model in the test
+`0x20ea3806` to `0xba8fb174`; the default build's wire bytes and fingerprint are unchanged. Columns: **compiled** bits
+are set whenever the switch is built in; **effective** bits only when it acts (for example with `--turbo`); **NVMe**
+says whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 
 | Word (offset) | Bits | Switch | Kind | NVMe |
 |---|---|---|---|---|
@@ -70,6 +73,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 11 / 12 / 13 / 14 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_KDA_FP16` / `_FC1_BTAB` | compiled | no (effective bits below) |
 | | 15 | `KIMI_TURBO_PREFILL_DYNK` | effective | yes (copy: use_prefill_v7 3) |
 | mla_mirror_window (48) | 0..17 / 18..31 | `KIMI_MLA_MIRROR_FIRST_TOKENS` / `KIMI_MLA_MIRROR_CAPACITY_TOKENS` | compiled | no |
+| mla_mirror_window (canonical copy only) | 27 / 28 | guarded rows outside the EDV budget / control veto | effective | yes |
 | use_prefill_v7 | 2 | `KIMI_PREFILL_ALPHA_ON_WEIGHTS` | effective | yes |
 | | 4 | `KIMI_WIDE_DECODE_FAST` | compiled | yes |
 | | 22..23 | `KIMI_TURBO_PREFILL_FP8` | effective | yes |
@@ -91,7 +95,7 @@ whether the bit changes the fingerprint (yes = stored KV / KDA state differs).
 | | 16 | `KIMI_TURBO_DECODE_DYNK` (v1.6.0) | compiled | no |
 | | 17..18 | decode dynamic K policy (3 for union-aware draft rows, 0 when inactive; 1 and 2 retired) | effective | yes |
 | | 19..25 | decode dynamic K mode: 101 adaptive (default), 102..107 fixed level 0..5 (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL`), 0 inactive; `n14` builds put the mass threshold 1..100 here | effective | yes (the tuning record is exchanged after the digest) |
-| | 26 | `KIMI_TURBO_EDV_SPECIAL_GUARD` (v1.6.0) | effective for EDV or decode dynamic K | yes (also hashes tokenizer IDs) |
+| | 26 | tokenizer membership for guarded EDV or decode dynamic K, or `KIMI_TURBO_CONTROL_VETO` | effective | yes (sorted ID hash in canonical `spec_dyn_m8_bits`) |
 | | 27 | `KIMI_PREFILL_DSA_THRESH` (v1.6.0; when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
 | | 28 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed, v1.6.0) | effective | no |
 | | 29 | `KIMI_MLA_MIRROR_COMPACT` (v1.6.0; bit 19 on its branch, 17 and 18 earlier protocols without the hard-error allocation vote) | compiled | no |
@@ -197,7 +201,7 @@ No branch held back from `v1.6.0` claims a policy bit.
 | 28 | `KIMI_COALESCE_COLD_PREFIX` (default 1) |
 | 29 | run-time KV admission cap (`--kv-admission-cap`), adds 2 to the base for the ordered allocation quote |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
-| 31 | free |
+| 31 | Turbo control policy, set in `StartupDigest.sched_policy_version` only when active. The post-digest tokenizer record starts with a uint32 policy word before the ID bitmap. Bit 0 selects `KIMI_TURBO_EDV_SPECIAL_GUARD` with full rows outside the budget and bit 1 selects `KIMI_TURBO_CONTROL_VETO`. |
 
 ## Other shared tables
 
@@ -219,10 +223,18 @@ own level; wide copy chains share a level across 16-row tiles. Cluster, `--turbo
 tuning record (start level and EMA, scale, weight, hysteresis, level table, breakpoints) after the digest, since
 `switch_flags` has no room for it. Rank 0 logs cumulative committed sequence-steps per base level at boot, release and
 shutdown; the frontend exports each as `kimi_fast:dynk_sequence_steps_total{pct="75"}`.
-`KIMI_TURBO_EDV_SPECIAL_GUARD` (default 1) keeps full top-16 IDs and gates for rows consuming a tokenizer
-control token and their direct children, including with EDV disabled. Each rank agrees on the tokenizer ID bitmap.
-With either switch, `--turbo` needs the tokenizer's control-token IDs at init (`kimi_fast_init_edv_special`, which
-`kimi-serve` finds by symbol).
+`KIMI_TURBO_EDV_SPECIAL_GUARD` (default 1) keeps full top-16 IDs and gates for rows consuming a tokenizer control
+token and their direct children, including with EDV disabled. Each rank agrees on the tokenizer ID bitmap. With either
+switch, `--turbo` needs the tokenizer's control-token IDs at init (`kimi_fast_init_edv_special`, which `kimi-serve`
+finds by symbol). Since `v1.6.1` (`work/a151-n20-turbo-guard-budget`) the rows the guard pins (and, in such a step,
+the root) no longer count against the EDV cap of `36` distinct experts of the other draft rows, and they cast no reuse
+votes in decode dynamic K. In `v1.6.0` they did, which starved the other draft rows (see the `v1.6.1` changelog). The
+effective policy is policy bit 31 with a policy word of `1` in front of the tokenizer bitmap, and the canonical
+fingerprint copy carries it in `mla_mirror_window` bit 27.
+`KIMI_TURBO_CONTROL_VETO` (default 0, `v1.6.1`): **experimental, off, known defects (branch-binding of a pending veto,
+veto on fully routed rows, rank-local readback failure): do not enable.** When on, it would defer a control token that
+a draft row wins to a root-only step. With `0` none of its code is compiled into the library. In measurement it
+changed no decision once the budget fix was in, and it nearly doubled the time of tool-call requests.
 Only builds with `-DKIMI_TURBO_DECODE_DYNK_STATS=1` collect and report the mean kept picks per eligible draft row
 and mean union per filtered C=1 launch on rank 0 at release and shutdown.
 Host checks are `build/host/test_decode_dynk` and `build/test_startup_digest_host`. On one GPU,

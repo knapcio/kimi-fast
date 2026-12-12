@@ -920,6 +920,11 @@ bool KimiEngine::capture_verify_bucket(StaticGraph& slot, uint32_t cap, bool inp
 bool KimiEngine::capture_graphs() {
     if (graphs_captured) return true;
     if (!capture_verify_bucket(verify_graphs[0][0], 1u, true, false)) return false;
+#if KIMI_TURBO_CONTROL_VETO
+    // A veto can force the first stochastic root after step reservation.
+    if (turbo && !verify_graphs[1][0].exec &&
+        !capture_verify_bucket(verify_graphs[1][0], 1u, true, true)) return false;
+#endif
 #if KIMI_TREE_DEEP_CHAIN
     if (dspark_ctx && !turbo && dspark_cfg.depth_D >= dspark.block_size) {
         const auto cap = std::min({deep_rows, deep_depth + 1u, 2u * dspark.block_size + 1u,

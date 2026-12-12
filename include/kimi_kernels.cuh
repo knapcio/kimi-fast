@@ -651,8 +651,9 @@ __host__ __device__ __forceinline__ float moe_edv_renorm_gate(float g, float kep
 // launched rows (same kernel launch, no extra graph node).
 // Opt-in --turbo Foveated-EDV (edv_path_prob != nullptr, edv_max_u > 0, d_state != nullptr, launch bound >= 2
 // rows): when d_state is a tree-mode verify (flags bit1) with >= 2 active rows and edv_path_prob[0] == 1.0f,
-// the dispatch first caps the layer's unique experts at edv_max_u (row 0 and each draft row's largest-gate pick
-// always kept, the rest by expected draft value) and REWRITES topk_ids / topk_gates in place: dropped draft-row
+// the dispatch caps unique experts at edv_max_u. With guarded drafts, full rows including row 0 are free to reuse.
+// Row 0 and each draft row's largest-gate pick are always kept, the rest by expected draft value.
+// The filter rewrites topk_ids / topk_gates in place: dropped draft-row
 // picks become id 0xFFFFFFFF / gate 0 and kept draft-row gates are sanitized (moe_edv_sanitize_gate) and, with
 // edv_renorm, renormalized (moe_edv_renorm_gate); without it they keep their sanitized router value (the dropped
 // mass is simply lost). Row 0 stays bit-identical to full top-16. edv_max_u must stay below 2^31.

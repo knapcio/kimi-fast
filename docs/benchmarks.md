@@ -13,6 +13,14 @@ release.
 | **Serving profile** | `1M` native context / `2M` exact 6-way sharded BF16 KV (`--max-model-len 1048576 --kv-cache-tokens 2097152 --max-batch-rows 4096 --spec-len 8`), `pack_v6` `O_DIRECT` VMM boot, the reference environment of [running.md, sections 12 to 14](running.md#12-reference-environment), zero `KIMI_*` overrides |
 | **`v1.4.0` columns** | From the archived `results/kimi_fast_v140_*.json` (commit `362bee1`) |
 
+## `v1.6.1` (2026-12-12)
+
+A patch release for `--turbo` tool calls ([CHANGELOG](../CHANGELOG.md#v161-2026-12-12)). Its default-mode device
+code is identical to `v1.6.0` (`543` of `548` kernels unchanged; the other `5` run only with `--turbo`), so the
+default-mode numbers below apply to it. With `--turbo` and thinking disabled, an independent tool-call probe at `T=0`
+gave `5/5` and `5/5` on the two reproducer requests (`v1.6.0`: `0/5` and `0/5`), `8/8` on the `8`-call set over
+HTTP and SSE (`7/8`) and `64/64` on a deliberately hard `64`-request set (`56/64`).
+
 ## At a glance (`v1.6.0`)
 
 Release build `23f770d`; rows marked `b3254c3` (release candidate) or `af23458` come from earlier builds of the same

@@ -5272,6 +5272,9 @@ struct BatchStep {
                     m.dspark_pending_pos = pos;
                     continue;
                 }
+#if KIMI_TURBO_CONTROL_VETO
+                if (engine.turbo && m.veto.retry()) continue;
+#endif
                 if (m.top_logprobs > 0u) continue;
                 const bool has_any_dspark_ctx = (m.dspark_pending_n > 0u) || (m.dspark_kv_len > m.dspark_kv_min_pos);
                 if (!has_any_dspark_ctx) continue;
@@ -6362,6 +6365,11 @@ struct BatchStep {
                 result.seq_emitted_toks[si][0] = tok;
                 result.seq_emitted_cnt[si]     = 1u;
             }
+#if KIMI_TURBO_CONTROL_VETO
+            if (engine.turbo && !batch.seqs[si].is_prefill)
+                m.veto.trim_batch(engine.edv_special_ids, result.seq_emitted_toks[si], result.seq_emitted_cnt[si],
+                                  result.seq_acc_draft[si], cm, batch.rows, engine.veto_stats);
+#endif
         }
 #if KIMI_TURBO_BATCH_EDV || KIMI_TURBO_DECODE_DYNK
         // Batched EDV and dynamic K: a slice that commits any draft row of a filtered tree (accepted_count > 1)

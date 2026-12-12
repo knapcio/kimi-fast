@@ -176,9 +176,13 @@ LDFLAGS   := -L$(CUDA_LIB) -lcuda -libverbs -lpthread -lgomp
 #        FP32 routed c_ms grid instead of 16-row calls on min(rows, 4) CTAs; same output bits; default 1;
 #        comm_v5/kimi_comm_v5.h; StartupDigest config_flags bit 5)
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_SPECIAL_GUARD=0  (--turbo EDV and decode dynamic K pin the full top-16 for
-#        special-token rows and their direct children. Default 1. Effective switch_flags bit 26 and the tokenizer
-#        ID bitmap enter startup agreement. The NVMe key includes bit 26 and the sorted ID-list hash. Rust front auto-detects
-#        the guarded init ABI. GPU test: build/test_v8_batch --edv-special-guard)
+#        special-token rows and their direct children. Default 1. With guarded drafts the full rows (including
+#        the root) are outside the EDV budget and cast no dynamic K votes. Without them the root counts as before.)
+#   make EXTRA_CXXFLAGS=-DKIMI_TURBO_CONTROL_VETO=1  (--turbo only, default 0. Defer a control winner from a draft
+#        row to a root-only step, retaining turbo weights and wire precision. Either control policy uses the tokenizer
+#        init ABI. Policy bit 31 gates the extended ID bitmap with its policy word after the digest. The NVMe key
+#        includes switch_flags bit 26, the sorted ID hash and both policy bits. GPU tests: build/test_decode_dynk
+#        and build/test_v8_batch --edv-special-guard or --control-veto (needs KIMI_FAST_MODEL and KIMI_FAST_DSPARK))
 #   make EXTRA_CXXFLAGS=-DKIMI_TURBO_BATCH_EDV=0    (--turbo Foveated-EDV in batched steps: every drafted stream's rows
 #        get the C=1 filter on their own, root rows exact; lossy draft rows; default 1; kernels_moe_trellis.cu;
 #        StartupDigest config_flags bit 6)
@@ -635,9 +639,12 @@ build/test_superchunk_tp6: bench/test_superchunk_tp6.cu sched_v7/sched_internal.
 
 # KIMI_SHORT_SUFFIX_DECODE_PASS: --short-suffix-mesh checks the first draft's taps through a wrapped draft step.
 # KIMI_BATCH_DRAFT_TRIM: --batch-trim substitutes the batched fusion entry points.
-ifneq ($(filter -DKIMI_BATCH_DRAFT_TRIM=1,$(EXTRA_CXXFLAGS)),)
-TRIM_TEST_LDFLAGS := -Xlinker --wrap=sam_grace_fuse_tree -Xlinker --wrap=sam_grace_fuse_tree_skeleton_floor \
-                     -Xlinker --wrap=sam_grace_observe_path
+# The control veto fixture supplies siblings at C=1 fusion after the DSpark forward.
+ifneq ($(or $(call kimi_switch_on,KIMI_BATCH_DRAFT_TRIM),$(and $(call kimi_switch_on,KIMI_TURBO_CONTROL_VETO),$(call kimi_switch_on,KIMI_TURBO_EDV_SPECIAL_GUARD))),)
+TRIM_TEST_LDFLAGS := -Xlinker --wrap=sam_grace_fuse_tree
+endif
+ifeq ($(call kimi_switch_on,KIMI_BATCH_DRAFT_TRIM),1)
+TRIM_TEST_LDFLAGS += -Xlinker --wrap=sam_grace_fuse_tree_skeleton_floor -Xlinker --wrap=sam_grace_observe_path
 endif
 # The draft-step wrapper serves both the short-suffix mesh probe and the depth-2 sibling tap check; the depth-2
 # test also wraps the drafter's init to inject its shortlist.
@@ -935,10 +942,10 @@ endif
 # Exercise the configured decode policy and the fixed-75 A/B override in the host suite.
 DYNK_HOST_LEVEL_FLAGS := -DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=% -DKIMI_TURBO_DECODE_DYNK_PCT=%
 build/host/test_decode_dynk_fixed: DYNK_HOST_OVERRIDE := -DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=2
-build/host/test_decode_dynk build/host/test_decode_dynk_fixed: bench/test_decode_dynk_host.cpp src/edv_special.h bench/decode_dynk_reference.h include/kimi_fast.h include/kimi_decode_dynk.h include/kimi_prefill_dynk.h $(FLAGS_STAMP) | build
+build/host/test_decode_dynk build/host/test_decode_dynk_fixed: bench/test_decode_dynk_host.cpp src/edv_special.h src/wide_copy_step.h sched_v7/sched_v7.h bench/decode_dynk_reference.h include/kimi_fast.h include/kimi_decode_dynk.h include/kimi_prefill_dynk.h $(FLAGS_STAMP) | build
 	mkdir -p $(@D)
 	$(CXX) $(HOST_TEST_CXXFLAGS) $(filter-out -DKIMI_TURBO_DECODE_DYNK=% $(if $(DYNK_HOST_OVERRIDE),$(DYNK_HOST_LEVEL_FLAGS)),$(EXTRA_CXXFLAGS)) \
-		-DKIMI_TURBO_DECODE_DYNK=1 $(DYNK_HOST_OVERRIDE) $< -o $@
+		-D__host__= -D__device__= -DKIMI_TURBO_DECODE_DYNK=1 $(DYNK_HOST_OVERRIDE) $< -o $@
 
 build/host/test_short_routed: bench/test_short_routed_host.cpp src/short_routed.cuh include/kimi_fast.h | build
 	mkdir -p $(@D)

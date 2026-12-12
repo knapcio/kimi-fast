@@ -27,8 +27,8 @@ uint32_t turbo_profile();
 const char* turbo_profile_name(uint32_t profile);
 
 // Foveated-EDV MoE (compile time, `make EXTRA_CXXFLAGS=-DKIMI_TURBO_EDV_MAX_U=<n>`, default 36, 0 = off, else
-// 31..255; only with --turbo): in a C=1 speculative tree verify (2..16 rows) each MoE layer streams at most n unique
-// routed experts. Row 0 (the committed root) keeps its full top-16 and stays bit-identical; every draft row keeps its
+// 31..255, only with --turbo). Each layer gets n unique experts plus, when the special-token guard pins any drafts,
+// the full rows' union. Row 0 always keeps its full top-16 and stays bit-identical. Every draft row keeps its
 // largest-gate pick and every other pick whose expert made the cut (ranked by sum_r path_prob[r] * gate),
 // renormalized. Lossy for draft rows (the verified distribution of rows >= 1 changes), so the cap is part of the
 // startup digest (sched_ready bits 3..10) and the NVMe prefix-cache fingerprint whenever --turbo is on, and a request

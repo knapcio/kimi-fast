@@ -16,6 +16,15 @@
 #error "KIMI_TURBO_EDV_SPECIAL_GUARD must be 0 or 1"
 #endif
 
+// Under --turbo, defer draft-row control winners to a full-routing root step.
+// Off by default because each deferral can cost another target pass.
+#ifndef KIMI_TURBO_CONTROL_VETO
+#define KIMI_TURBO_CONTROL_VETO 0
+#endif
+#if KIMI_TURBO_CONTROL_VETO != 0 && KIMI_TURBO_CONTROL_VETO != 1
+#error "KIMI_TURBO_CONTROL_VETO must be 0 or 1"
+#endif
+
 #include "kimi_wide_copy_switch.h"
 
 #include <stddef.h>
@@ -187,7 +196,7 @@ typedef struct KimiFastInitOptions {
 KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
                                  KimiFastHandle** out_handle);
 
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
 // Turbo init with the tokenizer's sorted, distinct special IDs. Copies the list before returning.
 KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t kv_admission_cap,
                                          const uint32_t* ids, uint32_t count, KimiFastHandle** out_handle);
@@ -205,6 +214,8 @@ KimiFastStatus kimi_fast_decode_dynk_histogram(KimiFastHandle* h, uint64_t out[6
 
 // Launches the single static CUDA graph for M in 1..16 verify (+ optional DSpark).
 // Supports host-one-step-ahead: returns immediately after updating StepState & launching graph.
+// With turbo control veto, retry a rejected multirow step at the same position
+// with just its root. A pending veto requires active_rows == 1.
 KimiFastStatus kimi_fast_step_verify(KimiFastHandle* h, const KimiStepState* host_state,
                                      uint32_t* out_accepted_tokens, uint32_t* out_num_accepted);
 
