@@ -1537,6 +1537,74 @@ async fn chat_usage_single_gpu() {
     }
 }
 
+// /v1/models with configured=2_097_152 and engine=1_048_576 reports 1_048_576.
+async fn assert_models_len_capped_by_engine(tmp: &Path, lib_path: &Path) {
+    let model_hi = tmp.join("larger_model");
+    std::fs::create_dir_all(&model_hi).unwrap();
+    let lib_hi = KimiFastLib::load(Some(lib_path)).unwrap();
+    let engine_hi = FastEngine::open(
+        lib_hi,
+        &InitParams {
+            rank: 0,
+            world_size: 1,
+            max_context: 4_194_304,
+            max_batch_rows: 1536,
+            enable_ec_mxfp8: false,
+            enable_dspark: true,
+            enable_l2_prefetch: true,
+            pack_path: &model_hi,
+            rdma_devs: "",
+            peers: "",
+            spec_len: 4,
+            tree_budget: Some(4),
+        },
+    )
+    .unwrap();
+    let state_hi = Arc::new(AppState::new(
+        "kimi-k3.1-pro".into(),
+        2_097_152,
+        4_194_304,
+        engine_hi,
+        mock_batch_tokenizer(),
+    ));
+    let (st_hi, models_hi_body) =
+        read_body(dispatch(Method::GET, "/v1/models", b"", state_hi).await).await;
+    assert_eq!(st_hi, StatusCode::OK);
+    let models_hi_json: Value = serde_json::from_str(&models_hi_body).unwrap();
+    assert_eq!(models_hi_json["data"][0]["max_model_len"], 1_048_576);
+}
+
+// Signals `submitted` once the request waits at the paused mock engine, then reads the response.
+async fn submit_and_read(
+    payload: Vec<u8>,
+    st: Arc<AppState>,
+    streaming: bool,
+    submitted: tokio::sync::oneshot::Sender<()>,
+) -> (StatusCode, String) {
+    let request = dispatch(Method::POST, "/v1/chat/completions", &payload, st);
+    tokio::pin!(request);
+    if streaming {
+        let resp = request.await;
+        let status = resp.status();
+        let mut body = resp.into_body();
+        // On this current-thread runtime the producer submits the request before the
+        // consumer can read the initial role frame.
+        let role = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        submitted.send(()).unwrap();
+        let rest = body.collect().await.unwrap().to_bytes();
+        (status, String::from_utf8([role, rest].concat()).unwrap())
+    } else {
+        // The first poll queues the request and waits for the paused engine.
+        poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        submitted.send(()).unwrap();
+        read_body(request.await).await
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
     let tmp = std::env::temp_dir().join(format!("kimi_serve_batch_test_{}", std::process::id()));
@@ -1602,41 +1670,7 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
     assert_eq!(models_json["data"][0]["max_model_len"], 262_144);
 
     //    configured=2_097_152, engine=1_048_576 -> 1_048_576
-    {
-        let model_hi = tmp.join("larger_model");
-        std::fs::create_dir_all(&model_hi).unwrap();
-        let lib_hi = KimiFastLib::load(Some(&lib_path)).unwrap();
-        let engine_hi = FastEngine::open(
-            lib_hi,
-            &InitParams {
-                rank: 0,
-                world_size: 1,
-                max_context: 4_194_304,
-                max_batch_rows: 1536,
-                enable_ec_mxfp8: false,
-                enable_dspark: true,
-                enable_l2_prefetch: true,
-                pack_path: &model_hi,
-                rdma_devs: "",
-                peers: "",
-                spec_len: 4,
-                tree_budget: Some(4),
-            },
-        )
-        .unwrap();
-        let state_hi = Arc::new(AppState::new(
-            "kimi-k3.1-pro".into(),
-            2_097_152,
-            4_194_304,
-            engine_hi,
-            mock_batch_tokenizer(),
-        ));
-        let (st_hi, models_hi_body) =
-            read_body(dispatch(Method::GET, "/v1/models", b"", state_hi).await).await;
-        assert_eq!(st_hi, StatusCode::OK);
-        let models_hi_json: Value = serde_json::from_str(&models_hi_body).unwrap();
-        assert_eq!(models_hi_json["data"][0]["max_model_len"], 1_048_576);
-    }
+    assert_models_len_capped_by_engine(&tmp, &lib_path).await;
 
     // 2. Priming request populates the Radix Prefix Cache with a >=256-token shared system prefix!
     let shared_sys = vec!["Hi"; 270].join(" ");
@@ -1834,28 +1868,7 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
         let (submitted, submission) = tokio::sync::oneshot::channel();
         submissions.push(submission);
         handles.push(tokio::spawn(async move {
-            let request = dispatch(Method::POST, "/v1/chat/completions", &payload, st_c);
-            tokio::pin!(request);
-            let (status, body) = if streaming {
-                let resp = request.await;
-                let status = resp.status();
-                let mut body = resp.into_body();
-                // On this current-thread runtime the producer submits the request before the
-                // consumer can read the initial role frame.
-                let role = body.frame().await.unwrap().unwrap().into_data().unwrap();
-                submitted.send(()).unwrap();
-                let rest = body.collect().await.unwrap().to_bytes();
-                (status, String::from_utf8([role, rest].concat()).unwrap())
-            } else {
-                // The first poll queues the request and waits for the paused engine.
-                poll_fn(|cx| {
-                    assert!(request.as_mut().poll(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-                submitted.send(()).unwrap();
-                read_body(request.await).await
-            };
+            let (status, body) = submit_and_read(payload, st_c, streaming, submitted).await;
             (streaming, expected_content, status, body)
         }));
     }
