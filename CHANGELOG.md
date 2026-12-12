@@ -55,7 +55,8 @@ boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that ru
 > **Known issue in `--turbo` (found 2026-12-12, fix planned for `v1.6.1`).** With thinking disabled, `--turbo` can emit a
 > malformed tool call: a control token is committed in the middle of the call header, and the client receives one tool
 > call with an empty name and arguments next to the correct one. On a 64-call sample `v1.6.0 --turbo` returned `56/64`
-> exact tool calls; the default (lossless) mode and `v1.5.2 --turbo` returned all calls correctly on the same requests.
+> exact tool calls. On the 8-call set where the problem was found, `v1.6.0 --turbo` returned `7/8`, while the default
+> (lossless) mode and `v1.5.2 --turbo` returned `8/8`.
 > Cause: rows pinned by the new special-token guard count against the shared expert budget of the other draft rows.
 > Until `v1.6.1`, use the default mode for tool calling.
 
