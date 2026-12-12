@@ -345,10 +345,13 @@ public:
                     spare_.sam = nullptr;
                     return false;
                 }
+                context_bytes_ = sam_grace_reserved_bytes(spare_.sam);
                 spare_fresh_ = true;
                 if (++contexts_ > N + 1u) fatal("more contexts than sequence slots plus one");
             }
+            const size_t old_capacity = spare_.history.capacity();
             spare_.history.reserve(limit);
+            history_tokens_ += spare_.history.capacity() - old_capacity;
         } catch (const std::bad_alloc&) {
             return false;
         }
@@ -373,6 +376,7 @@ public:
         spare_fresh_ = false;
         sam_grace_free(spare_.sam);
         spare_.sam = nullptr;
+        history_tokens_ -= spare_.history.capacity();
         spare_.history.release();
         spare_.limit = 0u;
         contexts_--;
@@ -427,7 +431,10 @@ public:
         cancel(sid);
         if (!slots_[sid].sam) return;
         SeqSam& s = slots_[sid];
-        if (s.size() > kSeqSamKeptHistoryTokens) s.history.release();
+        if (s.size() > kSeqSamKeptHistoryTokens) {
+            history_tokens_ -= s.history.capacity();
+            s.history.release();
+        }
         s.limit = 0u;
         if (!spare_.sam) {
             std::swap(spare_, s);
@@ -453,6 +460,7 @@ public:
     uint32_t pooled() const { return n_free_; }
     // Contexts that exist (attached, spare and pooled).
     uint32_t contexts() const { return contexts_; }
+    uint64_t reserved_bytes() const { return contexts_ * context_bytes_ + history_tokens_ * sizeof(uint32_t); }
     // History storage held by all slots, the spare and the free pool, in tokens.
     size_t retained_tokens() {
         size_t n = spare_.history.capacity();
@@ -546,6 +554,7 @@ private:
     SeqSam spare_;
     SeqSam free_[N];  // released contexts beyond the spare: free_[0, n_free_)
     uint32_t n_free_ = 0u;
+    uint64_t context_bytes_ = 0, history_tokens_ = 0;
     uint32_t contexts_ = 0u;    // contexts constructed and not freed
     bool     spare_fresh_ = false;  // the spare was constructed by the acquire in flight
     // Helper thread and its job queue (guarded by mu_; pending_ is also read without it).

@@ -1,6 +1,7 @@
 #pragma once
 #include <cfloat>
 #include <cstdint>
+#include <limits>
 
 // Use disjoint 256-key seed groups to certify the global top-2048 pruning floor.
 #ifndef KIMI_DSA_GLOBAL_THRESHOLD
@@ -13,6 +14,17 @@
 static_assert(KIMI_DSA_GLOBAL_THRESHOLD == 0 || KIMI_DSA_GLOBAL_THRESHOLD == 1);
 static_assert(KIMI_DSA_GLOBAL_THRESHOLD_CHECK == 0 ||
               (KIMI_DSA_GLOBAL_THRESHOLD_CHECK == 1 && KIMI_DSA_GLOBAL_THRESHOLD == 1));
+
+namespace kimi_v7 {
+// Normalize once, before seed ranking, subpage maxima and threshold comparisons.
+// An overflowed certificate says nothing about the finite scores on that page.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline float dsa_pruning_bound(float bound) {
+    return bound >= -FLT_MAX && bound <= FLT_MAX ? bound : std::numeric_limits<float>::infinity();
+}
+}  // namespace kimi_v7
 
 #if KIMI_DSA_GLOBAL_THRESHOLD
 namespace kimi_v7 {

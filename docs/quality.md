@@ -105,13 +105,48 @@ whether a copy is verified as one wide step depends only on those tokens
   chunk sizes (section 1), so a run after a hit can differ from a cold run, and from a run whose cached prefix another
   request published. The drafter also keeps no context for a cached prefix, so its trees and step shapes differ from
   a cold run. Running a follow-up turn's fresh tokens as one pass adds no difference: its published states and outputs
-  are the chunk plan's ([internals.md](internals.md#one-pass-per-follow-up-turn)).
+  are the chunk plan's ([internals.md](internals.md#one-pass-per-follow-up-turn)). Since `v1.6.0` a hit can also
+  end inside a partly filled page (partial-tip cache), and a request can wait for another request's prefill of a
+  shared prefix and then hit it (cold-prefix coalescing).
 - **Another build or drafting policy.** A change in the verify kernels, or in which steps use them, can round nearly
   tied logits the other way. Two builds that differed only in when a copy was verified wide gave different `T = 0`
   output on `11` of `30` `speedbench quick` prompts, while each build repeated its own output on `30/30`. So outputs
   are reproducible for a build, not across builds whose drafting or kernels differ. With the same drafter, `v1.5.1`
   matched `v1.5.0` on `30/30` quick prompts. `v1.5.2` changed the wide verify kernels and matched `v1.5.1` on `27/30`
-  ([release results](benchmarks.md#v152-results)).
+  ([release results](benchmarks.md#v152-results)). `v1.6.0` default outputs were not compared with `v1.5.2` token by
+  token; its own same-boot repeat matched on `30/30`.
 - **Pool pressure.** When the KV pool cannot reserve a full step, the `C=1` verify cap is lowered for that step.
 - **Sampling.** With `temperature > 0`, a request without `seed` draws a fresh seed, so repeated requests sample
   differently by design.
+
+---
+
+## 5. `--turbo` quality
+
+`--turbo` is lossy by design: everything above applies to the default mode only. With `--turbo` the engine stores
+part of the dense weights in 4 and 6 bits, verifies draft rows with fewer experts (Foveated-EDV, and since `v1.6.0`
+an adaptive share of each draft row's router weight), sums the routed MoE all-reduce from BF16 partials, and runs
+attention on tensor cores and prefill KDA in FP16 ([internals.md](internals.md#--turbo-lossy-4-bit-and-6-bit-weights)).
+Row `0` of every verify step keeps full routing, but the accepted draft tokens and the bonus token come from
+approximate rows, so `--turbo` output can differ from the default mode.
+
+**What is checked for each release** (`v1.6.0`):
+
+| Check | Result |
+|---|---|
+| `speedbench` quality guard (`30` arithmetic, fact, format, code and multilingual questions) | `30/30` on all three measured builds, including the release build `23f770d` |
+| `2` identical-text sentinels of `speedbench quick` | `2/2` |
+| RealMark lane 1 (`16` multi-turn tool-call tasks at about `105K` context) | `16/16` tasks, `985.3–992.1` points over two runs on `af23458` and `b3254c3` (default mode on the release build: `979.1`) |
+| Needle retrieval (`5` needles at `31.9K` and `126.9K` tokens of context, `b3254c3`) | `5/5` and `5/5` |
+
+**The special-token guard.** Some tokens switch the model's output mode, for example the marker that ends the
+thinking block. The rows that read such a control token, and their direct children, decide what comes right after
+the switch, such as the first token of the answer. In `v1.6.0` development, a build that kept a fixed `80%` share of
+each draft row's experts gave an empty answer after the end-of-thinking token on one of the `30` quality questions
+(`29/30`). `KIMI_TURBO_EDV_SPECIAL_GUARD` (default on) therefore keeps the full top-16 experts and their gates for
+those rows, under both EDV and expert pruning. With the guard every tested setting passed `30/30`
+([benchmarks.md](benchmarks.md#v160-results)). The guard does not prove that a pruned row can never change an
+answer elsewhere. It covers the one failure we observed, whose exact cause (which row, which logits) was not traced.
+
+**Not measured for `--turbo`.** KL divergence against the default mode or against a reference engine, full
+benchmark suites, and image input. Run your own quality gate before you rely on `--turbo`.

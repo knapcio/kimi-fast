@@ -179,7 +179,15 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
     const auto fc1_mode = moe_wht;
 #endif
     launch_moe_group_dispatch(topk_ids, topk_gates, moe_groups, d_num_groups, d_state, rows, st,
-                              fc1_mode, down_lat, d_edv_path_prob, edv_max_u, edv_renorm);
+                              fc1_mode, down_lat, d_edv_path_prob, edv_max_u, edv_renorm
+#if KIMI_TURBO_DECODE_DYNK
+                              // --turbo decode dynamic K on layers 9..84 (after EDV, on the picks it kept)
+                              , decode_dynk::launch_enabled(turbo != nullptr, l)
+#if KIMI_TURBO_DECODE_DYNK_STATS
+                              , d_dynk_counts
+#endif
+#endif
+                              );
 
     if (L.moe_tp6_buf.ptr) {
         launch_moe_tp6_k1p5_fc1_fused(

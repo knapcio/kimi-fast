@@ -43,6 +43,7 @@
 //      (KIMI_DSA_GLOBAL_THRESHOLD=1 builds only): `test_prefill_v7 24`
 //  25. KIMI_PREFILL_DOWN_LOCAL_AGG (zero-atomic local-aggregation Down) against both switches at 0, same harness:
 //      `test_prefill_v7 <model_dir> 25` (also in `ab`); prefill_v7/build/test_down_local_agg_ab is the synthetic A/B
+//  26. Exact prefill DSA dispatch, six-rank attention replay without model files: test_prefill_v7 26
 #include "dense_mxfp8_v7.cuh"
 #include "../src/prefill_down_owner.h"
 #include "kda_wy_v7.cuh"
@@ -66,7 +67,7 @@
 #include <functional>
 #endif
 #include "../include/kimi_postwht_pack.cuh"
-#if KIMI_PREFILL_KDA_L2 || KIMI_DSA_GLOBAL_THRESHOLD
+#if KIMI_PREFILL_KDA_L2 || KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
 #include "../src/kimi_prefill_v7_bridge.h"
 #endif
 
@@ -80,6 +81,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -7594,6 +7597,10 @@ static bool test_global_threshold() {
 }
 #endif
 
+#if KIMI_PREFILL_DSA_THRESH
+#include "test_dsa_dispatch.cuh"
+#endif
+
 }  // namespace
 
 #if KIMI_PACKED_PREFILL
@@ -7601,6 +7608,13 @@ static bool test_global_threshold() {
 #endif
 
 int main(int argc, char** argv) {
+#if KIMI_PREFILL_DSA_THRESH
+    if (argc == 2 && std::string(argv[1]) == "26") {
+        if (setenv("CUDA_MODULE_LOADING", "EAGER", 1) || setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 1)) return 1;
+        std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        return test_dsa_dispatch() ? 0 : 1;
+    }
+#endif
     // `test_prefill_v7 24` runs the weight-free DSA global threshold replay (KIMI_DSA_GLOBAL_THRESHOLD=1 builds).
     if (argc == 2 && std::string(argv[1]) == "--has-test-24") {
         std::puts(KIMI_DSA_GLOBAL_THRESHOLD ? "1" : "0");

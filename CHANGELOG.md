@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.6.0](#v160-2026-12-11) | 2026-12-11 | — (not reported) | **`35.16` / `35.98`** *(opt-in `--turbo`: **`45.70` / `45.52`**)* | Image input (base64 PNG / JPEG with a one-time `vision.kimi` pack), three prefix-cache serving features on by default, adaptive wide-copy bets (lossless: RealMark lane 1 `948.2 → 979.1` points, `-3.9%` wall time), new prefill DSA thresholds (cold prefill `+2.0%` to `+4.2%` at `14K–58K` tokens), two-tier local MLA mirror to `32,768` tokens (one-stream step at `32K` `85.2 → 81.8 ms`, `270` instead of `432 MiB` per rank), adaptive draft-row expert pruning with a special-token guard in `--turbo` (`quick` `+4.9%`, RealMark lane 1 `972.9 → 991.5` points at `42.1 tok/s` in `461.3 s`); default `quick` `+0.1%`, `speedbench load` `C=16` `72.6 → 74.1 tok/s`; `30/30` guard in both modes; new startup agreement and NVMe prefix-cache keys |
 | [v1.5.2](#v152-2026-12-11) | 2026-12-11 | — (not re-measured) | **`35.14` / `35.82`** *(opt-in `--turbo`: **`43.58` / `44.29`**)* | Intermediate release: wide verify steps on the decode kernels by default, local MLA mirror from `2,304` tokens, L2 prefetch while collectives wait, leaner prefill and fused decode norms; one-stream step `2.2–3.9 ms` shorter at `2.3K–6.5K` context, `speedbench load` `C=2..16` `+4.9%` to `+11.3%` tok/s with `26–66%` shorter median TTFT (`C=16`: `11.1 → 3.77 s`), cold `32K` prefill `917.2 tok/s` (`+1%`), RealMark lane 1 `940.8 → 948.2` (`--turbo` `972.9`); `quick` `-0.2%` (`27/30` outputs identical to `v1.5.1`); `30/30` guard in both modes; new default NVMe prefix-cache key |
 | [v1.5.1](#v151-2026-12-10) | 2026-12-10 | `21–25 s` cluster to healthy (`about 23 s` `--turbo`) | **`35.21` / `35.63`** *(opt-in `--turbo`: **`44.03` / `44.43`**)* | First announced release after `v1.4.0` (includes `v1.5.0`). Faster lossless kernels as the default build (MLA key tiles and padded pitch, DSA key registers and score tree, union bitmap, KDA linear chain, exact decode / prefill KDA kernels, fused residual epilogues, drafter K/V in one call, tiled drafter attention, fused epilogues), local MLA mirror and slimmer collectives on the long-context path, short-prompt estimator prior up to `16,384` tokens, recommended k1p5-tuned public drafter, `--turbo` tensor-core MLA / DSA and FP16 prefill KDA; `quick` `+7.0%` over `v1.4.0` (`--turbo` `+7.3%`), steady `C=1..16` `40.9 / 55.6 / 68.8 / 89.1 / 97.2 tok/s`, RealMark lane 1 score `940.8` at `33.9 tok/s`; `30/30` guard in both modes; default-mode outputs identical to `v1.5.0` with the same drafter; startup agreement `KIMIV819` |
 | [v1.5.0](#v150-2026-12-10) | 2026-12-10 | `18–19 s` cluster to healthy (`15 s` `--turbo`) | **`33.25` / `33.50`** *(opt-in `--turbo`: **`41.06` / `40.83`**)* | Per-sequence drafter state (same-boot `T=0` A/A `30/30`), prefill that yields between chunks with shortest-remaining-first slices, one prefill pass per follow-up turn (first token after a cache hit `2.10 → 1.30 s` at `78K` cached + `522` fresh), remote-KV row cache (`5.9–7.6%` shorter long-context steps), wide-copy gate, replicated head pages kept for short requests, agreed recoverable failures, exact startup agreement (`KIMIV818`); steady `C=1..16` `36.7 / 53.5 / 67.2 / 87.3 / 95.3 tok/s`, load `C=16` `65.88 tok/s`, long-context decode `24.0 / 24.5 / 23.7 tok/s` at `32K / 64K / 128K`; `--turbo` `41.06 tok/s` `quick`, load `C=16` `71.43 tok/s`; `30/30` guard in both modes, `0/6` rank errors |
@@ -41,9 +42,280 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 | **`kimi-fast` `v1.5.1 --turbo`** *(opt-in, lossy)* | **`about 23 s`** | **`44.03` / `44.43`** | **`41.21`** | **`47.51`** | **`49.12`** | **`48.09`** | `487.7 ms` / `634.6 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v151_turbo_quick.json`](results/kimi_fast_v151_turbo_quick.json) |
 | **`kimi-fast` `v1.5.2`** ¹ | — | **`35.01` / `35.76`** | `33.27` | **`36.36`** | `38.00` | **`44.17`** | `483.2 ms` / **`629.4 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v152_quick.json`](results/kimi_fast_v152_quick.json) |
 | **`kimi-fast` `v1.5.2 --turbo`** *(opt-in, lossy)* | — | **`43.58` / `44.29`** | `40.45` | `47.00` | `48.51` | `47.58` | `501.6 ms` / `637.1 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v152_turbo_quick.json`](results/kimi_fast_v152_turbo_quick.json) |
+| **`kimi-fast` `v1.6.0`** | — | **`35.16` / `35.98`** | **`33.89`** | **`36.41`** | `38.45` | `44.02` | **`486.5 ms`** / `635.8 ms` | **`30/30`** (`2/2` sent.) | [`kimi_fast_v160_quick.json`](results/kimi_fast_v160_quick.json) |
+| **`kimi-fast` `v1.6.0 --turbo`** *(opt-in, lossy)* | — | **`45.70` / `45.52`** | **`43.39`** | `46.82` | `46.30` | **`52.19`** | `498.7 ms` / **`633.4 ms`** | **`30/30`** (`2/2` sent.) | [`kimi_fast_v160_turbo_quick.json`](results/kimi_fast_v160_turbo_quick.json) |
 
 ¹ The archived `v1.5.2` default-mode file is a second boot of the same binaries. Its outputs equal those of the release
 boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that run's JSON was not kept.
+
+---
+
+## v1.6.0 (2026-12-11)
+
+`v1.6.0` adds image input, turns on three prefix-cache serving features by default, sizes wide-copy verify steps
+per sequence, reads long prompts faster, extends the local MLA mirror to `32,768` tokens with less memory reserved at
+boot, and makes `--turbo` prune draft-row experts adaptively. In the lossless default mode, RealMark lane 1 rises from
+`948.2` to `979.1` points (`+3.3%`) with `3.9%` less wall time, cold prefill is `2.0–4.2%` faster between `14K` and
+`58K` prompt tokens, the one-stream step at `32K` context drops from `85.2` to `81.8 ms`, and one-stream
+`speedbench quick` is unchanged (`35.16 tok/s`, `v1.5.2`: `35.14`). With `--turbo`, `quick` gains `4.9%`
+(`45.70 tok/s`) and RealMark lane 1 rises from `972.9` to `991.5` points at `42.1 tok/s` in `461.3 s` on `23f770d`.
+
+All `v1.6.0` numbers were measured on `2026-12-11` on the same 6× DGX Spark cluster as `v1.5.2`, with
+`Kimi-K3.1-Pro` `exlr8-k1p5`, the k1p5-tuned drafter and the same harness. Each build was one `libkimi_fast.so` from a
+plain `make`. Three builds were measured:
+
+- **`23f770d`, the release build.** Its confirmation pass gives every number not marked otherwise: `speedbench quick`
+  in both modes with the quality guard, the same-boot repeat, the follow-up workload, RealMark lane 1 in both modes,
+  `speedbench load`, the copy task, cold prefill at `32K`, the burst test, the image probes and free memory after boot.
+  It also ran needle retrieval in `--turbo`.
+- **`af23458`**, the same build without adaptive wide-copy bets. Its measurements appear for comparison.
+  The wide-copy change is host-side: all `548` kernels of `23f770d` are identical to those of `af23458`.
+- **`b3254c3`**, the release candidate (before the lazy image-tower buffers and the decoded-image cap), which ran the
+  full suite: its numbers are used, and marked, for one-stream step times, cold prefill at `14K–58K` tokens and at
+  `32K` in `--turbo`, and `--turbo` load.
+
+The `v1.5.2` column comes from the `v1.5.2` release runs of the same morning, and from a second `v1.5.2` boot the same
+afternoon where marked. Raw JSON: `results/kimi_fast_v160_*.json` (`quick`, `turbo_quick`, `load` and `longctx` from
+`23f770d`; `turbo_longctx` and `turbo_load` from `b3254c3`); full tables and method:
+[docs/benchmarks.md](docs/benchmarks.md#v160-results).
+
+### Changes
+
+**Image input**
+
+- **Images in chat requests.** `/v1/chat/completions` accepts `image_url` content parts in user messages, as base64
+  PNG or JPEG data URLs. The model's own vision encoder (the "tower": `27` layers, `447` million BF16 parameters from
+  the upstream `moonshotai/Kimi-K3.1-Pro` checkpoint) turns each image into rows of the text model's embedding width.
+  These rows replace the image's placeholder tokens in the prompt, and prefill then runs as for text. The tower
+  kernels and the primitive that injects the rows into the embeddings are by Neon.
+- **`vision.kimi`.** The tower weights are a separate file, built once with `scripts/fetch_and_pack_vision.py`. It
+  downloads only the two upstream files that hold the tower (`853 MiB`) at a pinned revision and writes a `pack_v6`
+  file with checksums. It goes next to the rank-0 pack. Without it, the engine is text-only, as before.
+- **Prefix cache with images.** A cached page that contains image rows is keyed by the image's content hash and the
+  checksum of `vision.kimi`, so a follow-up turn about the same image reuses the cache, and the same text with another
+  image does not.
+- **Concurrency.** Text requests batch with image requests. One image request at a time owns the tower until its last
+  image row is prefilled; others wait for it.
+
+**Serving**
+
+- **Three prefix-cache features on by default.** They were opt-in in `v1.5.2`, where a code review had found defects
+  under KV memory pressure. Five further review rounds fixed them:
+  - Partial-tip cache (`KIMI_PARTIAL_TIP_CACHE`): the partly filled last `256`-token page of a finished turn, and its
+    KDA state, stay cached, so the next turn's prefix hit can end inside that page.
+  - Replicated head-page reclaim (`KIMI_REPL_HEAD_DEMOTE`): the first `2,048` tokens of a short sequence live on KV
+    pages copied to every rank ([internals.md](docs/internals.md#replicated-head-pages)). When a sequence that grew
+    past that is released, its cached head pages move to sharded pages, so they no longer fill the replicated pool.
+  - Cold-prefix coalescing (`KIMI_COALESCE_COLD_PREFIX`): requests that share a prefix nobody has cached yet wait for
+    the first one to prefill it, then hit the cache instead of computing it again. The `v1.5.2` stall (a waiting
+    request held for the first request's whole decode) is fixed.
+
+**Prefill**
+
+- **DSA thresholds (`KIMI_PREFILL_DSA_THRESH`).** The model's `24` sparse-attention (DSA) layers pick the `2,048`
+  most relevant earlier tokens for every prompt token. In sharded prefill the selection now runs in two stages (a
+  certified threshold first, then one filtered pass) from `8,192` tokens of context instead of `16,384`, and it skips
+  pages by their score bounds only above `32,768` keys instead of `8,192`. Each path is exact, so the selected tokens
+  are the same. The diagnosis of the old thresholds is Neon's.
+
+**Decode**
+
+- **Adaptive wide-copy bets (`KIMI_WIDE_COPY_ADAPTIVE`).** When the output copies earlier text, the engine places a
+  wide-copy bet: one verify step of up to `64` rows that checks a long stretch of the copy at once. `v1.5.2` always bet
+  the full legal width, but above about `20K` tokens of context such bets rarely keep more than about `31` tokens, so
+  most rows were wasted work. The engine now chooses per sequence whether to bet and how wide (`24`, `32`, `40`, `48`
+  or `64` rows), to maximise the expected accepted tokens per millisecond, from the sequence's recent kept lengths and
+  a step-cost table by row count and context band. A copy that is fully accepted keeps the exact legal width, and
+  after eight narrow steps a full-width bet is tried again. The policy is host-side and lossless: committed tokens are
+  unchanged. `-DKIMI_WIDE_COPY_FIXED_CAP=32` or `64` fixes the cap. The policy was found by replaying recorded step
+  logs.
+- **Compact two-tier MLA mirror (`KIMI_MLA_MIRROR_COMPACT`, by Neon).** The mirror is each rank's local copy of one
+  sequence's committed MLA rows, which saves the one-stream pass a network gather
+  ([docs/running.md](docs/running.md#8-memory-rules-on-gb10)).
+  It now covers `2,304` to `32,768` tokens instead of `2,304` to `16,384`. Tier 0 (up to `16,384` tokens) shares
+  `162 MiB` with the remote-KV row cache and reserves `270 MiB` per rank at boot, instead of `432 MiB`. Tier 1 (up to
+  `32,768` tokens) borrows prefill storage or allocates `864 MiB` on demand after a vote of all ranks; if that vote
+  fails, decode reads through the row cache as before. One-stream step at `32K` context: `85.2 → 81.8 ms`; equal at
+  `64K` and `128K`.
+
+**`--turbo`**
+
+- **Adaptive expert pruning on draft rows (`KIMI_TURBO_DECODE_DYNK`).** In a one-stream verify step, each draft row
+  (a guessed token the full model checks) now keeps only the experts that hold a set share of its router weight after
+  the existing Foveated-EDV cut. The share adapts per sequence: it starts at `75%`, moves between `85%` and `60%` with
+  the number of draft tokens the sequence recently got accepted (fewer experts when more are accepted), and rows deeper
+  in the tree keep one level less. Row `0` (the committed token) stays exact. Build with
+  `-DKIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=0..5` for a fixed share (`85` to `60%`). The idea of pruning experts on draft
+  rows is Neon's. The study below shows why the adaptive share was chosen.
+- **Special-token guard (`KIMI_TURBO_EDV_SPECIAL_GUARD`).** Rows that read a tokenizer control token (for example the
+  end-of-thinking marker) and their direct children keep all `16` experts, with EDV and with expert pruning. Without
+  the guard, the `80%` setting gave one empty answer after the end-of-thinking token in the `30`-question quality check
+  ([docs/quality.md](docs/quality.md#5---turbo-quality)).
+
+**Front (`kimi-serve`)**
+
+- Image decoding: PNG through libpng, JPEG through a vendored `stb_image` with EXIF orientation. Decoded images in
+  flight are capped at `512 MiB`; beyond that a request gets `429`.
+- `/v1/models` reports `vision`, `vision_preferred_rank` and `vision_tower_rank`.
+- `/metrics` exports `kimi_fast:dynk_sequence_steps_total{pct="..."}` under `--turbo` (committed sequence-steps per
+  pruning level) and `kimi_fast:wide_copy_bets_total{rows="..."}` / `kimi_fast:wide_copy_kept_tokens_total{rows="..."}`
+  (wide-copy bets and the tokens they kept, by bet size).
+- `kimi-serve` passes the request's stop token IDs to the engine, so a wide-copy step commits nothing past a stop.
+- An end-of-thinking marker that arrives late in a response with thinking disabled is now removed from `content`
+  (streaming) or moved to `reasoning_content` (non-streaming). This parser defect was in every earlier release.
+
+### Measured
+
+Release build `23f770d` unless the row names another build.
+
+| | `v1.5.2` | **`v1.6.0`** | Diff |
+|---|---:|---:|---:|
+| `speedbench quick` median / geomean, default | `35.14` / `35.82 tok/s` | **`35.16` / `35.98 tok/s`** | `+0.1%` / `+0.4%` |
+| `speedbench quick` first token, median, default | `490.4 ms` | **`486.5 ms`** | `-0.8%` |
+| `speedbench quick` median / geomean, `--turbo` | `43.58` / `44.29 tok/s` | **`45.70` / `45.52 tok/s`** | `+4.9%` / `+2.8%` |
+| `speedbench quick` first token, median, `--turbo` | `501.6 ms` | **`498.7 ms`** | `-0.6%` |
+| RealMark lane 1 (`16` agentic tasks, about `105K` context): score / decode / wall time | `948.2` / `34.3 tok/s` / `487.3 s` | **`979.1` / `36.3 tok/s` / `468.5 s`** | `+3.3%` / `+5.8%` / `-3.9%` |
+| RealMark lane 1, `--turbo`, score / decode / wall time | `972.9` / `41.1 tok/s` / `472.2 s` | **`991.5` / `42.1 tok/s` / `461.3 s`** | `+1.9%` / `+2.4%` / `-2.3%` |
+| RealMark lane 1 tasks done, default / `--turbo` | `16/16` / `16/16` | **`16/16` / `16/16`** | |
+| One-stream step at `2.3K` / `6.5K` / `16K` context (`b3254c3`) | `78.2` / `80.1` / `83.7 ms` | **`78.7` / `80.4` / `83.7 ms`** | `+0.5` / `+0.3` / `0.0 ms` |
+| One-stream step at `32K` context (`b3254c3`) | `85.2 ms` | **`81.8 ms`** | `-3.4 ms` |
+| One-stream step at `64K` / `128K` context (`b3254c3`) | `86.3` / `86.8 ms` | **`86.6` / `87.1 ms`** | `+0.3` / `+0.3 ms` |
+| Cold prefill at `32K` (`36,024` prompt tokens), default | `917.2 tok/s` | **`936.7 tok/s`** | `+2.1%` |
+| Cold prefill at `13.8K` / `18K` / `53.9K` / `57.9K` (`b3254c3`) ¹ | `898.5 / 897.0 / 901.0 / 899.0 tok/s` | **`927.1 / 934.6 / 920.1 / 916.7 tok/s`** | `+3.2 / +4.2 / +2.1 / +2.0%` |
+| Cold prefill at `32K`, `--turbo` (`b3254c3`) | `936.2 / 937.0 tok/s` | **`954.2 tok/s`** | `+1.9%` |
+| `speedbench load`, total tok/s at `1 / 2 / 4 / 8 / 16` streams | `32.7 / 38.7 / 53.4 / 68.4 / 72.6` | **`32.5 / 38.8 / 52.9 / 67.5 / 74.1`** | `-0.4 / +0.3 / -1.0 / -1.4 / +2.0%` |
+| `speedbench load`, median first token at `1 / 2 / 4 / 8 / 16` streams | `0.48 / 1.18 / 1.32 / 2.34 / 3.77 s` | **`0.48 / 1.24 / 1.20 / 2.36 / 3.40 s`** | `+0 / +5 / -9 / +1 / -10%` |
+| `speedbench load`, total tok/s at `16` streams, `--turbo` (`b3254c3`) | `83.0` | **`88.3`** | `+6.4%` |
+| Copy task (verbatim copy), `1` / `2` / `4` streams, two runs each | `105.2, 105.8` / `85.7, 83.2` / `80.5, 76.5 tok/s` | **`103.2, 108.2` / `85.7, 85.9` / `79.9, 80.4 tok/s`** | unchanged |
+| Quality guard (`30` questions), default / `--turbo` | `30/30` / `30/30` | **`30/30` / `30/30`** | |
+| Same-boot repeat of `speedbench quick` (`T=0`), identical outputs | `30/30` | **`30/30`** | |
+| `speedbench quick` outputs identical to the same build without wide-copy bets | | **`30/30`** | |
+| Follow-up workload (`28` multi-turn requests on cached prefixes), completed | `28/28` | **`28/28`** | |
+| Long stream with bursts of short requests | PASS | **PASS** | |
+| Needle retrieval, `--turbo` (`5` needles at `31.9K` / `126.9K` context, `23f770d`) | none | **`5/5` / `5/5`** | |
+| Free memory after boot (`MemAvailable`), rank 0 (holds the image tower) | `5.8–6.6 GiB` | **`5,030 MiB`** | |
+| Free memory after boot, ranks 1–5 | | **up to `7,061 MiB`** | |
+| Steady-state probe | | none | |
+
+¹ Cold prefill at these lengths was measured on `b3254c3` and on a build equivalent to `v1.5.2` with the same harness.
+
+- **Default `quick`.** The release build gave `35.16 tok/s` with the quality guard and `35.29` / `35.44` in two more
+  runs (median step `77.8 ms`); `af23458` gave `35.43`, `b3254c3` `34.90–35.05`, and the two `v1.5.2` boots `35.14` and
+  `35.38`. Tokens per step are the same as in `v1.5.2` (`2.72`): one-stream speed is unchanged within the spread
+  between boots.
+- **RealMark, default mode.** The gain comes from the adaptive wide-copy bets: `af23458`, the same build without them,
+  scored `952.9` points, `34.2 tok/s`, `484.4 s`. A paired run on the feature branch before integration gave `943.3` /
+  `33.8 tok/s` / `490.5 s` without and `990.1` / `35.8 tok/s` / `462.1 s` with them. RealMark lane 1 is one run per
+  build.
+- **Step times** are the mean of three `256`-token completions at `T=0` after a prompt of that length (two at `128K`),
+  measured on `b3254c3` only. The second `v1.5.2` boot of the same afternoon gave `77.9 / 80.2 / 83.5 / 85.1 / 87.8 ms`
+  at `2.3K / 6.5K / 16K / 32K / 64K`, so the differences of `0.3–0.5 ms` outside `32K` are within boot-to-boot spread.
+- **Load.** `speedbench load` ran once per build; its total moves by a few percent between runs of one build
+  ([docs/benchmarks.md](docs/benchmarks.md#method-notes-v151)). The median first token at `16` streams moved between
+  passes (`3.40 s` on the release build, `6.11 s` on `b3254c3`, `3.77 s` on `v1.5.2`). In every version the
+  per-request first-token times at `16` streams fall into two clusters, about `3.3 s` and `8.8 s`. When fewer requests
+  complete in the `60 s` window (`26` on `b3254c3`, `28` on the release build), the median lands between the
+  clusters. This is a property of the metric on this workload, not a change in the engine.
+- **`--turbo`.** Single `quick` runs in `--turbo` vary by about `±3%`; the three `v1.6.0` builds gave `45.70`
+  (`23f770d`), `45.56` (`af23458`) and `44.73 tok/s` (`b3254c3`). RealMark lane 1 scores for this configuration span
+  `985.3–992.1` points across three runs, one per build. The gain comes from adaptive expert pruning (study below).
+  `--turbo` load at the other stream counts is in `results/kimi_fast_v160_turbo_load.json`.
+- `v1.6.0` default-mode outputs were not compared token by token with `v1.5.2`.
+
+**Expert pruning in `--turbo` (RealMark lane 1, special-token guard on).** Each row is one run unless noted.
+
+| Draft-row share kept | RealMark points | Wall time | Quality check (`30`) |
+|---|---:|---:|---:|
+| Off (`v1.5.2`) | `972.9` | `472.2 s` | `30/30` |
+| Fixed `80%` | `971.4` | `473.1 s` | `30/30` (`29/30` without the guard) |
+| Fixed `75%` (two runs) | `979.6` / `978.7` | `468.2` / `468.8 s` | `30/30` |
+| Fixed `70%` | `981.7` | `467.0 s` | `30/30` |
+| Fixed `60%` | `982.0` | `466.8 s` | `30/30` |
+| **Adaptive (default)** | **`993.5`** (`b3254c3`: `992.1`, `af23458`: `985.3`) | **`460.2 s`** (`460.9`, `464.9 s`) | **`30/30`** |
+
+A fixed share gains at most `9` points over no pruning, at any level from `75%` to `60%`. The adaptive share keeps
+more experts while the drafter is accepted less often and fewer while it is accepted often, and it gains `12–21`
+points over three runs.
+
+### Image input
+
+**What works.** Measured on the cluster with synthetic images whose answers are known: `8` of `8` probes correct. They
+covered reading `72` random characters (exact), text on a transparent background, colours, word positions in a
+landscape and in a portrait image, a `3x3` digit grid, two images in one request, and a text-only control. A
+three-turn conversation about one image was correct on every turn (the digits, the sum of a row, the largest digit).
+The third turn took `1,024` of its `1,070` prompt tokens from the prefix cache and answered in `1.2 s` instead of
+`2.8 s` uncached, with the same answer on repeat. The same text with a different image did not hit the cache. A JPEG
+with an EXIF orientation tag was read the right way up. Four image requests sent at once finished in `8.9 s` in total
+(`11.2 s` before image requests stopped holding the whole engine). A small image is answered in `1.3–1.7 s`; a
+`1920x1080` image (`2,729` prompt tokens) in `5.4–5.6 s`. These probes ran on `b3254c3`. `af23458` repeated them with
+the same results (including four concurrent requests in `8.9 s`), and the release build repeated character reading,
+two images, the three-turn conversation (`1,024` of `1,070` tokens cached) and the JPEG, all correct.
+
+**Limits.** Requests over a limit get HTTP `400`:
+
+- base64 data URLs only (`data:image/png;base64,...` or `data:image/jpeg;base64,...`); no remote URLs;
+- PNG and JPEG only, in user messages;
+- at most `8` images, `16,777,216` source pixels and `4,096` image tokens per request;
+- at most `8 MiB` compressed, `32,768` pixels per side and an aspect ratio of `1,024:1` per image.
+
+`429` means the server's decoded-image memory (`512 MiB`) or its decode queue is full; `503` means the engine could
+not allocate the tower's working buffers. Both can be retried. Video (clips of frames) is implemented in the tower
+but the server does not accept it yet.
+
+**Memory.** `vision.kimi` (`853 MiB`) is loaded on rank 0 only. Its working buffers (about `450 MiB`) are allocated
+on the first image request and freed after `120 s` without one. Rank 0 had `5,030 MiB` free after boot with the
+tower loaded on the release build (`af23458`: `4,786 MiB`; `v1.5.2`: `5.8–6.6 GiB`). `b3254c3`, which allocated the
+buffers at boot, gave `4,120–5,336 MiB` over several boots, depending on system state. If rank 0's
+memory plan cannot fit the tower, boot logs the refusal and the server stays text-only.
+
+**Not tested.** Real-world photographs, answers compared with another implementation of the model, image requests
+under heavy concurrent text load, and image input with `--turbo`. With `vision.kimi` absent
+the text path runs the same device code as a text-only build.
+
+### Fixed
+
+- **Prefix-cache defects of the three serving features** (opt-in in `v1.5.2`): tip parent eviction, a copy fault on
+  replicated tips, an admission block on fenced tips, copy-on-write admission, and the cold-prefix stall above.
+- Present in `v1.5.2` and earlier:
+  - a page could be reused too early after a failed NVMe restore copy;
+  - a restored context length was published before its KV gather had finished;
+  - non-finite page bounds could prune a page in prefill DSA (needs score values around `2^80`);
+  - the admission quote with `--kv-admission-cap` did not follow allocation order;
+  - a wide-copy step could commit KV and KDA state past a stop token inside it; `kimi-serve` now passes the stop token
+    IDs to the engine, and every rank caps the commit at the first stop;
+  - the late end-of-thinking marker in responses with thinking disabled (Front, above).
+- The review of the wide-copy bets found six issues before release, all fixed (the stop-token one above among them).
+
+### Not in this release
+
+Measured with no gain, or still open: collective direct staging, a prefill communication bundle, packed prefill,
+superchunk prefill, shared-expert schedules, a late shared expert, and a BF16 prefill wire in `--turbo`. Cold boot
+time, the steady-state probe and default-mode needle retrieval are not reported for this release.
+
+### Compatibility and upgrade notes
+
+- **Startup agreement.** The digest layout stays `KIMIV819`, but its contents changed: new `switch_flags` bits,
+  decision-policy revision `222` (`0x1c0000de` with the serving-switch bits), the wide-copy policy and a hash of its
+  tables in `sam_bypass`, and exchanged records for the DSA thresholds and, under `--turbo`, the pruning settings. The
+  default build's digest crc is `0x2b7bd2e6` (`bench/test_startup_digest_host`). Builds with image input also open
+  the transport with a new hello (`KIMICMV7`). A `v1.6.0` rank does not start with a `v1.5.2` rank: upgrade all 6
+  ranks and `kimi-serve` together ([docs/v151-switches.md](docs/v151-switches.md)).
+- **NVMe prompt cache.** The default fingerprint now also includes the partial-tip cache, and `--turbo` entries also
+  include the pruning policy and the special-token guard. Both modes start with a cold disk cache after the upgrade and
+  do not read `v1.5.2` entries ([docs/running.md](docs/running.md#7-optional-nvme-prompt-cache)). The wide-copy bets do
+  not change the fingerprints.
+- **Run-time dependencies.** `libkimi_fast.so` now links cuBLAS, and `kimi-serve` built with image input (the
+  default) needs libpng at run time (`libpng-dev` to build). A text-only build needs neither:
+  `make EXTRA_CXXFLAGS=-DKIMI_VISION=0` and `cargo build --release --locked --no-default-features`.
+- **Memory on rank 0.** With `vision.kimi` present, rank 0 holds `853 MiB` of tower weights, up to about `450 MiB` of
+  working buffers while images are served, and up to `512 MiB` of decoded images in `kimi-serve`. Measured free
+  memory after boot on the release build: `5,030 MiB` on rank 0. Keep the per-node watchdog floor in
+  [running.md](docs/running.md#8-memory-rules-on-gb10) in mind. The mirror reserves `162 MiB` less at boot on every
+  rank.
+- **Custom clients of the library.** `--turbo` needs the tokenizer's control-token IDs at init
+  (`kimi_fast_init_edv_special`), and a one-sequence wide step should pass the request's stop token IDs
+  (`kimi_fast_batch_step_wide_stops`). `kimi-serve` does both.
+- **Unchanged:** `pack_v6` rank files, the drafter and the text API.
 
 ---
 

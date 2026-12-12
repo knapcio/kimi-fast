@@ -1,5 +1,6 @@
 // Fixed-size index of earlier continuations in one sequence's committed token history.
 #pragma once
+#include "../include/kimi_wide_copy_switch.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -17,6 +18,16 @@ inline uint32_t copy_row_limit(uint32_t pos, uint32_t context, uint32_t limit, u
     limit = std::min({limit, context - pos, page_tokens - pos % page_tokens, remaining});
     if (pos < dense_window) limit = std::min(limit, dense_window - pos);
     return limit;
+}
+
+// Only matching draft tokens can take verification past a sampled stop. A differing
+// target sample already ends the chain. Count the row that emits the stop (its input is
+// the preceding token), so KV, recurrent state and next input agree with scalar decode.
+inline uint32_t copy_commit_limit(const uint32_t* drafts, uint32_t rows,
+                                  const uint32_t* stops, uint32_t n_stops) {
+    for (uint32_t i = 0; n_stops && i + 1 < rows; ++i)
+        if (std::find(stops, stops + n_stops, drafts[i]) != stops + n_stops) return i + 1;
+    return rows;
 }
 
 // Tokens the live tail shares with the text that precedes a copy source: the length of the common suffix of
@@ -53,6 +64,10 @@ struct CopyBet {
     uint32_t match = 0;     // tokens the tail shares with the source (index: back match, SAM: match length)
     Source   source = none;
     bool     held = false;  // the gate kept this proposal narrow
+#if KIMI_WIDE_COPY_ADAPTIVE
+    uint32_t cap{};
+    double rate{}, narrow{};
+#endif
 };
 
 // Rows to verify for `bet` (0 = an ordinary narrow step). Records the verdict in `bet`.

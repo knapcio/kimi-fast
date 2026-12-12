@@ -1,3 +1,4 @@
+use crate::tokenizer::{IncrementalTokenize, KimiTokenizer};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -22,6 +23,11 @@ const KIMI_BATCH_ERR_PREFIX_WAIT: i32 = -14;
 /// The request's lifetime KV budget cannot be guaranteed (engine run with the KV admission cap); the
 /// request is refused on every rank before any state is created.
 pub const KIMI_BATCH_ERR_KV_CAP: i32 = -15;
+#[cfg(feature = "KIMI_VISION")]
+const KIMI_BATCH_ERR_VISION_WORKSPACE: i32 = -16;
+#[cfg(feature = "KIMI_VISION")]
+pub(crate) const VISION_WORKSPACE_REJECTED: &str =
+    "engine could not allocate the vision workspace; retry later";
 pub const KV_CAP_REJECTED: &str = "insufficient KV capacity for this prompt and output budget";
 /// Error text for a request rejected with `KIMI_BATCH_ERR_HOST_OOM` (HTTP 503).
 pub const HOST_OOM_REJECTED: &str =
@@ -60,17 +66,44 @@ impl PrefixCacheCounters {
     }
 }
 
-/// Rank-0 decode CUDA-graph cache counters, copied from `KimiBatchSeqResult::graph_stats` after every
-/// successful batch step (the engine keeps the cumulative totals).
+/// Rank-0 decode counters published by the worker after successful steps.
 #[derive(Default)]
 pub struct GraphCacheCounters {
     pub c1_captures: AtomicU64,
     pub c1_replays: AtomicU64,
     pub batch_captures: AtomicU64,
     pub batch_replays: AtomicU64,
+    pub wide_copy_active: AtomicBool,
+    pub wide_copy: [AtomicU64; 10],
+    pub dynk_steps: [AtomicU64; 6],
 }
 
 impl GraphCacheCounters {
+    fn record_wide_copy(&self, engine: &HandleGuard) {
+        if let Some(read) = engine.lib.wide_copy_histogram {
+            let mut buckets = [0; 10];
+            // Safety: the worker owns the engine and supplies ten writable counters.
+            if unsafe { read(engine.handle, buckets.as_mut_ptr()) } == 0 {
+                for (counter, value) in self.wide_copy.iter().zip(buckets) {
+                    counter.store(value, Ordering::Relaxed);
+                }
+                self.wide_copy_active.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn record_dynk(&self, engine: &HandleGuard) {
+        if let Some(read) = engine.lib.dynk_histogram {
+            let mut buckets = [0; 6];
+            // Safety: the worker owns the engine and supplies six writable counters.
+            if unsafe { read(engine.handle, buckets.as_mut_ptr()) } == 0 {
+                for (counter, value) in self.dynk_steps.iter().zip(buckets) {
+                    counter.store(value, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     pub fn record(&self, stats: &[u64; 4]) {
         self.c1_captures.store(stats[0], Ordering::Relaxed);
         self.c1_replays.store(stats[1], Ordering::Relaxed);
@@ -301,6 +334,9 @@ impl EngineCaps {
 }
 
 type FnInit = unsafe extern "C" fn(*const KimiFastConfig, *mut *mut KimiFastHandle) -> c_int;
+type FnInitEdv = unsafe extern "C" fn(
+    *const KimiFastConfig, u32, *const u32, u32, *mut *mut KimiFastHandle,
+) -> c_int;
 type FnInitV2 = unsafe extern "C" fn(
     *const KimiFastConfig,
     *const KimiFastInitOptions,
@@ -318,6 +354,7 @@ type FnCommit = unsafe extern "C" fn(*mut KimiFastHandle, u32, *const u32, u32) 
 type FnFollower = unsafe extern "C" fn(*mut KimiFastHandle) -> c_int;
 type FnFree = unsafe extern "C" fn(*mut KimiFastHandle);
 type FnSetTopLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> c_int;
+type FnHistogram = unsafe extern "C" fn(*mut KimiFastHandle, *mut u64) -> c_int;
 type FnSetSampling = unsafe extern "C" fn(*mut KimiFastHandle, f32, u64) -> c_int;
 type FnGetStepLogprobs =
     unsafe extern "C" fn(*mut KimiFastHandle, *mut KimiTokenLogprob, u32, *mut u32) -> c_int;
@@ -335,6 +372,50 @@ type FnSeqAcquire = unsafe extern "C" fn(
     *mut u32,
     *mut u32,
 ) -> i32;
+#[cfg(feature = "KIMI_VISION")]
+#[repr(C)]
+struct VisionImage {
+    patches: *const f32,
+    num_floats: u64,
+    gh: u32,
+    gw: u32,
+}
+
+#[cfg(feature = "KIMI_VISION")]
+type FnSingleImages =
+    unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *const VisionImage, u32) -> i32;
+
+#[cfg(feature = "KIMI_VISION")]
+type FnAcquireImages = unsafe extern "C" fn(
+    *mut KimiFastHandle,
+    *const u32,
+    u32,
+    u64,
+    f32,
+    f32,
+    u32,
+    *mut u32,
+    *mut u32,
+    *const VisionImage,
+    u32,
+) -> i32;
+
+#[cfg(feature = "KIMI_VISION")]
+type FnAcquireImagesHashed = unsafe extern "C" fn(
+    *mut KimiFastHandle,
+    *const u32,
+    u32,
+    u64,
+    f32,
+    f32,
+    u32,
+    *mut u32,
+    *mut u32,
+    *const VisionImage,
+    u32,
+    *const [u64; 2],
+) -> i32;
+
 type FnBatchStep =
     unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *mut KimiBatchSeqResult) -> i32;
 const BATCH_TAIL_TOKENS: usize = 48;
@@ -345,6 +426,9 @@ type FnBatchStepWide = unsafe extern "C" fn(
     u32,
     *mut KimiBatchSeqResult,
     *mut BatchTail,
+) -> i32;
+type FnBatchStepWideStops = unsafe extern "C" fn(
+    *mut KimiFastHandle, *const u32, u32, *mut KimiBatchSeqResult, *mut BatchTail, *const u32, u32,
 ) -> i32;
 type FnSeqRelease = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> i32;
 type FnSeqSetLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32, u32) -> i32;
@@ -359,8 +443,13 @@ struct SingleLogprobsVtable {
 
 #[derive(Clone, Copy)]
 struct BatchVtable {
+    #[cfg(feature = "KIMI_VISION")]
+    acquire_images: Option<FnAcquireImages>,
+    #[cfg(feature = "KIMI_VISION")]
+    acquire_images_hashed: Option<FnAcquireImagesHashed>,
     seq_acquire: FnSeqAcquire,
     batch_step: FnBatchStep,
+    batch_step_wide_stops: Option<FnBatchStepWideStops>,
     batch_step_wide: Option<FnBatchStepWide>,
     seq_release: FnSeqRelease,
     seq_set_logprobs: Option<FnSeqSetLogprobs>,
@@ -402,6 +491,8 @@ impl Drop for DlHandle {
 }
 
 pub struct KimiFastLib {
+    #[cfg(feature = "KIMI_VISION")]
+    single_images: Option<FnSingleImages>,
     _dl: DlHandle,
     init: FnInit,
     resolve_init_v2: InitV2Resolver,
@@ -416,6 +507,8 @@ pub struct KimiFastLib {
     /// sampling control and decodes greedily.
     set_sampling: Option<FnSetSampling>,
     query_caps: Option<FnQueryCaps>,
+    dynk_histogram: Option<FnHistogram>,
+    wide_copy_histogram: Option<FnHistogram>,
     batch: Option<BatchVtable>,
 }
 
@@ -535,6 +628,12 @@ impl KimiFastLib {
                     });
                     let query_caps = opt_sym("kimi_fast_query_caps")
                         .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnQueryCaps>(p) });
+                    let wide_copy_histogram = opt_sym("kimi_fast_wide_copy_histogram").map(|p| unsafe {
+                        std::mem::transmute::<*mut c_void, FnHistogram>(p)
+                    });
+                    let dynk_histogram = opt_sym("kimi_fast_decode_dynk_histogram").map(|p| unsafe {
+                        std::mem::transmute::<*mut c_void, FnHistogram>(p)
+                    });
                     let set_sampling = opt_sym("kimi_fast_set_sampling")
                         .map(|p| unsafe { std::mem::transmute::<*mut c_void, FnSetSampling>(p) });
                     let (seq_set_logprobs, seq_step_logprobs) = match (
@@ -557,12 +656,23 @@ impl KimiFastLib {
                         opt_sym("kimi_fast_seq_release"),
                     ) {
                         (Some(acq), Some(step), Some(rel)) => Some(BatchVtable {
+                            #[cfg(feature = "KIMI_VISION")]
+                            acquire_images_hashed: opt_sym("kimi_fast_seq_acquire_images_hashed").map(|p| unsafe {
+                                std::mem::transmute::<*mut c_void, FnAcquireImagesHashed>(p)
+                            }),
+                            #[cfg(feature = "KIMI_VISION")]
+                            acquire_images: opt_sym("kimi_fast_seq_acquire_images").map(|p| unsafe {
+                                std::mem::transmute::<*mut c_void, FnAcquireImages>(p)
+                            }),
                             seq_acquire: unsafe {
                                 std::mem::transmute::<*mut c_void, FnSeqAcquire>(acq)
                             },
                             batch_step: unsafe {
                                 std::mem::transmute::<*mut c_void, FnBatchStep>(step)
                             },
+                            batch_step_wide_stops: opt_sym("kimi_fast_batch_step_wide_stops").map(|ptr| unsafe {
+                                std::mem::transmute::<*mut c_void, FnBatchStepWideStops>(ptr)
+                            }),
                             batch_step_wide: opt_sym("kimi_fast_batch_step_wide").map(
                                 |ptr| unsafe {
                                     std::mem::transmute::<*mut c_void, FnBatchStepWide>(ptr)
@@ -578,6 +688,10 @@ impl KimiFastLib {
                     };
 
                     return Ok(Self {
+                        #[cfg(feature = "KIMI_VISION")]
+                        single_images: opt_sym("kimi_fast_single_images").map(|p| unsafe {
+                            std::mem::transmute::<*mut c_void, FnSingleImages>(p)
+                        }),
                         _dl: dl,
                         init,
                         resolve_init_v2: dl_resolve_init_v2,
@@ -590,6 +704,8 @@ impl KimiFastLib {
                         single_logprobs,
                         set_sampling,
                         query_caps,
+                        dynk_histogram,
+                        wide_copy_histogram,
                         batch,
                     });
                 }
@@ -613,15 +729,32 @@ impl KimiFastLib {
         Err("kimi-serve requires Unix dlopen".into())
     }
 
+    fn edv_initializer(&self) -> Option<FnInitEdv> {
+        #[cfg(unix)]
+        if !self._dl.0.is_null() {
+            // Safety: the optional symbol has the signature declared in kimi_fast.h.
+            let p = unsafe { dlsym(self._dl.0, c"kimi_fast_init_edv_special".as_ptr()) };
+            return (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, FnInitEdv>(p) });
+        }
+        None
+    }
+
     /// Uses legacy init unless the caller requests versioned options.
     fn init_handle(
         &self,
         cfg: &KimiFastConfig,
         enable_turbo: bool,
         kv_admission_cap: bool,
+        edv: Option<(FnInitEdv, &[u32])>,
     ) -> Result<*mut KimiFastHandle, String> {
         let mut handle: *mut KimiFastHandle = std::ptr::null_mut();
-        let (name, rc) = if enable_turbo || kv_admission_cap {
+        let (name, rc) = if let Some((init, ids)) = edv {
+            let count = u32::try_from(ids.len()).map_err(|_| "too many tokenizer special IDs")?;
+            // Safety: the native initializer copies the borrowed slice during this call.
+            ("kimi_fast_init_edv_special", unsafe {
+                init(cfg, kv_admission_cap.into(), ids.as_ptr(), count, &mut handle)
+            })
+        } else if enable_turbo || kv_admission_cap {
             let init_v2 = (self.resolve_init_v2)(self._dl.0).ok_or_else(|| {
                 let flag = if kv_admission_cap { "--kv-admission-cap" } else { "--turbo" };
                 format!("{flag} requires a libkimi_fast that exports kimi_fast_init_v2")
@@ -749,6 +882,15 @@ struct HandleGuard {
 }
 
 impl HandleGuard {
+    fn commit(&self, path: &[u32], counters: &GraphCacheCounters) -> c_int {
+        // Safety: the worker holds the engine lock and the accepted path lives through the call.
+        let rc = unsafe { (self.lib.commit)(self.handle, 0, path.as_ptr(), path.len() as u32) };
+        if rc == 0 {
+            counters.record_dynk(self);
+        }
+        rc
+    }
+
     fn prefill(&self, chunk: &[u32], pos: u32, remaining: u32, out: &mut u32) -> c_int {
         let n = chunk.len() as u32;
         // Safety: the worker holds the engine lock, and the slice and output live through the call.
@@ -758,6 +900,29 @@ impl HandleGuard {
                 None => (self.lib.prefill_chunk)(self.handle, 0, chunk.as_ptr(), n, pos, out),
             }
         }
+    }
+
+    fn single_logprobs(&mut self, top_logprobs: Option<usize>) -> Result<Option<SingleLogprobsVtable>, String> {
+        Ok(match top_logprobs {
+            Some(_) => {
+                let vt = self.lib.single_logprobs.ok_or_else(|| {
+                    "logprobs symbols unavailable in loaded libkimi_fast.so".to_string()
+                })?;
+                Some(vt)
+            }
+            None => {
+                if self.last_single_top_logprobs != 0
+                    && let Some(vt) = self.lib.single_logprobs
+                {
+                    // Reset only when previously non-zero so disabled requests avoid RDMA control bcast.
+                    // Safety: handle owned by locked mutex.
+                    if unsafe { (vt.set_top_logprobs)(self.handle, 0) } == 0 {
+                        self.last_single_top_logprobs = 0;
+                    }
+                }
+                None
+            }
+        })
     }
 
     /// Puts the single-stream path in greedy mode once, whatever temperature the engine booted
@@ -797,6 +962,8 @@ impl Drop for HandleGuard {
 }
 
 struct PendingBatchReq {
+    #[cfg(feature = "KIMI_VISION")]
+    images: Vec<crate::vision::Image>,
     params: BatchGenParams,
     cancel: Arc<AtomicBool>,
     tx: tokio_mpsc::Sender<BatchEvent>,
@@ -808,8 +975,8 @@ struct PendingBatchReq {
     hold: Option<SubmitHold>,
     /// Set while the request waits for capacity after a rejected admission.
     gate: Option<AdmissionGate>,
-    /// Producer slot, prefill position and release count at the last prefix wait.
-    prefix_wait: Option<(u32, u32, u64)>,
+    /// Producer slot, prefill position (None after its first token), and release count at the last wait.
+    prefix_wait: Option<(u32, Option<u32>, u64)>,
     /// Later requests admitted ahead of this one while it waited for capacity.
     bypassed: u32,
 }
@@ -885,6 +1052,12 @@ struct ActiveBatchSeq {
     undelivered_done: Option<BatchEvent>,
     /// Released after `seq_release` when the sequence leaves the active set.
     _hold: Option<SubmitHold>,
+}
+
+impl ActiveBatchSeq {
+    fn prefix_wait_position(&self) -> Option<u32> {
+        (!self.emitted_any).then_some(self.prefill_pos)
+    }
 }
 
 /// Terminal event (`Done` or `Error`) of a released sequence, retried on later scheduler
@@ -1043,6 +1216,8 @@ impl BatchScheduler {
         cancel: Arc<AtomicBool>,
         priority: bool,
         hold: Option<SubmitHold>,
+        #[cfg(feature = "KIMI_VISION")]
+        images: Vec<crate::vision::Image>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         let (tx, rx) = tokio_mpsc::channel(BATCH_EVENT_CHANNEL_CAPACITY);
         let (lock, cvar) = &*self.inbox;
@@ -1051,6 +1226,8 @@ impl BatchScheduler {
             return Err("batch scheduler shutting down".into());
         }
         let req = PendingBatchReq {
+            #[cfg(feature = "KIMI_VISION")]
+            images,
             params,
             cancel,
             tx,
@@ -1165,7 +1342,7 @@ fn route_step_result(
         return fail_seq(seq, e);
     }
     if !seq.emitted_any {
-        seq.prefill_pos = res.kv_pos;
+        seq.prefill_pos = seq.prefill_pos.max(res.kv_pos);
     }
     let drafted = u64::from(res.drafted_tokens);
     let accepted_draft = u64::from(res.accepted_draft_tokens);
@@ -1288,6 +1465,129 @@ fn fail_seq(seq: &mut ActiveBatchSeq, msg: String) -> bool {
 }
 
 
+#[cfg(feature = "KIMI_VISION")]
+fn image_descriptors(images: &[crate::vision::Image]) -> Vec<VisionImage> {
+    images
+        .iter()
+        .map(|im| VisionImage {
+            patches: im.patches.as_ptr(),
+            num_floats: im.patches.len() as u64,
+            gh: im.gh,
+            gw: im.gw,
+        })
+        .collect()
+}
+
+#[cfg(feature = "KIMI_VISION")]
+struct SingleImageGuard<'a> {
+    handle: *mut KimiFastHandle,
+    set: FnSingleImages,
+    healthy: &'a AtomicBool,
+}
+
+#[cfg(feature = "KIMI_VISION")]
+impl Drop for SingleImageGuard<'_> {
+    fn drop(&mut self) {
+        // The generation mutex still owns the handle, including on early return or cancellation.
+        if unsafe { (self.set)(self.handle, std::ptr::null(), 0, std::ptr::null(), 0) } != 0 {
+            self.healthy.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(feature = "KIMI_VISION")]
+fn install_single_images<'a>(
+    eng: &HandleGuard,
+    healthy: &'a AtomicBool,
+    prompt: &[u32],
+    images: Vec<crate::vision::Image>,
+) -> Result<Option<SingleImageGuard<'a>>, String> {
+    if images.is_empty() {
+        return Ok(None);
+    }
+    let set = eng
+        .lib
+        .single_images
+        .ok_or("single-stream image input unavailable")?;
+    let descriptors = image_descriptors(&images);
+    let n = u32::try_from(prompt.len()).map_err(|_| "image prompt too long")?;
+    let rc = unsafe {
+        set(
+            eng.handle,
+            prompt.as_ptr(),
+            n,
+            descriptors.as_ptr(),
+            descriptors.len() as u32,
+        )
+    };
+    drop(images);
+    if rc == KIMI_BATCH_ERR_VISION_WORKSPACE {
+        return Err(VISION_WORKSPACE_REJECTED.into());
+    }
+    if rc != 0 {
+        if rc <= -2 {
+            healthy.store(false, Ordering::Release);
+        }
+        return Err(format!("image prefill setup failed: {rc}"));
+    }
+    Ok(Some(SingleImageGuard {
+        handle: eng.handle,
+        set,
+        healthy,
+    }))
+}
+
+fn acquire_request(
+    guard: &HandleGuard,
+    vt: BatchVtable,
+    req: &PendingBatchReq,
+    sid: &mut u32,
+    hit: &mut u32,
+) -> i32 {
+    let p = &req.params;
+    let n = p.prompt.len() as u32;
+    let max = p.max_tokens.max(1) as u32;
+    // The scheduler exclusively owns the handle. All borrowed buffers live until acquire returns.
+    unsafe {
+        #[cfg(feature = "KIMI_VISION")]
+        if !req.images.is_empty() {
+            let Some(acquire) = vt.acquire_images else {
+                return -1;
+            };
+            let images = image_descriptors(&req.images);
+            if let Some(acquire_hashed) = vt.acquire_images_hashed {
+                let hashes: Vec<_> = req.images.iter().map(|im| im.hash).collect();
+                return acquire_hashed(guard.handle, p.prompt.as_ptr(), n, p.seed, p.temperature, p.top_p,
+                                      max, sid, hit, images.as_ptr(), images.len() as u32, hashes.as_ptr());
+            }
+            return acquire(
+                guard.handle,
+                p.prompt.as_ptr(),
+                n,
+                p.seed,
+                p.temperature,
+                p.top_p,
+                max,
+                sid,
+                hit,
+                images.as_ptr(),
+                images.len() as u32,
+            );
+        }
+        (vt.seq_acquire)(
+            guard.handle,
+            p.prompt.as_ptr(),
+            n,
+            p.seed,
+            p.temperature,
+            p.top_p,
+            max,
+            sid,
+            hit,
+        )
+    }
+}
+
 fn admit_pending(
     guard: &HandleGuard,
     vtable: BatchVtable,
@@ -1308,7 +1608,7 @@ fn admit_pending(
     while active.len() + zombie_releases.len() < max_concurrency {
         let eligible = pending.iter().enumerate().filter(|(_, req)| {
             req.prefix_wait.is_none_or(|(sid, pos, at_release)| {
-                released != at_release || !active.iter().any(|s| s.seq_id == sid && s.prefill_pos == pos)
+                released != at_release || !active.iter().any(|s| s.seq_id == sid && s.prefix_wait_position() == pos)
             })
         });
         let Some(head_pos) = pick_admission(eligible.clone().map(|(_, r)| r.priority), *consecutive_priority)
@@ -1338,20 +1638,13 @@ fn admit_pending(
 
         let mut seq_id: u32 = 0;
         let mut prefix_hit: u32 = 0;
-        // Safety: handle owned exclusively by worker; prompt buffer lives across the FFI call.
-        let rc = unsafe {
-            (vtable.seq_acquire)(
-                guard.handle,
-                req.params.prompt.as_ptr(),
-                req.params.prompt.len() as u32,
-                req.params.seed,
-                req.params.temperature,
-                req.params.top_p,
-                req.params.max_tokens.max(1) as u32,
-                &mut seq_id,
-                &mut prefix_hit,
-            )
-        };
+        let rc = acquire_request(guard, vtable, &req, &mut seq_id, &mut prefix_hit);
+
+        #[cfg(feature = "KIMI_VISION")]
+        if rc == KIMI_BATCH_ERR_VISION_WORKSPACE {
+            let _ = req.tx.try_send(BatchEvent::Error(VISION_WORKSPACE_REJECTED.into()));
+            continue;
+        }
 
         // A probe that loses capacity to an incumbent waits for progress within its health deadline.
         let rc = if rc == KIMI_BATCH_ERR_KV_CAP && req.priority && !active.is_empty() {
@@ -1363,6 +1656,9 @@ fn admit_pending(
             pending[head].bypassed += 1;
         }
         if rc == 0 {
+            // Native acquire has finished reading the host patches into the projection slab.
+            #[cfg(feature = "KIMI_VISION")]
+            drop(std::mem::take(&mut req.images));
             let prompt_len_u32 = req.params.prompt.len() as u32;
             // Not page aligned in general: with KIMI_PARTIAL_TIP_CACHE a hit ends inside the cached partial page
             // of a finished sequence (full pages + tip length).
@@ -1427,7 +1723,7 @@ fn admit_pending(
         } else if rc == KIMI_BATCH_ERR_PREFIX_WAIT
             && let Some(producer) = active.iter().find(|seq| seq.seq_id == seq_id)
         {
-            req.prefix_wait = Some((seq_id, producer.prefill_pos, released));
+            req.prefix_wait = Some((seq_id, producer.prefix_wait_position(), released));
             req.gate = None;
             pending.insert(idx, req);
         } else if rc == KIMI_BATCH_ERR_KV_CAP {
@@ -1762,7 +2058,12 @@ fn run_batch_worker(
         let mut tails = [[0; BATCH_TAIL_TOKENS]; KIMI_BATCH_MAX_CONCURRENCY];
         // Safety: the worker owns the handle and both output arrays cover every active sequence.
         let rc = unsafe {
-            if let Some(step) = vtable.batch_step_wide {
+            if let Some(step) = vtable.batch_step_wide_stops {
+                // A wide bet is possible only for a single stepped sequence.
+                let stops = if n_active == 1 { active[first_member].stop_ids.as_slice() } else { &[] };
+                step(guard.handle, seq_ids.as_ptr(), n_active as u32, results.as_mut_ptr(),
+                     tails.as_mut_ptr(), stops.as_ptr(), stops.len() as u32)
+            } else if let Some(step) = vtable.batch_step_wide {
                 step(
                     guard.handle,
                     seq_ids.as_ptr(),
@@ -1819,12 +2120,14 @@ fn run_batch_worker(
         rejection.succeeded(released_before, active.len().min(KIMI_BATCH_MAX_CONCURRENCY));
         steps.fetch_add(1, Ordering::Release);
         graph_counters.record(&results[0].graph_stats);
+        graph_counters.record_dynk(&guard);
+        graph_counters.record_wide_copy(&guard);
 
         // 5. Route per-sequence results back to each async HTTP handler and release finished/cancelled seqs.
         let mut finished_indices: Vec<usize> = Vec::new();
         for (res_idx, res) in results.iter().take(n_active).enumerate() {
             let active_idx = first_member + routes[res_idx];
-            let tail: &[u32] = if vtable.batch_step_wide.is_some() {
+            let tail: &[u32] = if vtable.batch_step_wide_stops.is_some() || vtable.batch_step_wide.is_some() {
                 &tails[res_idx]
             } else {
                 &[]
@@ -1878,6 +2181,12 @@ enum EngineMode {
 }
 
 pub struct FastEngine {
+    #[cfg(feature = "KIMI_VISION")]
+    pub vision: Option<bool>,
+    #[cfg(feature = "KIMI_VISION")]
+    pub vision_preferred_rank: Option<u64>,
+    #[cfg(feature = "KIMI_VISION")]
+    pub vision_tower_rank: Option<u64>,
     mode: EngineMode,
     healthy: Arc<AtomicBool>,
     prefix_counters: Arc<PrefixCacheCounters>,
@@ -1910,11 +2219,31 @@ impl FastEngine {
         enable_turbo: bool,
         kv_admission_cap: bool,
     ) -> Result<Self, String> {
+        Self::open_for_serving(lib, p, enable_turbo, kv_admission_cap, IncrementalTokenize::Off)
+            .map(|(engine, _)| engine)
+    }
+
+    /// Guarded turbo engines need every rank's tokenizer before startup agreement.
+    /// Return it for reuse by the HTTP server on rank zero.
+    pub fn open_for_serving(
+        lib: KimiFastLib,
+        p: &InitParams<'_>,
+        enable_turbo: bool,
+        kv_admission_cap: bool,
+        mode: IncrementalTokenize,
+    ) -> Result<(Self, Option<KimiTokenizer>), String> {
+        let init = if enable_turbo { lib.edv_initializer() } else { None };
+        let tokenizer = init
+            .map(|_| KimiTokenizer::open_dir_with_mode(p.pack_path, mode))
+            .transpose()?;
+        let ids = tokenizer.as_ref().map(KimiTokenizer::edv_special_ids);
+        let edv = init.zip(ids.as_deref());
         let force_single = std::env::var("KIMI_SERVE_SINGLE_STREAM")
             .ok()
             .as_deref()
             == Some("1");
-        Self::open_mode(lib, p, enable_turbo, kv_admission_cap, force_single)
+        let engine = Self::open_mode(lib, p, enable_turbo, kv_admission_cap, force_single, edv)?;
+        Ok((engine, tokenizer))
     }
 
     fn open_mode(
@@ -1923,6 +2252,7 @@ impl FastEngine {
         enable_turbo: bool,
         kv_admission_cap: bool,
         force_single: bool,
+        edv: Option<(FnInitEdv, &[u32])>,
     ) -> Result<Self, String> {
         let pack_c =
             CString::new(p.pack_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
@@ -1942,7 +2272,7 @@ impl FastEngine {
             peers: peers_c.as_ptr(),
         };
 
-        let handle = lib.init_handle(&cfg, enable_turbo, kv_admission_cap)?;
+        let handle = lib.init_handle(&cfg, enable_turbo, kv_admission_cap, edv)?;
 
         // Fail-closed capability negotiation via `kimi_fast_query_caps`.
         // Batched mode & stochastic sampling require a valid `abi_version == 1` caps response.
@@ -2007,6 +2337,14 @@ impl FastEngine {
             }
         };
 
+        #[cfg(feature = "KIMI_VISION")]
+        let vision_api = if !force_single && caps.supports_batching {
+            batch_vtable.is_some_and(|vt| vt.acquire_images.is_some())
+        } else {
+            lib.single_images.is_some()
+        };
+        #[cfg(feature = "KIMI_VISION")]
+        let vision = vision_api.then_some(has_valid_caps && raw_caps.reserved[0] == 1 && p.rank == 0);
         let aligned_chunk = {
             let m = (p.max_batch_rows as usize).max(6);
             m - (m % 6)
@@ -2023,6 +2361,10 @@ impl FastEngine {
         let healthy = Arc::new(AtomicBool::new(true));
         let prefix_counters = Arc::new(PrefixCacheCounters::default());
         let graph_counters = Arc::new(GraphCacheCounters::default());
+
+        if p.rank == 0 {
+            graph_counters.record_wide_copy(&guard);
+        }
 
         // Follower ranks (rank > 0) stay in SingleStream mode to call `run_follower`.
         let (mode, caps) = if p.rank == 0 && caps.supports_batching && !force_single {
@@ -2044,6 +2386,13 @@ impl FastEngine {
         };
 
         Ok(Self {
+            #[cfg(feature = "KIMI_VISION")]
+            vision,
+            #[cfg(feature = "KIMI_VISION")]
+            vision_preferred_rank: has_valid_caps.then(|| raw_caps.reserved[1].checked_sub(1)).flatten(),
+            #[cfg(feature = "KIMI_VISION")]
+            // Older vision libraries exclusively load on rank zero and leave reserved[2] zero.
+            vision_tower_rank: vision.filter(|on| *on).map(|_| raw_caps.reserved[2].saturating_sub(1)),
             mode,
             healthy,
             prefix_counters,
@@ -2074,7 +2423,7 @@ impl FastEngine {
         params: BatchGenParams,
         cancel: Arc<AtomicBool>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
-        self.submit_batch_inner(params, cancel, false, None)
+        self.submit_batch_inner(params, cancel, false, None, #[cfg(feature = "KIMI_VISION")] Vec::new())
     }
 
     /// Like `submit_batch`, but admitted ahead of queued regular requests (at most
@@ -2091,7 +2440,15 @@ impl FastEngine {
         cancel: Arc<AtomicBool>,
         hold: SubmitHold,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
-        self.submit_batch_inner(params, cancel, true, Some(hold))
+        self.submit_batch_inner(params, cancel, true, Some(hold), #[cfg(feature = "KIMI_VISION")] Vec::new())
+    }
+
+    pub(crate) fn submit_chat(
+        &self, params: BatchGenParams, cancel: Arc<AtomicBool>,
+        #[cfg(feature = "KIMI_VISION")]
+        images: Vec<crate::vision::Image>,
+    ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
+        self.submit_batch_inner(params, cancel, false, None, #[cfg(feature = "KIMI_VISION")] images)
     }
 
     fn submit_batch_inner(
@@ -2100,12 +2457,14 @@ impl FastEngine {
         cancel: Arc<AtomicBool>,
         priority: bool,
         hold: Option<SubmitHold>,
+        #[cfg(feature = "KIMI_VISION")]
+        images: Vec<crate::vision::Image>,
     ) -> Result<tokio_mpsc::Receiver<BatchEvent>, String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err("engine unhealthy after prior fatal device/RDMA error".into());
         }
         match &self.mode {
-            EngineMode::Batched(sched) => sched.submit(params, cancel, priority, hold),
+            EngineMode::Batched(sched) => sched.submit(params, cancel, priority, hold, #[cfg(feature = "KIMI_VISION")] images),
             EngineMode::SingleStream(_) => {
                 Err("batched API unavailable on single-stream libkimi_fast.so".into())
             }
@@ -2238,6 +2597,29 @@ impl FastEngine {
         forced_tokens: Option<&[u32]>,
         is_cancelled: C,
         on_spec_step: impl Fn(u64, u64),
+        on_step: F,
+    ) -> Result<(usize, bool, SpecStats), String>
+    where
+        F: FnMut(&[u32], &[TokenLogprob]) -> bool,
+        C: Fn() -> bool,
+    {
+        self.generate_chat(prompt, #[cfg(feature = "KIMI_VISION")] Vec::new(), #[cfg(feature = "KIMI_VISION")] || {},
+                           max_tokens, stop_ids, top_logprobs, forced_tokens,
+                           is_cancelled, on_spec_step, on_step)
+    }
+
+    pub(crate) fn generate_chat<F, C>(
+        &self,
+        prompt: &[u32],
+        #[cfg(feature = "KIMI_VISION")]
+        images: Vec<crate::vision::Image>,
+        #[cfg(feature = "KIMI_VISION")] on_image_setup: impl FnOnce(),
+        max_tokens: usize,
+        stop_ids: &[u32],
+        top_logprobs: Option<usize>,
+        forced_tokens: Option<&[u32]>,
+        is_cancelled: C,
+        on_spec_step: impl Fn(u64, u64),
         mut on_step: F,
     ) -> Result<(usize, bool, SpecStats), String>
     where
@@ -2266,27 +2648,13 @@ impl FastEngine {
         }
         eng.ensure_greedy_sampling(&self.healthy)?;
 
-        let lp_vt = match top_logprobs {
-            Some(_) => {
-                let vt = eng.lib.single_logprobs.ok_or_else(|| {
-                    "logprobs symbols unavailable in loaded libkimi_fast.so".to_string()
-                })?;
-                Some(vt)
-            }
-            None => {
-                if eng.last_single_top_logprobs != 0
-                    && let Some(vt) = eng.lib.single_logprobs
-                {
-                    // Reset only when previously non-zero so disabled requests avoid RDMA control bcast.
-                    // Safety: handle owned by locked mutex.
-                    if unsafe { (vt.set_top_logprobs)(eng.handle, 0) } == 0 {
-                        eng.last_single_top_logprobs = 0;
-                    }
-                }
-                None
-            }
+        #[cfg(feature = "KIMI_VISION")]
+        let _image_guard = {
+            let guard = install_single_images(&eng, &self.healthy, prompt, images)?;
+            on_image_setup();
+            guard
         };
-
+        let lp_vt = eng.single_logprobs(top_logprobs)?;
         let lp_guard = LogprobResetGuard {
             eng: &mut *eng,
             vt: lp_vt,
@@ -2453,10 +2821,7 @@ impl FastEngine {
             for (i, slot) in path.iter_mut().take(count).enumerate() {
                 *slot = i as u32;
             }
-            // Safety: commits accepted KDA/KV leaf on device.
-            let rc = unsafe {
-                (lp_guard.eng.lib.commit)(lp_guard.eng.handle, 0, path.as_ptr(), count as u32)
-            };
+            let rc = lp_guard.eng.commit(&path[..count], &self.graph_counters);
             if rc != 0 {
                 if rc <= -2 {
                     self.healthy.store(false, Ordering::Release);
@@ -2794,6 +3159,8 @@ mod tests {
 
         fn mock_lib(resolve_init_v2: InitV2Resolver) -> KimiFastLib {
             KimiFastLib {
+                #[cfg(feature = "KIMI_VISION")]
+                single_images: None,
                 _dl: DlHandle(std::ptr::null_mut()),
                 init: legacy_init,
                 resolve_init_v2,
@@ -2806,6 +3173,8 @@ mod tests {
                 single_logprobs: None,
                 set_sampling: None,
                 query_caps: None,
+                dynk_histogram: None,
+                wide_copy_histogram: None,
                 batch: None,
             }
         }
@@ -2918,8 +3287,13 @@ mod tests {
             KimiFastLib {
                 query_caps: Some(batch_caps),
                 batch: Some(BatchVtable {
+                    #[cfg(feature = "KIMI_VISION")]
+                    acquire_images: None,
+                    #[cfg(feature = "KIMI_VISION")]
+                    acquire_images_hashed: None,
                     seq_acquire,
                     batch_step,
+                    batch_step_wide_stops: None,
                     batch_step_wide: None,
                     seq_release,
                     seq_set_logprobs: None,
@@ -2954,6 +3328,8 @@ mod tests {
             let request = |max_tokens| {
                 let (tx, rx) = tokio_mpsc::channel(2);
                 (PendingBatchReq {
+                    #[cfg(feature = "KIMI_VISION")]
+                    images: Vec::new(),
                     params: BatchGenParams {
                         prompt: vec![1], max_tokens, stop_ids: vec![], seed: 0, temperature: 0.0,
                         top_p: 1.0, top_logprobs: None,
@@ -2997,6 +3373,8 @@ mod tests {
             let request = |prompt_len: usize| {
                 let (tx, rx) = tokio_mpsc::channel(2);
                 (PendingBatchReq {
+                    #[cfg(feature = "KIMI_VISION")]
+                    images: Vec::new(),
                     params: BatchGenParams {
                         prompt: vec![1; prompt_len], max_tokens: 1, stop_ids: vec![], seed: 0,
                         temperature: 0.0, top_p: 1.0, top_logprobs: None,
@@ -3111,6 +3489,8 @@ mod tests {
                 let (tx, rx) = tokio_mpsc::channel(1);
                 let cancel = Arc::new(AtomicBool::new(false));
                 inbox.push(PendingBatchReq {
+                    #[cfg(feature = "KIMI_VISION")]
+                    images: Vec::new(),
                     params: BatchGenParams {
                         prompt: vec![1; 1024],
                         max_tokens: 1,
@@ -3156,7 +3536,7 @@ mod tests {
                 spec_len: 4,
                 tree_budget: None,
             };
-            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false, false)
+            let batched = FastEngine::open_mode(batch_capable_lib(), &params(0), false, false, false, None)
                 .expect("batched open");
             assert!(batched.supports_batching());
             assert_eq!(batched.caps.max_concurrency, 8);
@@ -3166,7 +3546,7 @@ mod tests {
             // A forced single-stream engine (and a follower rank) serve greedily, one at a time.
             for (rank, force_single) in [(0, true), (1, false)] {
                 let engine =
-                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, false, force_single)
+                    FastEngine::open_mode(batch_capable_lib(), &params(rank), false, false, force_single, None)
                         .expect("single-stream open");
                 assert!(!engine.supports_batching());
                 assert_eq!(engine.caps.max_concurrency, 1);
@@ -3185,9 +3565,9 @@ mod tests {
                     max_context: 1_048_576,
                     ..params(0)
                 };
-                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, false, true).unwrap();
+                let engine = FastEngine::open_mode(batch_capable_lib(), &p, false, false, true, None).unwrap();
                 assert_eq!(engine.caps.max_context_tokens, want, "world_size={world_size}");
-                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false).unwrap();
+                let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false, None).unwrap();
                 assert_eq!(batched.caps.max_context_tokens, 1_048_576);
             }
         }
@@ -3355,6 +3735,8 @@ mod tests {
             for seed in [11, 12, 13] {
                 let (tx, rx) = tokio_mpsc::channel(2);
                 pending.push_back(PendingBatchReq {
+                    #[cfg(feature = "KIMI_VISION")]
+                    images: Vec::new(),
                     params: BatchGenParams {
                         prompt: vec![if seed == 13 { 2 } else { 1 }; 257], max_tokens: 1, stop_ids: vec![], seed,
                         temperature: 0.0, top_p: 1.0, top_logprobs: None,
@@ -3385,8 +3767,21 @@ mod tests {
             active[0].prefill_pos = 128;
             admit(&mut active, &mut pending);
             assert_eq!(producer.calls, 4);
+            // A deferred ordinary batch from an older engine reports zero. The following
+            // follower slice reports the committed position. Neither advanced this producer.
+            for pos in [0, 128] {
+                let mut deferred = step(&[], 0, 0, 0);
+                deferred.kv_pos = pos;
+                assert!(!route_step_result(&mut active[0], &deferred, &vt, guard.handle, &mut Vec::new(), &[]));
+                admit(&mut active, &mut pending);
+                assert_eq!(producer.calls, 4);
+            }
             producer.published = true;
-            active[0].prefill_pos = 256;
+            // The final prefill step can emit its first token at the last reported position.
+            let mut first = step(&[7], 0, 0, 0);
+            first.kv_pos = active[0].prefill_pos;
+            active[0].max_tokens = 2;
+            assert!(!route_step_result(&mut active[0], &first, &vt, guard.handle, &mut Vec::new(), &[]));
             admit(&mut active, &mut pending);
             assert_eq!((producer.calls, active.len(), pending.len()), (5, 3, 0));
             assert!(matches!(clients[1].try_recv(), Ok(BatchEvent::Admitted { prefix_hit_tokens: 256, .. })));

@@ -16,4 +16,7 @@ Third-party Rust dependencies used by `front/` (`tokio`, `hyper`, `serde`,
 `serde_json`, `tokenizers`, etc.) and system libraries (`libibverbs`, CUDA
 Runtime/Driver) remain governed by their respective licenses.
 
+The JPEG decoder in front/jpeg/vendor/stb_image.h derives from stb_image v2.30,
+Copyright (c) 2017 Sean Barrett, used under the MIT License reproduced in the header.
+
 See CREDITS.md for full upstream, research, and format attributions.

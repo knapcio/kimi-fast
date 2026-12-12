@@ -675,11 +675,6 @@ struct Ticket {
         return epoch;
     }
 
-#if KIMI_MLA_LOCAL_MIRROR
-    // A peer may already be filling while this rank is still preparing its pass.
-    void arm_stop() { launched = true; }
-#endif
-
     void pass_launched() {
         pass_ran = open;
         launched = true;
@@ -723,7 +718,7 @@ using C1PassState = std::conditional_t<kEnabled, Ticket, LaunchFence>;
 #endif
 
 // Ends the ticket's step on every path out of a C=1 decode step (a failure or an exception leaves it invalid) and
-// calls `stop(ctx)` when the step failed after its sharded pass was launched.
+// stops peers on any fatal exit, even if they reached the first vote ahead of this rank.
 template<typename State>
 class TicketStep {
 public:
@@ -735,14 +730,17 @@ public:
     TicketStep(const TicketStep&) = delete;
     TicketStep& operator=(const TicketStep&) = delete;
     ~TicketStep() {
-        if (!done_) end(false);
+        if (!done_) end(false, false);
     }
-    void finish(bool ok) { end(ok); }
+    void finish(bool ok, bool admission = false) { end(ok, admission); }
 
 private:
-    void end(bool ok) {
+    void end(bool ok, bool admission) {
         done_ = true;
-        if (t_.end_step(ok, *gen_) && stop_ != nullptr) stop_(ctx_);
+        const bool failed_after_launch = t_.end_step(ok, *gen_);
+        if ((!ok && !admission) || failed_after_launch) {
+            if (stop_) stop_(ctx_);
+        }
     }
     State&          t_;
     const uint64_t* gen_;

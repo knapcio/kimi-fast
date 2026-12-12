@@ -11,10 +11,12 @@
 //   - BF16 Tensor-Core Router Prefill GEMM (replaces scalar 8-row loop, ~40x faster!)
 //   - Chunk size M <= 4096 amortizing 947 MB/layer 896-expert Trellis k1p5 MoE 4x!
 #pragma once
+#include <algorithm>
 
 #include "prefill_down_owner.h"
 #include "packed_prefill.h"
 #include "../include/kimi_fast.h"
+#include "../include/kimi_vision_inject.h"
 #include "../include/kimi_prefill_dynk.h"
 #include "../include/kimi_kernels.cuh"
 #include "../include/kimi_loader.h"
@@ -33,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 namespace kimi_prefill_v7 {
 
@@ -41,6 +44,16 @@ inline constexpr uint32_t SH_TMP_MLA_CAP = 262144u;
 #if KIMI_PREFILL_SUPERCHUNK
 size_t superchunk_reservation(bool taps);
 #endif
+
+#if KIMI_PREFILL_DSA_THRESH_CHECK
+constexpr size_t threshold_output_words = KIMI_IDX_KEEP + KIMI_KDA_OUT_TP6 * 3 / 4 + KIMI_KDA_OUT_TP6 / 128;
+constexpr unsigned threshold_kv_words = (576u + KIMI_IDX_DIM) / 2u;
+constexpr size_t threshold_check_bytes(size_t rows) {
+    return rows * (threshold_output_words + threshold_kv_words) * sizeof(uint32_t);
+}
+#endif
+
+constexpr unsigned dsa_host_count_words = COMM_V5_MAX_RANKS * (KIMI_PREFILL_DSA_THRESH_CHECK ? 2u : 1u);
 
 struct PrefillV7Config {
 #if KIMI_PREFILL_SUPERCHUNK
@@ -61,6 +74,9 @@ struct PrefillV7Config {
     uint32_t world_size            = 1u;      // Cluster world size (e.g. 6 for TP6; >=2 enables sequence parallelism)
     bool     sharded_kv_bulk_tmp   = false;   // Alloc reusable 1-layer 64K contiguous MLA+DSA temp buffer (88 MiB, sharded_kv only)
 };
+
+// Also used at startup when the ordinary workspace will be allocated lazily.
+kimi_v7::PrefillWorkspaceGeometry plan_prefill_workspace(PrefillV7Config cfg);
 
 struct PrefillV7Profile {
     bool     enabled      = false;
@@ -238,6 +254,18 @@ struct PrefillV7Workspace {
     __nv_bfloat16* idx_k      = nullptr;           // [M_max, 128]
     __nv_bfloat16* idx_w      = nullptr;           // [M_max, 32]
     float*         idx_w_f32  = nullptr;           // [M_max, 32]
+#if KIMI_PREFILL_DSA_THRESH
+    uint8_t dsa_overlap{};  // startup AND: bit 0 side stream, bit 1 second score slab
+    uint8_t overlap_capability(bool streams_ready) const {
+        return streams_ready && ev_pp_a && ev_pp_b && ev_pp_c ? (dsa_topk_scores_alt ? 3u : 1u) : 0u;
+    }
+#endif
+#if KIMI_PREFILL_DSA_THRESH_CHECK
+    uint32_t* threshold_ref = nullptr;
+    unsigned long long threshold_chunks{}, threshold_entries{}, threshold_bad{};
+    void report_threshold_check(const char* where) const;
+    void finish_threshold_chunk(const CommV5DevMem* mem, unsigned long long previous_bad);
+#endif
     uint32_t*      dsa_topk_pos    = nullptr;      // [M_max, 2048]
     float*         dsa_topk_scores = nullptr;      // [dsa_slab_m, 2048]
 #if KIMI_DSA_GLOBAL_THRESHOLD
@@ -301,7 +329,7 @@ struct PrefillV7Workspace {
     uint32_t* d_fb_amax_id   = nullptr;
     uint32_t* d_fb_out_tok      = nullptr;
     uint32_t* h_fb_out_tok      = nullptr;
-    uint32_t* h_act_cnts_pinned = nullptr;  // [COMM_V5_MAX_RANKS] pinned host counts for 2-stage active-key partition
+    uint32_t* h_act_cnts_pinned = nullptr;  // [dsa_host_count_words] rank counts and diagnostic totals
     cudaEvent_t ev_dr_done   = nullptr;
     cudaEvent_t ev_pp_a      = nullptr;  // Ping-pong: H0 GEMM done (st -> st_side)
     cudaEvent_t ev_pp_b      = nullptr;  // Ping-pong: H0 SP comm+norm+AG done (st_side -> st)
@@ -309,6 +337,17 @@ struct PrefillV7Workspace {
     uint32_t* d_sh_pf_sr     = nullptr;  // [max_chunk_m] row indices for sharded KV prefill
     uint32_t* d_sh_pf_pg     = nullptr;  // [max_chunk_m] global page IDs for sharded KV prefill
     uint32_t* d_sh_pf_off    = nullptr;  // [max_chunk_m] in-page offsets for sharded KV prefill
+#if KIMI_VISION
+    int32_t*  d_vision_dst_rows = nullptr;  // [vision_rows_cap()] bank[0] row target per chunk vision embed
+    static uint32_t vision_rows_cap(const PrefillV7Config& c) {
+#if KIMI_PREFILL_SUPERCHUNK
+        return c.capacity();
+#else
+        return c.max_chunk_m;
+#endif
+    }
+    uint32_t  vision_rows_cap() const { return vision_rows_cap(cfg); }
+#endif
 
     // Reusable 1-layer contiguous prefix-KV+DSA temp buffers (allocated ONLY when cfg.sharded_kv_bulk_tmp)
     __nv_bfloat16* sh_tmp_mla           = nullptr;  // [sh_tmp_cap, 576] BF16 (90 MiB @ 80K; 288 MiB @ 256K)
@@ -350,7 +389,19 @@ typedef KimiFastStatus (*ShardedBulkCommitFn)(
     uint32_t sub_m,
     cudaStream_t stream);
 
+#if KIMI_PREFILL_DSA_THRESH
+inline uint32_t prefill_table_limit(const PrefillV7Workspace& ws, uint32_t world, uint32_t start,
+                                    uint32_t rows, kimi_v7::DsaDispatch policy) {
+    return kimi_v7::dsa_table_limit(policy, start, rows, world, std::min(ws.sh_tmp_cap, ws.sh_tmp_dsa_cap),
+                                    ws.su_sc.max_kv_len, ws.dsa_sc.max_pages);
+}
+#endif
+
 struct ShardedBulkKvArgs {
+#if KIMI_PREFILL_DSA_THRESH
+    bool early_two_stage{};  // full page table prepared below the historical split
+    uint32_t min_own_keys{};  // minimum valid keys over the replicated ownership table
+#endif
 #if KIMI_DSA_PERSIST_BOUNDS
     kimi_v7::DsaBoundPool* bounds{};
     uint32_t local_pages{}, last_lp{};
@@ -368,6 +419,12 @@ struct ShardedBulkKvArgs {
     uint32_t               min_own_pages     = 0u;
 #endif
 };
+
+#if KIMI_PREFILL_DSA_THRESH
+KimiFastStatus prepare_bulk_page_table(PrefillV7Workspace& ws, ShardedBulkKvArgs& bulk,
+    const CommV5DevMem& mem, uint32_t world, const uint32_t* pages, uint32_t start, uint32_t rows,
+    kimi_v7::DsaDispatch policy, uint32_t* counts, std::vector<uint32_t>& logical, cudaStream_t stream);
+#endif
 
 typedef KimiFastStatus (*ShardedMlaPrefillFn)(
     void* user,
@@ -442,6 +499,11 @@ struct PrefillV7RunArgs {
 
     // Optional per-stage CUDA-event profiler
     PrefillV7Profile*            prof             = nullptr;
+#if KIMI_VISION
+    // Optional rank-0 vision embeddings to broadcast & overwrite placeholder rows in bank[0] before layer 0.
+    // num_embeds == 0 (default): text-only path, zero extra kernels/collectives (bit-identical to KIMI_VISION=0).
+    kimi::vision::InjectDesc     vision_inject{};
+#endif
 
     // True when dense MXFP8 weights on args.layers were repacked in-place to v7 layout at boot
     bool                         weights_v7_repacked = false;
@@ -488,6 +550,12 @@ struct PrefillV7RunArgs {
     uint32_t*                    out_row_coupled              = nullptr;
 };
 
+#if KIMI_PREFILL_DSA_THRESH
+// Run a single MLA and dense FFN layer on the single-GPU mesh.
+KimiFastStatus replay_dsa_dispatch(PrefillV7Workspace& ws, const PrefillV7RunArgs& args,
+                                   unsigned rows, unsigned start, kimi_v7::DsaDispatch limits, bool legacy, uint8_t* snapshot,
+                                   void (*sim_send_barrier)(cudaStream_t, const char*));
+#endif
 #if KIMI_DSA_GLOBAL_THRESHOLD
 // Run stage one in isolation on a packed key shard with a fresh set of collective slots.
 KimiFastStatus replay_dsa_stage(PrefillV7Workspace& ws, const PrefillV7RunArgs& args,

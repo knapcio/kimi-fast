@@ -207,6 +207,13 @@ public:
         chain_ = 0u;
     }
 
+    size_t reserved_bytes() const {
+        size_t bytes = layers_.capacity() * sizeof(Layer) + staged_.capacity() * sizeof(uint32_t);
+        for (const auto& layer : layers_)
+            for (const auto& h : layer.hist) bytes += h.capacity() * sizeof(uint64_t);
+        return bytes + (cur_.capacity() + merged_.capacity() + tmp_.capacity() + fresh_.capacity()) * sizeof(uint64_t);
+    }
+
     bool active_for(uint32_t sid) const { return have_seq_ && sid_ == sid; }
 
 private:

@@ -13,6 +13,7 @@
 //     (recursive mkdir_p_0700 for nested paths), sliding TTL (default 72h), hard max age
 //     (default 30d), per-Spark disk budget (default 200 GiB), min free space guard
 //     (default 150 GiB via statvfs), and LRU leaf-first eviction.
+#include "../include/kimi_prefix_images.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -115,6 +116,9 @@ int nvme_cache_spill_async(
     const void* kda_data,
     size_t kda_bytes);
 
+// Host RAM retained by the cache index, queue and in-flight payloads.
+uint64_t nvme_cache_reserved_bytes(const NvmeCacheHandle* h);
+
 // Wait until all currently enqueued async writes have completed (for tests / clean shutdown).
 void nvme_cache_flush(NvmeCacheHandle* h);
 
@@ -125,5 +129,10 @@ uint64_t nvme_cache_purge(NvmeCacheHandle* h, uint64_t namespace_hash);
 void nvme_cache_get_stats(NvmeCacheHandle* h, NvmeCacheStats* out_stats);
 
 #ifdef __cplusplus
+// Image-aware variants take absolute page offsets and identical metadata for probe, read and spill.
+NvmeBlockKey nvme_cache_image_chain_key(NvmeBlockKey parent, const uint32_t* tokens,
+    uint64_t env, uint64_t ns, const kimi::prefix::Images* images, uint32_t begin);
+uint32_t nvme_cache_probe_image_prefix(NvmeCacheHandle* h, const uint32_t* tokens, uint32_t len,
+    uint64_t ns, uint32_t* blocks, uint8_t* has_kda, uint32_t capacity, const kimi::prefix::Images* images);
 }
 #endif

@@ -241,9 +241,7 @@ bool KimiEngine::report_dsa_bounds(bool release) {
 }
 #endif
 
-bool KimiEngine::ensure_pf_v7_ws() {
-    pf_v7_ws.replicas = pf_replicas.shared ? &pf_replicas : nullptr;
-    if (pf_v7_ws.initialized) return true;
+kimi_prefill_v7::PrefillV7Config KimiEngine::pf_v7_config() const {
     kimi_prefill_v7::PrefillV7Config pcfg{};
     uint32_t pf_kv_len         = kv_cap;
     if (sharded_kv) {
@@ -262,11 +260,17 @@ bool KimiEngine::ensure_pf_v7_ws() {
     pcfg.sharded_kv_bulk_tmp   = sharded_kv;
 #if KIMI_PREFILL_SUPERCHUNK
     pcfg.superchunk = pf_super_enabled;
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
+#endif
+    return pcfg;
+}
+
+bool KimiEngine::ensure_pf_v7_ws() {
+    pf_v7_ws.replicas = pf_replicas.shared ? &pf_replicas : nullptr;
+    if (pf_v7_ws.initialized) return true;
+#if KIMI_PREFILL_SUPERCHUNK && KIMI_PREFILL_SUPERCHUNK_CHECK
     pf_v7_ws.moe_sc.check_rank = cfg.rank;
 #endif
-#endif
-    return pf_v7_ws.alloc(pcfg);
+    return pf_v7_ws.alloc(pf_v7_config());
 }
 
 #if KIMI_PACKED_PREFILL
@@ -351,6 +355,9 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
     pargs.layers              = layers.data();
     pargs.num_layers          = num_layers;
     pargs.embed_table         = static_cast<const __nv_bfloat16*>(embed_buf.ptr);
+#if KIMI_VISION
+    pargs.vision_inject       = pending_vision_inject;
+#endif
     pargs.w_lm_head           = w_lm_head;
     pargs.s_lm_head           = s_lm_head;
     pargs.final_norm          = final_norm;
@@ -407,6 +414,9 @@ KimiFastStatus KimiEngine::exec_prefill_v7_all(const uint32_t* tokens, uint32_t 
         bool need_head = is_last && need_head_last;
         const bool chunk_in_dspark_win = (pos + m > dspark_win_start);
         pargs.capture_dspark_taps = has_dspark_loaded() && chunk_in_dspark_win;
+#if KIMI_MLA_MIRROR_COMPACT
+        if (batch_arena.mirror == pf_v7_ws.dev_arena) batch_arena.mirror_state.len = 0u;
+#endif
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(
             pf_v7_ws, pargs, tokens + off, m, pos, is_last, need_head,
             (is_last && want_pred_r0) ? &last_pred : nullptr
@@ -1306,6 +1316,11 @@ bool KimiEngine::bind_packed_bulk(uint32_t sid, uint32_t start, uint32_t rows, P
     bulk.rank_own_cnts_dev = ws.d_sh_bulk_rank_cnts;
     bulk.max_own_stride = bulk.max_own_pages = stride;
     bulk.max_local_pages = ctx.max_local_kv_pages;
+#if KIMI_PREFILL_DSA_THRESH
+    const uint32_t tail_lp = (start + rows - 1u) >> SCHED_PAGE_SHIFT;
+    bulk.min_own_keys = kimi_v7::dsa_min_shard_keys(map.counts, world,
+        sched_page_owner(map.pages[tail_lp], tail_lp, world), start + rows);
+#endif
     // The pair checks two-stage dispatch for every MLA layer before entering
     // any forward. The callback's single-sequence batch arena is never used.
     args.sharded_mla_fn = sharded_mla_v7_cb;
@@ -1379,6 +1394,15 @@ struct ShardedPrefillStep {
     uint32_t pf_sr[256] = {}, pf_pg[256] = {}, pf_off[256] = {};
 
 #ifdef KIMI_HAS_PREFILL_V7
+#if KIMI_PREFILL_DSA_THRESH
+    uint32_t stage_limit() const {
+        return kimi_prefill_v7::prefill_table_limit(engine.pf_v7_ws, kv_world, start_pos, M,
+                                                    kimi_v7::prefill_dsa_dispatch);
+    }
+#else
+    static constexpr uint32_t stage_limit() { return SHARDED_PF_2STAGE_MIN_KV; }
+#endif
+
     void prepare_bulk(const uint32_t* pages, int32_t& prep_rc) {
         v_sr.resize(M);
         v_pg.resize(M);
@@ -1393,6 +1417,45 @@ struct ShardedPrefillStep {
             cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_pg,  v_pg.data(),  uint64_t(M) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess ||
             cudaMemcpyAsync(engine.pf_v7_ws.d_sh_pf_off, v_off.data(), uint64_t(M) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess) {
             prep_rc = KIMI_BATCH_ERR_CUDA;
+#if KIMI_PREFILL_DSA_THRESH
+            return;
+        }
+        auto rc = kimi_prefill_v7::prepare_bulk_page_table(engine.pf_v7_ws, bulk_kv, engine.comm_mem,
+            kv_world, pages, start_pos, M, kimi_v7::prefill_dsa_dispatch, h_rank_cnts, h_rank_lps_vec, st);
+        if (rc != KIMI_FAST_OK) {
+            prep_rc = rc == KIMI_FAST_ERR_CUDA ? KIMI_BATCH_ERR_CUDA : KIMI_BATCH_ERR_INVALID_ARG;
+            return;
+        }
+        if (!bulk_kv.rank_own_cnts_dev) return;
+        bulk_kv.layer_view_fn = sharded_bulk_layer_view_cb;
+        bulk_kv.commit_fn = sharded_bulk_commit_cb;
+        bulk_kv.seq_gpages_dev = ba.d_gpages;
+        bulk_kv.max_local_pages = max_local_kv_pages;
+#if KIMI_DSA_PERSIST_BOUNDS
+        if (engine.pf_bounds && end_pos > std::min({stage_limit(), engine.pf_v7_ws.sh_tmp_cap, engine.pf_v7_ws.sh_tmp_dsa_cap})) {
+            auto& pool = *engine.pf_bounds;
+            if (n_lp > pool.pages) { prep_rc = KIMI_BATCH_ERR_INVALID_ARG; return; }
+            // A rejected prepare may return before its table upload has drained.
+            if (cudaEventSynchronize(pool.ids_uploaded) != cudaSuccess) {
+                prep_rc = KIMI_BATCH_ERR_CUDA;
+                return;
+            }
+            sched_v7_prefix_bound_ids(engine.sched, sid, start_pos / 256u, pool.host_nodes, n_lp);
+            if (cudaMemcpyAsync(pool.nodes, pool.host_nodes, n_lp * sizeof(uint64_t),
+                                cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                cudaEventRecord(pool.ids_uploaded, st) != cudaSuccess) {
+                (void)cudaStreamSynchronize(st);
+                prep_rc = KIMI_BATCH_ERR_CUDA;
+                return;
+            }
+            bulk_kv.bounds = &pool;
+            bulk_kv.local_pages = h_rank_cnts[kv_rank];
+            if (bulk_kv.local_pages)
+                bulk_kv.last_lp = h_rank_lps_vec[size_t(kv_rank) * bulk_kv.max_own_stride + bulk_kv.local_pages - 1u];
+        }
+#endif
+        use_bulk_kv = true;
+#else
         } else {
             const uint32_t sh_1stage_cap     = std::min(engine.pf_v7_ws.sh_tmp_cap, engine.pf_v7_ws.sh_tmp_dsa_cap);
             const uint32_t eff_2stage_min_kv = std::min(SHARDED_PF_2STAGE_MIN_KV, sh_1stage_cap);
@@ -1540,6 +1603,7 @@ struct ShardedPrefillStep {
                 }
             }
         }
+#endif
     }
 
 #endif
@@ -1597,7 +1661,7 @@ struct ShardedPrefillStep {
                     kv_world >= 1u && kv_world <= COMM_V5_MAX_RANKS &&
                     engine.comm_mem.prefill_peer_bytes >= 256u * 1408u) {
                     const uint32_t sh_1stage_cap     = std::min(engine.pf_v7_ws.sh_tmp_cap, engine.pf_v7_ws.sh_tmp_dsa_cap);
-                    const uint32_t eff_2stage_min_kv = std::min(SHARDED_PF_2STAGE_MIN_KV, sh_1stage_cap);
+                    const uint32_t eff_2stage_min_kv = std::min(stage_limit(), sh_1stage_cap);
                     const bool use_2stage = end_pos > eff_2stage_min_kv;
                     if (!use_2stage && end_pos <= sh_1stage_cap) {
                         expect_bulk_pf = true;
@@ -1667,6 +1731,12 @@ struct ShardedPrefillStep {
                 if (prep_rc == KIMI_BATCH_OK && sh_use_v7) prepare_bulk(seq_pages, prep_rc);
 #endif
                 if (prep_rc == KIMI_BATCH_OK && !sh_use_v7) {
+#if KIMI_VISION
+                    if (kimi::vision::chunk_needs_injection(engine.pending_vision_inject, start_pos, M)) {
+                        prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
+                    } else
+#endif
+                    {
                     for (uint32_t k = 0u; k < M; k++) {
                         uint32_t pos = start_pos + k;
                         pf_sr[k]  = k;
@@ -1679,7 +1749,24 @@ struct ShardedPrefillStep {
                         cudaMemcpyAsync(pf.sh_pf_off, pf_off, uint64_t(M) * 4ull, cudaMemcpyHostToDevice, st) != cudaSuccess) {
                         prep_rc = KIMI_BATCH_ERR_CUDA;
                     }
+                    }
                 }
+#if KIMI_VISION
+                // Validate vision injection descriptor (including rank-0 d_embeds_r0 != nullptr) BEFORE
+                // sync_ctrl_status so a rank-0-only error fails unanimously without stranding peers.
+                if (prep_rc == KIMI_BATCH_OK && engine.pending_vision_inject.num_embeds > 0u) {
+                    kimi::vision::ChunkInjectLayout vchk_lay{};
+                    kimi::vision::ChunkInjectPlan local_plan{};
+                    auto* scratch = engine.pending_vision_inject.scratch;
+                    auto& vchk_plan = scratch ? *scratch : local_plan;
+                    const bool is_src = !engine.rdma_enabled || (engine.cfg.rank == 0u);
+                    if (!kimi::vision::plan_chunk_injection(tokens, M, start_pos,
+                                                            engine.pending_vision_inject,
+                                                            vchk_lay, is_src, vchk_plan)) {
+                        prep_rc = KIMI_BATCH_ERR_INVALID_ARG;
+                    }
+                }
+#endif
                 }  // !has_page_hole
             }
             } catch (const std::bad_alloc&) {
@@ -1766,6 +1853,9 @@ struct ShardedPrefillStep {
         pargs.layers              = engine.layers.data();
         pargs.num_layers          = engine.num_layers;
         pargs.embed_table         = static_cast<const __nv_bfloat16*>(engine.embed_buf.ptr);
+#if KIMI_VISION
+        pargs.vision_inject       = engine.pending_vision_inject;
+#endif
         pargs.w_lm_head           = engine.w_lm_head;
         pargs.s_lm_head           = engine.s_lm_head;
         pargs.final_norm          = engine.final_norm;
@@ -1806,6 +1896,9 @@ struct ShardedPrefillStep {
         pargs.kda_turbo_fp16        = engine.turbo_kda_fp16();
         set_prefill_kda_ckpts(engine, kda_ckpts, pargs, st, M);
 
+#if KIMI_MLA_MIRROR_COMPACT
+        if (engine.batch_arena.mirror == engine.pf_v7_ws.dev_arena) engine.batch_arena.mirror_state.len = 0u;
+#endif
         const bool do_head = (is_last_chunk && need_head && engine.w_lm_head && engine.final_norm);
         KimiFastStatus rc = kimi_prefill_v7::exec_prefill_chunk_v7(
             engine.pf_v7_ws, pargs, tokens, M, start_pos, is_last_chunk, do_head,

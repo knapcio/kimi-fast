@@ -1,4 +1,5 @@
 use crate::ffi::{GraphCacheCounters, PrefixCacheCounters};
+use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -113,7 +114,7 @@ impl Metrics {
         let c1_rep = g.c1_replays.load(Ordering::Relaxed);
         let b_cap = g.batch_captures.load(Ordering::Relaxed);
         let b_rep = g.batch_replays.load(Ordering::Relaxed);
-        format!(
+        let mut output = format!(
             "# HELP vllm:kv_cache_size_tokens KV cache capacity in tokens.\n\
              # TYPE vllm:kv_cache_size_tokens gauge\n\
              vllm:kv_cache_size_tokens {kv}\n\
@@ -190,7 +191,23 @@ impl Metrics {
              # HELP kimi_fast:graph_replays_total Cached decode CUDA graphs replayed on rank 0, by cache.\n\
              # TYPE kimi_fast:graph_replays_total counter\n\
              kimi_fast:graph_replays_total{{cache=\"c1\"}} {c1_rep}\n\
-             kimi_fast:graph_replays_total{{cache=\"batch\"}} {b_rep}\n"
-        )
+             kimi_fast:graph_replays_total{{cache=\"batch\"}} {b_rep}\n\
+             # HELP kimi_fast:dynk_sequence_steps_total Committed speculative sequence-steps by base retained mass percent.\n\
+             # TYPE kimi_fast:dynk_sequence_steps_total counter\n"
+        );
+        for (pct, counter) in [85, 80, 75, 70, 65, 60].iter().zip(&g.dynk_steps) {
+            let steps = counter.load(Ordering::Relaxed);
+            writeln!(output, "kimi_fast:dynk_sequence_steps_total{{pct=\"{pct}\"}} {steps}").unwrap();
+        }
+        if g.wide_copy_active.load(Ordering::Acquire) {
+            for (name, counts) in [("bets", &g.wide_copy[..5]), ("kept_tokens", &g.wide_copy[5..])] {
+                writeln!(output, "# TYPE kimi_fast:wide_copy_{name}_total counter").unwrap();
+                for (rows, count) in [24, 32, 40, 48, 64].iter().zip(counts) {
+                    let value = count.load(Ordering::Relaxed);
+                    writeln!(output, "kimi_fast:wide_copy_{name}_total{{rows=\"{rows}\"}} {value}").unwrap();
+                }
+            }
+        }
+        output
     }
 }

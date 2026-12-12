@@ -1,0 +1,198 @@
+// Host checks for the same threshold comparisons and expert priorities used by the dispatch.
+#include "kimi_decode_dynk.h"
+#include "decode_dynk_reference.h"
+#include "../src/edv_special.h"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <initializer_list>
+#include <random>
+
+void test_overlap() {
+    using namespace dynk_test;
+    for (uint32_t M : {2u, 3u}) {
+        const auto input = overlap_routes(M);
+        for (uint32_t pct : {75u, 80u, 85u}) {
+            const auto gate = reference(input, M, pct, false);
+            const auto aware = reference(input, M, pct, true);
+            assert(unique_experts(gate.ids, M) == (M == 2u ? 17u : 33u));
+            const uint32_t expected = M == 2u ? 16u : (pct == 75u ? 29u : (pct == 80u ? 30u : 31u));
+            assert(unique_experts(aware.ids, M) == expected);
+            for (uint32_t r = 1u; r < M; ++r) {
+                if (M == 3u && pct == 75u) {
+                    assert(aware.ids[r * K] == input.ids[r * K]);
+                    for (uint32_t k = 1; k < K; ++k)
+                        assert(aware.ids[r * K + k] == (k <= 11u ? input.ids[r * K + k] : DROP));
+                } else assert(aware.ids[r * K] == DROP);
+            }
+        }
+    }
+    const auto input = top_four_routes();
+    for (uint32_t pct : {75u, 80u, 85u}) {
+        assert(unique_experts(reference(input, 2u, pct, false).ids, 2u) == 20u);
+        assert(unique_experts(reference(input, 2u, pct, true).ids, 2u) == 19u);
+    }
+    const auto nine = top_four_routes(9u);
+    const auto gate = reference(nine, 9u, 85u, false);
+    const auto aware = reference(nine, 9u, 85u, true);
+    assert(unique_experts(gate.ids, 9u) == 20u && group_count(gate.ids, 9u) == 20u);
+    assert(aware.ids == gate.ids && aware.g == gate.g);
+}
+
+// Quantized gates exercise ties and post-EDV holes, including zero-total rows.
+void test_mass_and_union() {
+    using namespace dynk_test;
+    std::mt19937 rng(31u);
+    for (uint32_t M = 1u; M <= MAXM; ++M) {
+        for (uint32_t context = 0; context < 32u; ++context) {
+            Routing input;
+            for (uint32_t r = 0; r < M; ++r) {
+                uint32_t offset = rng() % 32u;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const bool live = rng() % 4u != 0u;
+                    input.ids.push_back(live ? (offset + 7u * k) % 37u : DROP);
+                    input.g.push_back(live && context ? float(rng() % 8u) / 64.0f : 0.0f);
+                }
+            }
+            for (uint32_t pct : {1u, 75u, 80u, 85u, 100u}) {
+                const auto gate = reference(input, M, pct, false);
+                const auto aware = reference(input, M, pct, true);
+                assert(std::equal(input.ids.begin(), input.ids.begin() + K, aware.ids.begin()));
+                assert(!std::memcmp(input.g.data(), aware.g.data(), K * sizeof(float)));
+                assert(group_count(aware.ids, M) <= group_count(gate.ids, M));
+                bool available[E]{};
+                for (uint32_t e : gate.ids) if (e < E) available[e] = true;
+                for (uint32_t r = 0; r < M; ++r) {
+                    double total = 0.0, kept = 0.0, renorm = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        const uint32_t i = r * K + k, e = aware.ids[i];
+                        total += input.g[i];
+                        if (e < E) {
+                            assert(e == input.ids[i] && available[e]);
+                            kept += input.g[i];
+                        }
+                        renorm += aware.g[i];
+                    }
+                    assert(kept * 100.0 >= total * pct && std::abs(renorm - total) <= 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+void test_special_rows() {
+    // Noncontiguous children of node 1, an ordinary grandchild, and a marker at the last slot.
+    KimiStepState tree{};
+    const std::vector<uint32_t> ids{7, 42, 900};
+    std::fill_n(tree.tree_parent, KIMI_MAX_DECODE_M, 0);
+    tree.tree_parent[0] = -1;
+    tree.tokens[1] = 900;
+    tree.flags = 3;
+    tree.tree_parent[3] = tree.tree_parent[6] = 1;
+    tree.tree_parent[4] = 3;
+    tree.tokens[15] = 42;
+    auto mask = [&](uint32_t rows) {
+        return kimi::edv_exact_rows(ids, tree.tokens, tree.tree_parent, rows);
+    };
+    assert(mask(16) == 0x804bu && mask(4) == 0xbu);
+    tree.active_rows = 4;
+    assert(kimi::edv_step_flags(ids, tree) == ((0xbu << 16) | tree.flags));
+    tree.tokens[0] = 7;
+    assert(mask(16) == 0xffefu);
+    assert(kimi::edv_exact_rows({}, tree.tokens, tree.tree_parent, 16) == 1u);
+}
+#endif
+
+void test_policy_and_plan() {
+    using namespace kimi::decode_dynk;
+    Policy prose, copy;
+    assert(prose.level == kInitialLevel && percent(kStart) == 75);
+    for (unsigned i = 0; i < kHalfLifeSteps; ++i) copy.commit(4);
+    if constexpr (kFixedLevel < 0) {
+        assert(std::abs(copy.ema - 3 * kScale) < 10);
+        assert(copy.level > prose.level);
+        for (int i = 0; i < 80; ++i) copy.commit(4);
+        assert(copy.level == 5);
+        for (int i = 0; i < 80; ++i) copy.commit(0);
+        assert(copy.level == 0);
+        // Same EMA on opposite sides of the previous decision: both hold in the dead band.
+        for (uint8_t from : {2, 3}) {
+            Policy p;
+            p.level = from;
+            p.ema = kBreaks[2] * (kScale / 100);
+            p.commit(2);
+            assert(p.level == from);
+        }
+    } else assert(copy.level == kFixedLevel && prose.level == kFixedLevel);
+
+    // Noncontiguous siblings, plus a wide copy whose marker guards a child in the next CTA.
+    const int32_t parents[] = {-1, 0, 1, 0};
+    int32_t chain[17];
+    for (int i = 0; i < 17; ++i) chain[i] = i - 1;
+    Segment plan[3];
+    assert(append_segments(plan, 0, 4, prose.level, parents, 0) == 1);
+    assert(append_segments(plan + 1, 4, 17, copy.level, chain, 1ull << 15) == 2);
+    assert(plan[0].level == prose.level && plan[1].level == copy.level);
+    assert(plan[0].exact == 1 && plan[0].deeper == 4 && plan[1].exact == 0x8001);
+    assert(plan[2].start == 20 && plan[2].rows == 1 && plan[2].exact == 1 && plan[2].deeper == 1);
+    assert(row_level(5, true) == 5 && row_level(2, false) == 2);
+    assert(row_level(2, true) == (kFixedLevel < 0 ? 3 : 2));
+
+    auto digest = [](const Segment* segs) {
+        uint64_t h = 14695981039346656037ull;
+        for (unsigned i = 0; i < 3; ++i) h = mix_plan_segment(h, segs[i]);
+        return h;
+    };
+    const auto root_digest = digest(plan);
+    for (unsigned rank = 1; rank < 6; ++rank) {
+        Policy replica;
+        for (unsigned i = 0; i < kHalfLifeSteps; ++i) replica.commit(4);
+        if constexpr (kFixedLevel < 0) {
+            for (int i = 0; i < 80; ++i) replica.commit(4);
+            for (int i = 0; i < 80; ++i) replica.commit(0);
+        }
+        append_segments(plan + 1, 4, 17, replica.level, chain, 1ull << 15);
+        assert(digest(plan) == root_digest);
+    }
+    plan[1].level ^= 1;
+    assert(digest(plan) != root_digest);
+}
+
+int main() {
+    test_policy_and_plan();
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    test_special_rows();
+#endif
+    using namespace kimi::decode_dynk;
+    for (uint32_t pct : {1u, 75u, 80u, 85u, 100u, percent(kInitialLevel)}) {
+        const float total = 100.0f, edge = float(pct);
+        float below = std::nextafter(edge, 0.0f);
+        while (below * 100.0f >= total * pct) below = std::nextafter(below, 0.0f);
+        assert(keep_count(edge, edge, total, pct) == 4u);
+        assert(keep_count(below, edge, total, pct) == 8u);
+        assert(keep_count(below, below, total, pct) == 16u);
+        assert(!enough(0.0f, total, pct));
+    }
+    for (uint32_t rows = 0; rows <= 0xffffu; ++rows) {
+        const uint32_t n = __builtin_popcount(rows);
+        const uint32_t p = priority(rows, n);
+        assert((p == 0u) == (rows == 0u));
+        if (rows & 1u) assert(p > priority(0xfffeu, 15u));
+        if (!(rows & 1u) && rows != 0u) assert(p > priority(rows & (rows - 1u), n - 1u));
+    }
+    const uint32_t root = priority(1u, 1u), shared = priority(6u, 2u), single = priority(2u, 1u);
+    assert(precedes(root, 0.1f, 9u, 1u, shared, 0.9f, 0u, 0u));
+    assert(precedes(shared, 0.1f, 9u, 1u, single, 0.9f, 0u, 0u));
+    assert(precedes(single, 0.9f, 9u, 1u, single, 0.1f, 0u, 0u));
+    assert(precedes(single, 0.1f, 1u, 1u, single, 0.1f, 8u, 0u));
+    assert(precedes(single, 0.1f, 1u, 0u, single, 0.1f, 1u, 1u));
+    assert(!precedes(single, 0.1f, 1u, 1u, single, 0.1f, 1u, 1u));
+    for (uint32_t layer = 0; layer < 93u; ++layer) {
+        assert(!launch_enabled(false, layer));
+        assert(launch_enabled(true, layer) == (kEnabled && layer >= 9u && layer <= 84u));
+    }
+    test_overlap();
+    test_mass_and_union();
+    std::puts("test_decode_dynk_host: passed");
+}

@@ -4,9 +4,8 @@
 //
 // Every rank runs its own scheduler and drafter and must take the same decisions for the same inputs, so the engine
 // compares this value at startup (StartupDigest.sched_policy_version, outside the NVMe fingerprint). The base value is
-// 8 with the wide-copy gate on and 9 with it off (sched_v7.h has the history); every switch adds its own bit above
-// bit 7 (the base uses bits 0 and 3 only), so any two settings give different versions and a build with all of them
-// off keeps 8 / 9. One table for all packages:
+// 18 with the wide-copy gate on and 19 with it off. Bits 26..28 also select the cache-policy revision.
+// Each switch occupies its own bits above the low byte.
 //   bit 8       KIMI_BATCH_SAM_SKELETON_FLOOR  batched copy drafting takes a skeleton (identifier-renaming) match only
 //                                              over the longest skeleton window (spec_boost_v7/seq_sam.hpp)
 //   bit 9       KIMI_BATCH_DRAFT_TRIM          batched steps trim weak fused draft-tree tails before verification
@@ -44,6 +43,9 @@
 
 #include <stdint.h>
 
+// Per-sequence wide-copy bet size (default 1 since v1.6.0: agentic benchmark 990.1 points / 35.8 tok/s against
+// 943.3 / 33.8 with it off, quick outputs identical); defaults in include/kimi_wide_copy_switch.h.
+#include "../include/kimi_wide_copy_switch.h"
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
@@ -84,10 +86,10 @@
 #define KIMI_PACKED_PREFILL 0
 #endif
 #ifndef KIMI_REPL_HEAD_DEMOTE
-#define KIMI_REPL_HEAD_DEMOTE 0  // opt-in (docs/v151-switches.md, bit 26)
+#define KIMI_REPL_HEAD_DEMOTE 1  // docs/v151-switches.md, bit 26
 #endif
 #ifndef KIMI_PARTIAL_TIP_CACHE
-#define KIMI_PARTIAL_TIP_CACHE 0  // opt-in (docs/v151-switches.md, bit 27); default also in sched_v7/prefill_plan.h
+#define KIMI_PARTIAL_TIP_CACHE 1  // docs/v151-switches.md, bit 27; default also in sched_v7/prefill_plan.h
 #endif
 #ifndef KIMI_TREE_D2_SIBLING
 #define KIMI_TREE_D2_SIBLING 0  // default also in dspark_tree/kimi_dspark_tree.h
@@ -148,9 +150,23 @@
      ((KIMI_COALESCE_COLD_PREFIX) ? SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX : 0u) |                                  \
      ((KIMI_PREFILL_NEAR_TAIL_CKPT) ? SCHED_V7_POLICY_BIT_NEAR_TAIL_CKPT : 0u))
 
-// Version of an explicit setting: the base value plus the switch bits (all above bit 7).
-#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) (((wide_copy_gate) ? 8u : 9u) + (bits))
-#define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
+// Cache placement, admission and overlap dispatch use base 118 / 119 when any serving switch is enabled.
+#define SCHED_V7_CACHE_POLICIES (SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE | SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE | SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX)
+// The ordered lifetime quote changes admission decisions only on ranks running with the cap.
+#define SCHED_V7_POLICY_VERSION(wide_copy_gate, bits) \
+    (((wide_copy_gate) ? 18u : 19u) + (((bits) & SCHED_V7_CACHE_POLICIES) ? 100u : 0u) + \
+     (((bits) & SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP) ? 2u : 0u) + (bits))
+// The copy policy adds 104 (adaptive), 108 (fixed 32) or 112 (fixed 64) to the revision: base pairs 122/123, 126/127,
+// 130/131 with the serving switches off, 222/223, 226/227, 230/231 with them (the v1.6.0 default is 222), two more
+// with --kv-admission-cap. The low byte stays below 256.
+#define SCHED_V7_COPY_REVISION (KIMI_WIDE_COPY_ADAPTIVE ? (104u + (KIMI_WIDE_COPY_FIXED_CAP / 8u)) : 0u)
+#define SCHED_V7_BUILD_POLICY_VERSION(gate, bits) (SCHED_V7_POLICY_VERSION(gate, bits) + SCHED_V7_COPY_REVISION)
+#define SCHED_V7_DECISION_POLICY_VERSION SCHED_V7_BUILD_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS)
+#ifdef __cplusplus
+static_assert(((SCHED_V7_BUILD_POLICY_VERSION(0, SCHED_V7_CACHE_POLICIES | SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP)) & 0xFFu) ==
+                  (19u + 100u + 2u + SCHED_V7_COPY_REVISION),
+              "the decision-policy revision carries into a switch bit");
+#endif
 
 #ifdef __cplusplus
 // Every single-bit entry of the table (the wide-copy threshold field, bits 16..23, is checked on its own), for the

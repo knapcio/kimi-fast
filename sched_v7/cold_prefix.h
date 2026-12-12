@@ -2,7 +2,7 @@
 #pragma once
 
 #ifndef KIMI_COALESCE_COLD_PREFIX
-#define KIMI_COALESCE_COLD_PREFIX 0  // opt-in (docs/v151-switches.md, bit 28)
+#define KIMI_COALESCE_COLD_PREFIX 1  // docs/v151-switches.md, bit 28
 #endif
 
 #if KIMI_COALESCE_COLD_PREFIX && defined(__cplusplus)
@@ -26,8 +26,12 @@ inline uint32_t shared_boundary(const uint32_t* follower, uint32_t count,
     return pos;
 }
 
+inline void begin_slice(bool ordinary, uint32_t count, uint32_t& decode_budget, uint32_t& short_cursor) {
+    if (ordinary && count < 2) decode_budget = short_cursor = 0;
+}
+
 // A deeper existing checkpoint (including a restored NVMe tip) independently satisfies this
-// request. Only the matched producer's outstanding boundary or newly published state needs isolation.
+// request. Keep the matched producer's remaining prefill on its original execution path.
 inline bool needs_serial_release(uint32_t shared, uint32_t warm, uint32_t requested,
                                  uint32_t prefill_done, uint32_t initial_hit) {
     return shared && warm <= shared &&

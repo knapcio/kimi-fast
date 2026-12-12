@@ -1,8 +1,8 @@
 // nvme_cache.cpp — Model-Agnostic L2 NVMe Prefix-Tree Block Cache
 #include "kimi_nvme_cache.h"
+#include "../include/kimi_retained_memory.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -12,6 +12,7 @@
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
+#include <memory_resource>
 #include <mutex>
 #include <new>
 #include <string>
@@ -60,12 +61,7 @@ static inline uint64_t now_unix() {
             std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
-static inline uint64_t mix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
+using kimi::prefix::mix64;
 
 struct KeyHash {
     size_t operator()(const NvmeBlockKey& k) const noexcept {
@@ -179,14 +175,15 @@ struct WriteJob {
     NvmeBlockKey         key{};
     uint64_t             namespace_hash = 0ull;
     uint32_t             tokens[KBLK_TOKENS];
-    std::vector<uint8_t> kv_data;
-    std::vector<uint8_t> kda_data;
+    std::pmr::vector<uint8_t> kv_data, kda_data;
+    explicit WriteJob(kimi::RetainedMemory& memory) : kv_data(&memory), kda_data(&memory) {}
 };
 
 }  // namespace
 
 struct NvmeCacheHandle {
-    std::string base_dir;
+    kimi::RetainedMemory memory;
+    std::pmr::string base_dir{&memory};
     uint64_t    env_fingerprint = 0ull;
     uint64_t    max_disk_bytes = DEF_MAX_DISK;
     uint64_t    min_free_bytes = DEF_MIN_FREE;
@@ -196,8 +193,9 @@ struct NvmeCacheHandle {
     uint32_t    max_pending_writes = DEF_MAX_PENDING;
 
     mutable std::mutex mu;
-    std::unordered_map<NvmeBlockKey, BlockMeta, KeyHash, KeyEq> index;
-    std::unordered_map<NvmeBlockKey, std::unordered_set<NvmeBlockKey, KeyHash, KeyEq>, KeyHash, KeyEq> children;
+    std::pmr::unordered_map<NvmeBlockKey, BlockMeta, KeyHash, KeyEq> index{&memory};
+    using ChildSet = std::pmr::unordered_set<NvmeBlockKey, KeyHash, KeyEq>;
+    std::pmr::unordered_map<NvmeBlockKey, ChildSet, KeyHash, KeyEq> children{&memory};
     uint64_t bytes_on_disk = 0ull;
     uint64_t lru_clock = 0ull;
     uint64_t tmp_seq = 0ull;
@@ -216,7 +214,7 @@ struct NvmeCacheHandle {
     std::mutex              q_mu;
     std::condition_variable q_cv;
     std::condition_variable q_idle_cv;
-    std::deque<WriteJob>    queue;
+    std::pmr::deque<WriteJob> queue{&memory};
     bool                    stop_worker = false;
     bool                    worker_busy = false;
     std::thread             worker;
@@ -224,7 +222,7 @@ struct NvmeCacheHandle {
     std::string shard_dir(NvmeBlockKey k) const {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%02x", static_cast<unsigned>(k.lo & 0xFFu));
-        return base_dir + "/" + buf;
+        return std::string(base_dir) + "/" + buf;
     }
 
     std::string block_path(NvmeBlockKey k) const {
@@ -233,7 +231,7 @@ struct NvmeCacheHandle {
                       static_cast<unsigned>(k.lo & 0xFFu),
                       static_cast<unsigned long long>(k.lo),
                       static_cast<unsigned long long>(k.hi));
-        return base_dir + "/" + buf;
+        return std::string(base_dir) + "/" + buf;
     }
 
     bool is_expired(const BlockMeta& m, uint64_t now_s) const {
@@ -350,7 +348,7 @@ struct NvmeCacheHandle {
         for (uint32_t sh = 0u; sh < 256u; sh++) {
             char sub[8];
             std::snprintf(sub, sizeof(sub), "%02x", sh);
-            std::string dir_path = base_dir + "/" + sub;
+            std::string dir_path = std::string(base_dir) + "/" + sub;
             DIR* d = ::opendir(dir_path.c_str());
             if (!d) continue;
             struct dirent* ent = nullptr;
@@ -497,7 +495,7 @@ struct NvmeCacheHandle {
 
     void worker_loop() {
         while (true) {
-            WriteJob job;
+            WriteJob job(memory);
             {
                 std::unique_lock<std::mutex> lk(q_mu);
                 q_cv.wait(lk, [&]() { return stop_worker || !queue.empty(); });
@@ -538,14 +536,15 @@ NvmeBlockKey nvme_cache_chain_key(
     uint64_t env_fingerprint,
     uint64_t namespace_hash)
 {
+    return nvme_cache_image_chain_key(parent_key, tokens_256, env_fingerprint, namespace_hash, nullptr, 0);
+}
+
+NvmeBlockKey nvme_cache_image_chain_key(NvmeBlockKey parent_key, const uint32_t* tokens_256,
+    uint64_t env_fingerprint, uint64_t namespace_hash, const kimi::prefix::Images* images, uint32_t begin) {
     uint64_t h0 = mix64(0x243F6A8885A308D3ull ^ parent_key.lo ^ env_fingerprint);
     uint64_t h1 = mix64(0x13198A2E03707344ull ^ parent_key.hi ^ namespace_hash);
     if (tokens_256) {
-        for (uint32_t i = 0u; i < KBLK_TOKENS; i++) {
-            uint64_t v = uint64_t(tokens_256[i]) + (uint64_t(i) << 32u);
-            h0 = mix64(h0 ^ v);
-            h1 = mix64(h1 ^ (v * 0x9E3779B97F4A7C15ull));
-        }
+        kimi::prefix::mix_page(tokens_256, begin, KBLK_TOKENS, {images, begin, begin + KBLK_TOKENS}, h0, h1);
     }
     // Never return all-zero key (reserved for root sentinel)
     if (h0 == 0ull && h1 == 0ull) h0 = 1ull;
@@ -602,6 +601,13 @@ uint32_t nvme_cache_probe_prefix(
     uint8_t* out_has_kda,
     uint32_t max_out_blocks)
 {
+    return nvme_cache_probe_image_prefix(h, prompt_tokens, prompt_len, namespace_hash, out_total_blocks,
+                                         out_has_kda, max_out_blocks, nullptr);
+}
+
+uint32_t nvme_cache_probe_image_prefix(NvmeCacheHandle* h, const uint32_t* prompt_tokens, uint32_t prompt_len,
+    uint64_t namespace_hash, uint32_t* out_total_blocks, uint8_t* out_has_kda, uint32_t max_out_blocks,
+    const kimi::prefix::Images* images) {
     if (out_total_blocks) *out_total_blocks = 0u;
     if (!h || !prompt_tokens || prompt_len <= KBLK_TOKENS) return 0u;
 
@@ -613,16 +619,18 @@ uint32_t nvme_cache_probe_prefix(
 
     std::lock_guard<std::mutex> lk(h->mu);
     for (uint32_t b = 0u; b < max_blocks; b++) {
-        NvmeBlockKey k = nvme_cache_chain_key(
-            cur_parent, prompt_tokens + size_t(b) * KBLK_TOKENS, h->env_fingerprint, namespace_hash);
+        const uint32_t begin = b * KBLK_TOKENS;
+        NvmeBlockKey k = nvme_cache_image_chain_key(cur_parent, prompt_tokens + begin, h->env_fingerprint,
+                                                    namespace_hash, images, begin);
         auto it = h->index.find(k);
         if (it == h->index.end()) break;
         if (it->second.namespace_hash != namespace_hash || h->is_expired(it->second, now_s)) break;
         matched = b + 1u;
+        const bool resumable = it->second.has_kda && kimi::prefix::valid_boundary(images, begin + KBLK_TOKENS);
         if (out_has_kda && b < max_out_blocks) {
-            out_has_kda[b] = it->second.has_kda ? 1u : 0u;
+            out_has_kda[b] = resumable;
         }
-        if (it->second.has_kda) {
+        if (resumable) {
             deepest_kda_blocks = b + 1u;
         }
         cur_parent = k;
@@ -788,7 +796,7 @@ int nvme_cache_spill_async(
             return 1;  // Already cached
         }
     }
-    WriteJob job;
+    WriteJob job(h->memory);
     job.parent         = parent_key;
     job.key            = key;
     job.namespace_hash = namespace_hash;
@@ -817,6 +825,10 @@ int nvme_cache_spill_async(
     }
     h->q_cv.notify_one();
     return 0;
+}
+
+uint64_t nvme_cache_reserved_bytes(const NvmeCacheHandle* h) {
+    return h ? sizeof(*h) + h->memory.bytes() : 0;
 }
 
 void nvme_cache_flush(NvmeCacheHandle* h) {

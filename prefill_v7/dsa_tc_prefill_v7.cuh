@@ -13,6 +13,7 @@
 
 #include "../include/kimi_fast.h"
 #include "dsa_threshold.h"
+#include "dsa_dispatch.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -122,6 +123,9 @@ struct DsaPruneStats {
 };
 
 struct DsaTcScratch {
+#if KIMI_PREFILL_DSA_THRESH
+    DsaPathCounts* trace{};
+#endif
     uint32_t       max_qblocks = 0u;
     uint32_t       max_pages   = 0u;
     DsaQBlockEnv*  d_qenv      = nullptr;  // [max_qblocks]
@@ -138,7 +142,7 @@ struct DsaTcScratch {
     uint32_t*      d_wave_pos    = nullptr; // [max_qblocks * 64, wave_keys]
     uint32_t       wave_cap_keys = 0u;
 
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
     // Pinned readback of the surviving-page counts (extra, total) and the page list: 4096 logical pages and 64 query
     // blocks cover every two-stage serving slab (the 1M context / 1024-row slab and the global-threshold slabs).
     static constexpr size_t host_count_capacity = 4096 + 2 * 64;
@@ -205,6 +209,9 @@ bool launch_dsa_tc_pruned_topk_v7(
     const uint32_t* page_lps = nullptr
 #if KIMI_DSA_GLOBAL_THRESHOLD
     , DsaSeedPhase phase = DsaSeedPhase::local, uint32_t max_shard_pages = 0
+#endif
+#if KIMI_PREFILL_DSA_THRESH
+    , uint32_t schedule_pages = 0
 #endif
     );
 

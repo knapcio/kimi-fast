@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "short_suffix_mesh.cuh"
+#include "test_edv_special.cuh"
 
 static const char* get_model_dir() {
     const char* d = std::getenv("KIMI_FAST_MODEL");
@@ -44,6 +45,8 @@ static const char* get_dspark_dir() {
     const char* d = std::getenv("KIMI_FAST_DSPARK");
     return (d && d[0]) ? d : "/path/to/models/Kimi-K3.1-Pro-DSpark";
 }
+
+#include "test_wide_copy_policy.cuh"
 
 // Helper: run one sequence to completion in isolation via batch ABI (returns all generated tokens)
 static bool run_single_seq(KimiFastHandle* h, const std::vector<uint32_t>& prompt,
@@ -2516,10 +2519,9 @@ struct PrefixRun {
     uint64_t rows[2]{};
 };
 
-static bool read_prefix_step(KimiFastHandle* h, uint32_t sid, std::vector<KimiTokenLogprob>& tokens) {
-    KimiBatchSeqResult r{};
-    if (kimi_fast_batch_step(h, &sid, 1u, &r) || r.status || r.seq_id != sid ||
-        r.num_tokens > KIMI_BATCH_MAX_STEP_TOKENS) return false;
+static bool read_prefix_result(KimiFastHandle* h, uint32_t sid, const KimiBatchSeqResult& r,
+                               std::vector<KimiTokenLogprob>& tokens) {
+    if (r.status || r.seq_id != sid || r.num_tokens > KIMI_BATCH_MAX_STEP_TOKENS) return false;
     KimiTokenLogprob lp[KIMI_BATCH_MAX_STEP_TOKENS]{};
     uint32_t n = 0;
     if (kimi_fast_seq_step_logprobs(h, sid, lp, KIMI_BATCH_MAX_STEP_TOKENS, &n) || n != r.num_tokens) return false;
@@ -2548,26 +2550,46 @@ static bool run_cold_prefix_engine(uint32_t leader_len, bool overlap, PrefixRun&
         return kimi_fast_seq_acquire(h, prompt.data(), uint32_t(prompt.size()), 42u, 0.0f, 1.0f, samples, &sid, &hit);
     };
 
-    for (unsigned seq = 0; seq < 2; ++seq) {
-        const auto& prompt = seq ? follower : leader;
-        uint32_t sid, hit;
-        const uint32_t expected_hit = seq && (overlap || leader_len == 256u) ? 256u : 0u;
-        if (acquire(prompt, sid, hit) || hit != expected_hit || kimi_fast_seq_set_logprobs(h, sid, 4u)) return false;
-        for (unsigned step = 0; step < samples + 4 && run.tokens[seq].size() < samples; ++step) {
-            if (overlap && seq == 0) {
-                uint32_t producer = SCHED_INVALID_SEQ, unused_hit;
-                if (acquire(follower, producer, unused_hit) != KIMI_BATCH_ERR_PREFIX_WAIT || producer != sid)
-                    return false;
-            }
-            if (!read_prefix_step(h, sid, run.tokens[seq])) return false;
-            // Exercise the full 512-row producer launch, including its first sample.
-            if (seq == 0 && step == 0 && run.tokens[0].empty()) return false;
-        }
-        run.rows[seq] = h->eng->batch_seqs[sid].c1_prefill_rows;
-        if (run.rows[seq] != prompt.size() - expected_hit || run.tokens[seq].size() != samples ||
-            kimi_fast_seq_release(h, sid)) return false;
+    uint32_t sid[2] = {SCHED_INVALID_SEQ, SCHED_INVALID_SEQ};
+    uint32_t hit[2]{};
+    auto start = [&](unsigned i) {
+        const auto& prompt = i ? follower : leader;
+        return !acquire(prompt, sid[i], hit[i]) && hit[i] == (i && (overlap || leader_len == 256u) ? 256u : 0u) &&
+               !kimi_fast_seq_set_logprobs(h, sid[i], 4u);
+    };
+    if (!start(0)) return false;
+    if (overlap) {
+        uint32_t producer, unused_hit;
+        if (acquire(follower, producer, unused_hit) != KIMI_BATCH_ERR_PREFIX_WAIT || producer != sid[0]) return false;
     }
-    return true;
+    bool saw_overlap = false;
+    for (unsigned step = 0; step < 4 * samples + 8; ++step) {
+        uint32_t ids[2], index[2], count = 0;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (sid[i] == SCHED_INVALID_SEQ) continue;
+            index[count] = i;
+            ids[count++] = sid[i];
+        }
+        KimiBatchSeqResult results[2]{};
+        if (!count || kimi_fast_batch_step(h, ids, count, results)) return false;
+        for (unsigned j = 0; j < count; ++j) {
+            const unsigned i = index[j];
+            if (!read_prefix_result(h, ids[j], results[j], run.tokens[i]) || run.tokens[i].size() > samples)
+                return false;
+            if (count == 2 && i == 1 && results[j].num_tokens) saw_overlap = true;
+            if (run.tokens[i].size() == samples) {
+                run.rows[i] = h->eng->batch_seqs[ids[j]].c1_prefill_rows;
+                if (run.rows[i] != (i ? follower : leader).size() - hit[i] ||
+                    !(results[j].flags & KIMI_BATCH_RES_FINISHED) || kimi_fast_seq_release(h, ids[j])) return false;
+                sid[i] = SCHED_INVALID_SEQ;
+            }
+        }
+        if (step == 0 && run.tokens[0].size() != 1) return false;
+        if (run.tokens[0].size() == samples && run.tokens[1].size() == samples) return !overlap || saw_overlap;
+        if (sid[1] == SCHED_INVALID_SEQ && run.tokens[1].empty() &&
+            (overlap || sid[0] == SCHED_INVALID_SEQ) && !start(1)) return false;
+    }
+    return false;
 }
 
 static bool test_cold_prefix_engine() {
@@ -3091,6 +3113,22 @@ static int test_profile_steps() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--dynk-special-guard") == 0) {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD && KIMI_TURBO_DECODE_DYNK
+        return edv_special_test::run(get_model_dir(), true);
+#else
+        std::fputs("Rebuild with the special guard and decode dynamic K enabled\n", stderr);
+        return 77;
+#endif
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--edv-special-guard") == 0) {
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+        return edv_special_test::run(get_model_dir());
+#else
+        std::fputs("Rebuild with -DKIMI_TURBO_EDV_SPECIAL_GUARD=1\n", stderr);
+        return 1;
+#endif
+    }
     if (argc == 2 && std::strcmp(argv[1], "--d2-sibling") == 0) {
 #if KIMI_TREE_D2_SIBLING
         return test_d2_sibling();
@@ -3169,6 +3207,7 @@ int main(int argc, char** argv) {
 #endif
     }
     if (argc == 2 && std::strcmp(argv[1], "--profile") == 0) return test_profile_steps();
+    if (argc == 3 && std::strcmp(argv[1], "--wide-policy") == 0) return wide_policy_test::run(argv[2]);
     if (argc == 2 && std::strcmp(argv[1], "--wide") == 0) return test_wide_verify();
 #if KIMI_DSPARK_CTX_WITH_TIP
     if (argc == 2 && !std::strcmp(argv[1], "--tip-window")) return test_tip_release_reacquire();

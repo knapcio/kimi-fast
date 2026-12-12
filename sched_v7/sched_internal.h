@@ -2,6 +2,7 @@
 #pragma once
 
 #include "sched_v7.h"
+#include "../include/kimi_retained_memory.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -49,6 +50,7 @@ using PrefixLinks = std::vector<uint64_t>;
 #endif
 
 struct PrefixNode {
+    std::shared_ptr<const kimi::prefix::Images> images;
     uint64_t node_id = 0;
     uint64_t parent_id = 0;
     PrefixBlockKey key{};
@@ -57,6 +59,8 @@ struct PrefixNode {
     uint32_t kda_ckpt_slot = SCHED_INVALID_SLOT;
 #if KIMI_PARTIAL_TIP_CACHE
     bool tip_derived = false;  // This execution resumed inside a KV page. RAM-only lineage.
+    uint8_t ready_tip_pins = 0;  // Scratch refreshed before each owner-capacity or eviction scan.
+    bool unfenced_tip_below = false;
 #endif
     uint32_t pin_count = 0;      // Live sequences holding this block or descendants
     uint64_t lru_tick = 0;
@@ -96,6 +100,7 @@ struct KdaReclaimScan {
 
 #if KIMI_PARTIAL_TIP_CACHE
 struct PartialTip {
+    std::shared_ptr<const kimi::prefix::Images> images;
     uint64_t parent = 0;
     uint64_t ready_epoch = 0;
     uint64_t tick = 0;
@@ -107,19 +112,22 @@ struct PartialTip {
 };
 #endif
 
-struct PinVisit {
-    const PrefixNode* node;
-    uint32_t remaining;
+// Mutable view of one radix node during an admission quote, indexed by physical KV page.
+struct QuoteNode {
+    uint32_t children;       // SCHED_INVALID_SLOT once evicted
     uint32_t pins;
+    uint32_t publish_at;     // first logical page allocated after this block can be published
 };
 
 struct PrefixTreeCache {
 #if KIMI_PARTIAL_TIP_CACHE
     PartialTip tips[4]{};
+    bool has_tip_pin_marks = false;
 #endif
     // Admission scratch, sized at initialization for a full radix tree.
-    std::vector<uint8_t> known_pins;
-    std::vector<PinVisit> pin_visits;
+    std::vector<QuoteNode> quote_nodes;
+    std::vector<uint32_t> quote_free;
+    std::vector<std::pair<const PrefixNode*, uint32_t>> quote_paths;
     uint64_t next_node_id = 1;
     uint64_t tick = 0;
     uint64_t last_thinned_node_id = 0;
@@ -173,7 +181,8 @@ struct KvPagePool {
     std::vector<uint8_t>  in_prefix_cache;
     // Owner-bucketed free lists: owner_free[r] stores free global pages p with (p % world_size) == r.
     std::vector<std::vector<uint32_t>> owner_free;
-    std::deque<RetiredKvPage> retired;
+    kimi::RetainedMemory queue_memory;
+    std::pmr::deque<RetiredKvPage> retired{&queue_memory};
 
     std::vector<uint32_t> repl_free;
     uint32_t sharded_pages = 0;
@@ -367,7 +376,8 @@ struct KdaSlabPool {
     std::vector<uint64_t> last_gpu_use_epoch;
     std::vector<uint8_t>  in_prefix_cache;
     std::vector<uint32_t> free_list;
-    std::deque<RetiredKdaSlot> retired;
+    kimi::RetainedMemory queue_memory;
+    std::pmr::deque<RetiredKdaSlot> retired{&queue_memory};
 
     void init(uint32_t n) {
         total_slots = n;
@@ -452,6 +462,7 @@ struct KdaSlabPool {
 // Per-Sequence State (Strict Domain B Ownership)
 // ============================================================================
 struct SequenceState {
+    std::shared_ptr<const kimi::prefix::Images> images;
     uint32_t          seq_id = SCHED_INVALID_SEQ;
     SchedSeqLifecycle state = SCHED_SEQ_FREE;
 
@@ -472,6 +483,11 @@ struct SequenceState {
 
     // Sequence logical -> physical 256-token KV page table
     std::vector<uint32_t> kv_pages;
+    uint32_t pending_decode_page = SCHED_INVALID_SLOT;  // reserved for a possible winning row on the next page
+    void discard_decode_page(KvPagePool& pool) {
+        if (pending_decode_page != SCHED_INVALID_SLOT) pool.release_immediate(pending_decode_page);
+        pending_decode_page = SCHED_INVALID_SLOT;
+    }
     bool all_pages_replicated = true;
     void append_page(uint32_t page) {
         kv_pages.push_back(page);
@@ -520,30 +536,35 @@ struct HeadDemand {
         for (uint32_t i = 0; i < kHeadPages; ++i) strict[i] += rhs.strict[i];
         return *this;
     }
+    uint32_t strict_for_owner(uint32_t r, uint32_t world) const {
+        uint32_t need = 0;
+        for (uint32_t lp = r; lp < kHeadPages; lp += world) need += strict[lp];
+        return need;
+    }
     uint32_t deficient_owner(const KvPagePool& pool) const {
         for (uint32_t r = 0; r < std::min(pool.world_size, kHeadPages); ++r) {
-            uint32_t need = strict[r];
-            for (uint32_t lp = r + pool.world_size; lp < kHeadPages; lp += pool.world_size) need += strict[lp];
-            if (need > pool.free_count_for_owner(r)) return r;
+            if (strict_for_owner(r, pool.world_size) > pool.free_count_for_owner(r)) return r;
         }
         return SCHED_INVALID_SLOT;
     }
 };
-inline HeadDemand repl_head_pages(const SequenceState& seq, uint32_t first, uint32_t count) {
+inline HeadDemand repl_head_pages(bool sharded_heads, uint32_t first, uint32_t count) {
     const uint32_t n = KvPagePool::head_pages(first, count);
-    HeadDemand demand(seq.sharded_heads ? 0u : n);
-    if (seq.sharded_heads) {
+    HeadDemand demand(sharded_heads ? 0u : n);
+    if (sharded_heads) {
         for (uint32_t i = 0; i < n; ++i) demand.strict[first + i] = 1u;
     }
     return demand;
 }
 #else
 using HeadDemand = uint32_t;
-inline uint32_t repl_head_pages(const SequenceState& seq, uint32_t first, uint32_t count) {
-    return seq.sharded_heads ? 0u : KvPagePool::head_pages(first, count);
+inline HeadDemand repl_head_pages(bool sharded_heads, uint32_t first, uint32_t count) {
+    return sharded_heads ? 0u : KvPagePool::head_pages(first, count);
 }
-
 #endif
+inline HeadDemand repl_head_pages(const SequenceState& seq, uint32_t first, uint32_t count) {
+    return repl_head_pages(seq.sharded_heads, first, count);
+}
 
 // Allocates the page for logical page `lp` of `seq`: a sharded_heads sequence's head pages from the owner buckets.
 inline uint32_t alloc_seq_page(KvPagePool& pool, const SequenceState& seq, uint32_t lp) {
@@ -635,6 +656,7 @@ uint32_t prefix_cache_evict_repl_leaves(SchedEngine* eng, uint32_t want_free);
 // Top-Level SchedEngine Struct
 // ============================================================================
 struct SchedEngine {
+    std::shared_ptr<const kimi::prefix::Images> acquire_images;
     SchedConfig       cfg{};
     SchedPhysicalPlan physical_plan{};
     uint64_t          kv_page_bytes = 0;
@@ -646,6 +668,9 @@ struct SchedEngine {
     // Admission evicts cached replicated leaves to give head pages a replicated page (ensure_admission). Off only
     // in host tests that reproduce the allocation without that eviction.
     bool              repl_head_evict = true;
+#if KIMI_PARTIAL_TIP_CACHE
+    bool              reservation_blocked = false;  // Last batch build refused a candidate with available rows.
+#endif
     bool              dynk_prefill = false;
     uint64_t          repl_head_evictions = 0;  // leaves evicted for that purpose
 
@@ -654,7 +679,8 @@ struct SchedEngine {
     kimi::sched::PrefixTreeCache prefix_cache;
     kimi::sched::ExecutionArena  arena;
     std::vector<kimi::sched::SequenceState> seqs;
-    std::deque<kimi::sched::PendingEpochEvent> pending_events;
+    kimi::RetainedMemory queue_memory;
+    std::pmr::deque<kimi::sched::PendingEpochEvent> pending_events{&queue_memory};
     // Sticky fault: an error that may have left this rank's pools or cache different from the other ranks' (a failed
     // epoch-event wait, a host allocation failure in a reclaim scan). Once set, the entry points that start a step or
     // a sequence return SCHED_ERR_CUDA, which the engine's existing status votes turn into a fatal outcome.
@@ -701,7 +727,14 @@ struct SchedEngine {
         return replicas * physical_plan.local_total_page_bytes + (kv_pool.used_pages - replicas) * kv_page_bytes;
     }
 
-    bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand = 0u);
+    bool private_root(uint32_t slot) const {
+        return slot < kda_pool.total_slots && kda_pool.refcount[slot] == 1u && !kda_pool.in_prefix_cache[slot];
+    }
+    bool ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand = 0u
+#if KIMI_PARTIAL_TIP_CACHE
+                          , uint32_t writable_root = SCHED_INVALID_SLOT
+#endif
+    );
     // The admission inequality as it stands, without reclaiming or evicting anything.
     bool admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand = 0u) const;
 };

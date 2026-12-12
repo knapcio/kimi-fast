@@ -26,10 +26,11 @@ FLAGS_STAMP := build/extra_cxxflags.stamp
 LIB_OBJS   := build/comm_proxy_v5.o build/comm_decode_v5.o build/comm_prefill_v5.o
 TARGET_LIB := build/libkimi_comm_v5.a
 TARGET_TST := build/test_comm_v5
+TARGET_VIS_TST := build/test_vision_inject
 
 .PHONY: all test check-c17 clean FORCE
 
-all: $(TARGET_LIB) $(TARGET_TST)
+all: $(TARGET_LIB) $(TARGET_TST) $(TARGET_VIS_TST)
 
 build:
 	mkdir -p build
@@ -38,13 +39,13 @@ $(FLAGS_STAMP): FORCE | build
 	@printf '%s\n' '$(EXTRA_CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(EXTRA_CXXFLAGS)' > $@
 FORCE:
 
-build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h prefill_reservation.h $(FLAGS_STAMP) | build
+build/comm_proxy_v5.o: comm_proxy_v5.cpp kimi_comm_v5.h prefill_reservation.h ../include/kimi_vision_switch.h $(FLAGS_STAMP) | build
 	$(HOST_CXX) $(CXXFLAGS) -c $< -o $@
 
 build/comm_decode_v5.o: comm_decode_v5.cu comm_decode_v5.cuh kimi_comm_v5.h comm_ptx_v5.cuh ../src/decode_l2_prefetch.h ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-build/comm_prefill_v5.o: comm_prefill_v5.cu router_rows.h comm_prefill_v5.cuh ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../src/decode_l2_prefetch.h ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh $(FLAGS_STAMP) | build
+build/comm_prefill_v5.o: comm_prefill_v5.cu router_rows.h comm_prefill_v5.cuh ../prefill_v7/dsa_dispatch.h ../sched_v7/sched_page.h kimi_comm_v5.h comm_ptx_v5.cuh ../src/decode_l2_prefetch.h ../include/kimi_ptx.cuh ../include/kimi_postwht_pack.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TARGET_LIB): $(LIB_OBJS) | build
@@ -53,12 +54,16 @@ $(TARGET_LIB): $(LIB_OBJS) | build
 $(TARGET_TST): test_comm_v5.cu $(TARGET_LIB) kimi_comm_v5.h comm_ptx_v5.cuh comm_prefill_v5.cuh ../include/kimi_ptx.cuh $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) test_comm_v5.cu $(TARGET_LIB) $(LDFLAGS) -o $@
 
+$(TARGET_VIS_TST): test_vision_inject.cu $(TARGET_LIB) kimi_comm_v5.h ../include/kimi_vision_inject.h $(FLAGS_STAMP) | build
+	$(NVCC) $(filter-out -DKIMI_VISION=%,$(NVCCFLAGS)) -DKIMI_VISION=1 test_vision_inject.cu $(TARGET_LIB) $(LDFLAGS) -o $@
+
 check-c17: kimi_comm_v5.h comm_prefill_v5.cuh
 	printf '#include "kimi_comm_v5.h"\n' | $(HOST_CC) -std=c17 -Wall -Wextra -Werror -I. -I$(CUDA_HOME)/include -x c -fsyntax-only -
 	printf '#include "comm_prefill_v5.cuh"\n' | $(HOST_CC) -std=c17 -Wall -Wextra -Werror -I. -I$(CUDA_HOME)/include -x c -fsyntax-only -
 
-test: $(TARGET_TST)
+test: $(TARGET_TST) $(TARGET_VIS_TST)
 	./$(TARGET_TST)
+	./$(TARGET_VIS_TST)
 
 clean:
 	rm -rf build

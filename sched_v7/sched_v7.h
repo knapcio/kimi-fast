@@ -6,6 +6,10 @@
 // Zero-conflict standalone library: sched_v7/libkimi_sched_v7.a
 #pragma once
 
+#ifdef __cplusplus
+#include "../include/kimi_prefix_images.h"
+#include <memory>
+#endif
 #include "cold_prefix.h"
 #include "sched_policy_version.h"
 #include "sched_page.h"
@@ -55,11 +59,15 @@ extern "C" {
 //    no longer keep later sequences on sharded head pages; a sequence whose prompt exceeds 2,048 tokens takes its head
 //    pages from the sharded pool (it runs the sharded attention path anyway), so cached long conversations do not hold
 //    replicated pages. 9: the same with the wide-copy gate off (not 7, which the gate-on build without these uses).
+// 10 / 11: agree on C=1 restore preparation before gathering and protect RAM ancestors during disk restore.
 #ifndef KIMI_WIDE_COPY_GATE
 #define KIMI_WIDE_COPY_GATE 1
 #endif
+// 12 / 13: retry refused subsets, fence partial plans, and quote reclaimable replica heads.
+// 14 / 15: reserve staged decode KV during planning, fence restores and credit matching head leaves before publication.
+// 18 / 19: use the pre-forward admission decision without a second status vote after every step.
 // Build switches (and the run-time KV admission cap) that change proposals or scheduling decisions add one bit each
-// above bit 7, so a build with all of them off keeps 8 / 9: SCHED_V7_DECISION_POLICY_VERSION is defined in
+// above bit 7, so a build with all of them off uses 18 / 19: SCHED_V7_DECISION_POLICY_VERSION is defined in
 // sched_policy_version.h (included above, outside the C linkage block), with the one switch table of all packages.
 //
 // One prefill pass per follow-up turn (compile time, `-DKIMI_PREFILL_ONE_PASS=0|1`, default 1; prefill_plan.h).
@@ -200,7 +208,10 @@ typedef struct alignas(32) SchedRowDesc {
     uint32_t kv_phys_page;       // Physical 256-token KV page for abs_pos (or SCHED_INVALID_SLOT if staged)
     uint32_t kv_page_off;        // Offset 0..255 inside kv_phys_page
     uint32_t flags;              // bit0: is_prefill, bit1: is_tree_node, bit2: write_kv_direct
-    uint32_t reserved;
+    union {
+        uint32_t reserved;
+        uint32_t decode_page;    // Next page reserved for this decode slice, or SCHED_INVALID_SLOT
+    };
     uint64_t kv_page_table_ptr;  // Device pointer to sequence's logical->physical KV page table
 } SchedRowDesc;
 
@@ -272,8 +283,7 @@ typedef struct SchedEngine SchedEngine;
 // ============================================================================
 // 1. Engine & Ownership Lifecycle
 // ============================================================================
-// SCHED_V7_DECISION_POLICY_VERSION of the linked scheduler, with SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP added when the
-// run-time KV admission cap is on (kv_admission_cap != 0).
+// SCHED_V7_DECISION_POLICY_VERSION of the linked scheduler, including the admission bit and quote revision when the cap is on.
 uint32_t sched_v7_decision_policy_version(uint32_t kv_admission_cap);
 SchedConfig sched_v7_default_config(uint32_t kv_precision);
 SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysicalPlan* out_plan);
@@ -332,14 +342,19 @@ uint32_t sched_v7_restore_capacity_fits(SchedEngine* eng, uint32_t pages);
 // (a failed wait, a host allocation failure while queueing the retirements) means nothing was released.
 SchedStatus sched_v7_seq_release(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
 #if KIMI_PARTIAL_TIP_CACHE
+// Undo pending output slots before forward. Prepared KV table capacity stays attached.
+uint32_t sched_v7_plan_needs_tip_fence(const SchedEngine* eng);
+void sched_v7_discard_unlaunched_batch(SchedEngine* eng, const BatchedStepDescriptor* batch);
+uint32_t sched_v7_has_pending_tip(const SchedEngine* eng);
 uint32_t sched_v7_seq_tip_derived(const SchedEngine* eng, uint32_t sid);
-// Returns the usable RAM match in tokens, its deepest full checkpoint, and a compatible disk search limit.
-uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
-                                uint32_t* full_blocks, uint32_t* disk_limit);
 // A serving caller with a live KDA mirror must flush it before requesting tip publication.
 uint32_t sched_v7_seq_can_cache_tip(const SchedEngine* eng, uint32_t seq_id);
 SchedStatus sched_v7_seq_release_with_tip(SchedEngine* eng, uint32_t seq_id, cudaStream_t stream);
 #endif
+
+// Returns the usable RAM match in tokens, its deepest full checkpoint, and a compatible disk search limit.
+uint32_t sched_v7_probe_restore(SchedEngine* eng, const uint32_t* tokens, uint32_t len,
+                                uint32_t* full_blocks, uint32_t* disk_limit);
 
 // Inspects a sequence's immutable metadata snapshot.
 SchedStatus sched_v7_seq_info(const SchedEngine* eng, uint32_t seq_id, SchedSeqInfo* out_info);
@@ -506,6 +521,8 @@ uint32_t    sched_v7_prefix_cache_num_blocks(const SchedEngine* eng);
 
 #if KIMI_COALESCE_COLD_PREFIX
 // Called after rank-agreed restore. A waiter requests a snapshot on the matching producer.
+// Also identifies live decoders whose published boundary releases this follower.
+uint32_t sched_v7_cold_prefix_overlap(SchedEngine* eng, const uint32_t* prompt, uint32_t count, uint64_t* decoding);
 uint32_t sched_v7_cold_boundary(const SchedEngine* eng, uint32_t sid);
 uint32_t sched_v7_cold_prefix_producer(SchedEngine* eng, const uint32_t* prompt, uint32_t count);
 #endif
@@ -520,6 +537,7 @@ uint32_t    sched_v7_prefix_cache_probe_blocks(
 // Reserves owner-pinned KV pages (logical block b -> global page with gpage % world == b % world)
 // and 1 KDA checkpoint slot for restoring blocks [start_block .. end_block-1] from L2 NVMe.
 // Reserved pages/slot remain invisible to L1 lookups/eviction until committed or aborted.
+// For an NVMe suffix with RAM ancestors, use RestoreAncestors::prepare to hold those ancestors across the reservation.
 SchedStatus sched_v7_prefix_cache_prepare_restore(
     SchedEngine* eng,
     uint32_t start_block,
@@ -742,8 +760,8 @@ SchedStatus sched_v7_c1_prepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, 
                                              uint32_t* out_pages_before, cudaStream_t stream);
 void sched_v7_c1_unprepare_prefill_pass(SchedEngine* eng, uint32_t seq_id, uint32_t pages_before,
                                         const uint32_t* ckpt_slots, uint32_t n_ckpt);
-#if KIMI_PREFILL_SUPERCHUNK
 uint64_t sched_v7_prefix_reservation_bytes(uint32_t pages);
+#if KIMI_PREFILL_SUPERCHUNK
 SchedStatus sched_v7_reserve_prefill_prefix(SchedEngine* eng);
 void sched_v7_release_prefill_prefix(SchedEngine* eng);
 SchedStatus sched_v7_stage_prefill_prefix(SchedEngine* eng, uint32_t seq_id, uint32_t end);
@@ -912,4 +930,7 @@ SchedStatus sched_v7_launch_batched_all_mla_dsa_kv_write(
 
 #ifdef __cplusplus
 }
+// The engine serializes acquire. The scope covers admission, RAM and disk probes,
+// restore, and creation. Published nodes retain only the intersecting metadata.
+void sched_v7_set_acquire_images(SchedEngine* eng, std::shared_ptr<const kimi::prefix::Images> images);
 #endif

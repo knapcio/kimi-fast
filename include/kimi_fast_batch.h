@@ -12,6 +12,8 @@
 //   builds without these symbols continue working identically through include/kimi_fast.h.
 #pragma once
 
+#include "kimi_vision_switch.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -50,6 +52,7 @@ extern "C" {
 #define KIMI_BATCH_ERR_PREFIX_WAIT  (-14)  // Retry acquire after producer progress or release
 #define KIMI_BATCH_ERR_KV_CAP       (-15)  // Lifetime KV budget refused at acquire (per-request overload);
                                            // equals SCHED_ERR_KV_CAP, which acquire passes through.
+#define KIMI_BATCH_ERR_VISION_WORKSPACE (-16)  // Retryable image setup failure before mesh admission.
 
 // Opaque native engine handle (matches include/kimi_fast.h)
 typedef struct KimiFastHandle KimiFastHandle;
@@ -65,8 +68,27 @@ typedef struct KimiFastCaps {
     uint32_t kv_precision;          // 0 = BF16 exact, 1 = FP8-MLA + BF16-DSA
     uint32_t supports_logprobs;     // 1 = exact full-vocab top-K logprobs (0..20) enabled
     uint64_t kv_pool_tokens;        // Real cluster KV pool capacity in tokens (e.g. 1M..4M BF16 / 7M FP8)
-    uint64_t reserved[3];           // Explicit padding to 64 bytes
+    uint64_t reserved[3];           // Vision: [0] enabled, [1] preferred rank + 1, [2] loaded rank + 1 (0 = unavailable)
 } KimiFastCaps;
+
+#if KIMI_VISION
+// Host patch storage stays valid through acquire. Rows are contiguous FP32 [gh*gw,3,14,14].
+typedef struct KimiVisionImage {
+    const float* patches;
+    uint64_t num_floats;
+    uint32_t gh, gw;
+} KimiVisionImage;
+// Single-stream callers install images under the generation lock and clear them with count=0.
+int32_t kimi_fast_single_images(KimiFastHandle*, const uint32_t*, uint32_t, const KimiVisionImage*, uint32_t);
+// A busy projection slab returns PREFIX_WAIT with its current owner in out_seq_id.
+int32_t kimi_fast_seq_acquire_images(KimiFastHandle*, const uint32_t*, uint32_t, uint64_t,
+                                     float, float, uint32_t, uint32_t*, uint32_t*,
+                                     const KimiVisionImage*, uint32_t);
+// hashes[i] is XXH64 of FP32 patch bytes seeded with (gh << 32 | gw) and its complement.
+int32_t kimi_fast_seq_acquire_images_hashed(KimiFastHandle*, const uint32_t*, uint32_t, uint64_t,
+                                     float, float, uint32_t, uint32_t*, uint32_t*,
+                                     const KimiVisionImage*, uint32_t, const uint64_t (*hashes)[2]);
+#endif
 
 // Per-sequence result flags in KimiBatchSeqResult::flags
 #define KIMI_BATCH_RES_PREFILLING   (1u << 0)  // Sequence executed a prefill chunk (no decode tokens yet)
@@ -156,6 +178,10 @@ int32_t kimi_fast_batch_step(
 // Optional wide result extension. The first 16 tokens remain inline. When
 // num_tokens exceeds 16, tail[i] contains the remaining tokens for result i.
 #define KIMI_BATCH_TAIL_TOKENS 48u
+// For a single stepped sequence, cap wide commits at the first sampled stop ID, included in the result.
+int32_t kimi_fast_batch_step_wide_stops(KimiFastHandle* h, const uint32_t* active_seqs, uint32_t n_active,
+                                       KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS],
+                                       const uint32_t* stop_ids, uint32_t n_stops);
 int32_t kimi_fast_batch_step_wide(KimiFastHandle* h, const uint32_t* active_seqs, uint32_t n_active,
                                  KimiBatchSeqResult* out_results, uint32_t (*tail)[KIMI_BATCH_TAIL_TOKENS]);
 

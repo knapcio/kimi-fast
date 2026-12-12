@@ -180,7 +180,11 @@ bool SchedEngine::admission_fits(uint32_t need_kv_pages, uint32_t need_kda_slots
     return add_u64_sat(kv_b, kda_b) <= (cfg.usable_mem_bytes - base);
 }
 
-bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand) {
+bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slots, kimi::sched::HeadDemand demand
+#if KIMI_PARTIAL_TIP_CACHE
+                                   , uint32_t writable_root
+#endif
+) {
 #if KIMI_REPL_HEAD_DEMOTE
     const uint32_t head_pages = demand.replicas;
 #else
@@ -203,7 +207,12 @@ bool SchedEngine::ensure_admission(uint32_t need_kv_pages, uint32_t need_kda_slo
             kimi::sched::prefix_cache_evict_repl_leaves(this, head_pages);
         }
     };
-    auto fits = [&]() -> bool { return admission_fits(need_kv_pages, need_kda_slots, demand); };
+    auto fits = [&]() {
+#if KIMI_PARTIAL_TIP_CACHE
+        if (private_root(writable_root)) return admission_fits(need_kv_pages, 0u, demand);
+#endif
+        return admission_fits(need_kv_pages, need_kda_slots, demand);
+    };
 
     top_up_replicas();
     if (fits()) return true;
@@ -336,6 +345,10 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
             kv.retired.push_back(kimi::sched::RetiredKvPage{p, retire_ep});
             kv_queued++;
         }
+        if (seq.pending_decode_page != SCHED_INVALID_SLOT) {
+            kv.retired.push_back({seq.pending_decode_page, retire_ep});
+            ++kv_queued;
+        }
     } catch (const std::bad_alloc&) {
         for (; kda_queued > 0u; kda_queued--) kda.retired.pop_back();
         for (; kv_queued > 0u; kv_queued--) kv.retired.pop_back();
@@ -365,6 +378,10 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
     for (uint32_t p : seq.kv_pages) {
         kv.release_safe(p, retire_ep, false, false);
     }
+    if (seq.pending_decode_page != SCHED_INVALID_SLOT) {
+        kv.release_safe(seq.pending_decode_page, retire_ep, false, false);
+        seq.pending_decode_page = SCHED_INVALID_SLOT;
+    }
     seq.kv_pages.clear();
     seq.tokens.clear();
     seq.d_page_table_synced = 0u;
@@ -374,6 +391,7 @@ static SchedStatus release_retire(SchedEngine* eng, kimi::sched::SequenceState& 
     seq.generated_tokens = 0u;
     seq.all_pages_replicated = true;
     seq.sharded_heads = false;
+    seq.images.reset();
     seq.prefix_cached_tokens = 0u;
 #if KIMI_PARTIAL_TIP_CACHE
     seq.tip_derived = false;
@@ -480,7 +498,7 @@ SchedStatus sched_v7_compute_physical_plan(const SchedConfig* cfg, SchedPhysical
 }
 
 uint32_t sched_v7_decision_policy_version(uint32_t kv_admission_cap) {
-    return SCHED_V7_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS |
+    return SCHED_V7_BUILD_POLICY_VERSION(KIMI_WIDE_COPY_GATE, SCHED_V7_POLICY_SWITCH_BITS |
                                    (kv_admission_cap ? SCHED_V7_POLICY_BIT_KV_ADMISSION_CAP : 0u));
 }
 
@@ -550,8 +568,9 @@ SchedStatus sched_v7_init(const SchedConfig* cfg, SchedEngine** out_eng) {
             eng->seqs[i].pinned_prefix_nodes.reserve(cfg->max_seq_pages);
         }
         if (cfg->admission_context) {
-            eng->prefix_cache.known_pins.resize(eng->kv_pool.sharded_pages);
-            eng->prefix_cache.pin_visits.reserve(eng->kv_pool.total_pages);
+            eng->prefix_cache.quote_nodes.resize(eng->kv_pool.total_pages);
+            eng->prefix_cache.quote_free.resize(plan.world_size);
+            eng->prefix_cache.quote_paths.reserve(eng->kv_pool.total_pages);
         }
         eng->prefix_cache.match_scratch.reserve(cfg->max_seq_pages);
         eng->prefix_cache.reclaim_scan.reserve(eng->kv_pool.total_pages);
@@ -763,6 +782,7 @@ SchedStatus sched_v7_seq_create(
     if (seq.tokens.capacity() < prompt_len && eng->prompt_stage.capacity() >= prompt_len) {
         seq.tokens.swap(eng->prompt_stage);
     }
+    seq.images = eng->acquire_images;
     seq.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     seq.prompt_len = prompt_len;
 #if KIMI_COALESCE_COLD_PREFIX
