@@ -52,6 +52,13 @@ boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that ru
 
 ## v1.6.0 (2026-12-11)
 
+> **Known issue in `--turbo` (found 2026-12-12, fix planned for `v1.6.1`).** With thinking disabled, `--turbo` can emit a
+> malformed tool call: a control token is committed in the middle of the call header, and the client receives one tool
+> call with an empty name and arguments next to the correct one. On a 64-call sample `v1.6.0 --turbo` returned `56/64`
+> exact tool calls; the default (lossless) mode and `v1.5.2 --turbo` returned all calls correctly on the same requests.
+> Cause: rows pinned by the new special-token guard count against the shared expert budget of the other draft rows.
+> Until `v1.6.1`, use the default mode for tool calling.
+
 `v1.6.0` adds image input, turns on three prefix-cache serving features by default, sizes wide-copy verify steps
 per sequence, reads long prompts faster, extends the local MLA mirror to `32,768` tokens with less memory reserved at
 boot, and makes `--turbo` prune draft-row experts adaptively. In the lossless default mode, RealMark lane 1 rises from
