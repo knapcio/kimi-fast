@@ -112,7 +112,13 @@ tool-call probe (`probe.py`).
 
 - The `64`-request set was built to be hard. It is not an estimate of how often the problem occurs in normal use.
 - On the `8`-call set, the default mode (`v1.6.0`) and `v1.5.2 --turbo` returned `8/8`.
-- Turbo speed: see v161_numbers.
+- **Turbo speed and quality, one paired run per version in the same window** (six nodes, same front, same drafter pack):
+  `speedbench quick` with the quality guard `30/30` on both, all-task median `44.54` tok/s (`v1.6.0`) and `45.30` tok/s
+  (`v1.6.1`), prose median `43.16` and `43.22`. RealMark lane 1: `990.5` points / `42.02` tok/s / `461.9` s (`v1.6.0`) and
+  `986.9` / `41.76` / `463.9` s (`v1.6.1`); on both `16/16` tasks completed, `15/16` exact to the character (the same task
+  differs by two characters on both), `48/48` scored tool calls valid. These differences are within single-run noise: the
+  fix neither costs nor gains speed. `10` of the `30` quick outputs differ from `v1.6.0 --turbo`, as expected when deeper
+  rows keep more experts.
 - **Default mode.** A SASS comparison of the two libraries finds `543` of `548` kernels identical to `v1.6.0`. The
   `5` that differ are the `--turbo` expert filters (Foveated-EDV and adaptive pruning, one-stream and batched), which
   run only with `--turbo`, so the default mode runs the same device code. Its numbers are those of `v1.6.0`.
