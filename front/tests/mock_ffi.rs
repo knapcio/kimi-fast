@@ -5,9 +5,16 @@ use kimi_serve::ffi::{FastEngine, InitParams, KimiFastLib};
 use kimi_serve::http::{AppState, dispatch};
 use kimi_serve::tokenizer::KimiTokenizer;
 use serde_json::{Value, json};
+use std::future::poll_fn;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const MOCK_C_SRC: &str = r#"
 #include <stdint.h>
@@ -642,6 +649,7 @@ const MOCK_BATCH_C_SRC: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct {
     uint32_t rank;
@@ -683,6 +691,11 @@ typedef struct {
     uint32_t  total_prefix_hits;
     uint32_t  stochastic_acquires;
     uint32_t  first_stop;
+#ifdef MOCK_BATCH_CONTROL_FD
+    int       control_fd;
+    int       batch_started;
+    int       cancel_started;
+#endif
 } MockBatchHandle;
 
 static const uint32_t SCRIPT[] = { REPLY_TOKENS };
@@ -695,19 +708,29 @@ static void write_stats(const MockBatchHandle* h) {
     for (uint32_t i = 0; i < KIMI_BATCH_MAX_CONCURRENCY; i++) {
         if (h->slots[i].active) live++;
     }
-    FILE* f = fopen(h->stats_path, "w");
+    // Publish a complete snapshot even if an HTTP response ends before the worker releases its slot.
+    char tmp_path[sizeof(h->stats_path) + sizeof(".tmp")];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", h->stats_path);
+    FILE* f = fopen(tmp_path, "w");
     if (!f) return;
     fprintf(f, "max_c=%u\nlive=%u\nacquires=%u\nreleases=%u\nprefix_hits=%u\nstochastic=%u\n",
             h->max_observed_c, live, h->total_acquires, h->total_releases,
             h->total_prefix_hits, h->stochastic_acquires);
     fprintf(f, "first_stop=%u\n", h->first_stop);
-    fclose(f);
+    if (fclose(f) == 0) rename(tmp_path, h->stats_path);
 }
 
 int kimi_fast_init(const KimiFastConfig* cfg, void** out_handle) {
     if (!cfg || !out_handle) return -1;
     MockBatchHandle* h = (MockBatchHandle*)calloc(1, sizeof(MockBatchHandle));
     if (!h) return -2;
+#ifdef MOCK_BATCH_CONTROL_FD
+    h->control_fd = dup(MOCK_BATCH_CONTROL_FD);
+    if (h->control_fd < 0) {
+        free(h);
+        return -2;
+    }
+#endif
     h->rank = cfg->rank;
     if (cfg->pack_path && cfg->pack_path[0]) {
         snprintf(h->stats_path, sizeof(h->stats_path), "%s/batch_stats.txt", cfg->pack_path);
@@ -745,8 +768,13 @@ int kimi_fast_run_follower(void* handle) {
 }
 
 void kimi_fast_free(void* handle) {
-    if (handle) write_stats((const MockBatchHandle*)handle);
-    free(handle);
+    MockBatchHandle* h = (MockBatchHandle*)handle;
+    if (!h) return;
+    write_stats(h);
+#ifdef MOCK_BATCH_CONTROL_FD
+    close(h->control_fd);
+#endif
+    free(h);
 }
 
 int32_t kimi_fast_query_caps(KimiFastHandle* handle, KimiFastCaps* out_caps) {
@@ -898,7 +926,7 @@ int32_t kimi_fast_batch_step(
     }
     if (n_active > h->max_observed_c) h->max_observed_c = n_active;
 
-    // Brief 4ms GPU step simulation so concurrent HTTP requests coalesce naturally into one batch!
+    // Simulate GPU step latency.
     struct timespec ts = { 0, 4000000L };
     nanosleep(&ts, NULL);
 
@@ -918,6 +946,25 @@ int32_t kimi_fast_batch_step(
         BatchSlot* s = &h->slots[sid];
         if (s->prefix_hit > 0u) res->flags |= KIMI_BATCH_RES_PREFIX_HIT;
 
+#ifdef MOCK_BATCH_CONTROL_FD
+        // Keep the first concurrent request live until all eight have been submitted.
+        if (s->seed >= 1000 && s->seed < 1008 && !h->batch_started) {
+            char start;
+            if (read(h->control_fd, &start, 1) != 1 || start != 'S') return KIMI_BATCH_ERR_INVALID_ARG;
+            h->batch_started = 1;
+        }
+
+        // Stall the cancellation request after its first two tokens so it stays live until
+        // the client disconnects.
+        if (s->seed == 2000 && s->cursor > 0u) {
+            if (!h->cancel_started) {
+                if (write(h->control_fd, "A", 1) != 1) return KIMI_BATCH_ERR_INVALID_ARG;
+                h->cancel_started = 1;
+            }
+            res->status = KIMI_BATCH_OK;
+            continue;
+        }
+#endif
         if (s->prefill_rem > 0u) {
             s->prefill_rem--;
             res->flags |= KIMI_BATCH_RES_PREFILLING;
@@ -983,6 +1030,11 @@ int32_t kimi_fast_seq_release(KimiFastHandle* handle, uint32_t seq_id) {
     h->slots[seq_id].active = 0;
     h->total_releases++;
     write_stats(h);
+#ifdef MOCK_BATCH_CONTROL_FD
+    if (h->slots[seq_id].seed == 2000 && write(h->control_fd, "R", 1) != 1) {
+        return KIMI_BATCH_ERR_INVALID_ARG;
+    }
+#endif
     return KIMI_BATCH_OK;
 }
 
@@ -1010,15 +1062,24 @@ int32_t kimi_fast_seq_step_logprobs(
 }
 "#;
 
+const DEFAULT_BATCH_REPLY: &[u32] = &[10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 3];
+
 fn build_mock_batch_lib(dir: &Path) -> PathBuf {
-    compile_mock_batch_lib(dir, &[10, 1, 11, 2, 0, 12, 2, 13, 14, 1, 12, 2, 3], 2)
+    compile_mock_batch_lib(dir, DEFAULT_BATCH_REPLY, 2)
 }
 
 fn compile_mock_batch_lib(dir: &Path, reply: &[u32], step_width: u32) -> PathBuf {
-    compile_batch_mode(dir, reply, step_width, false, false)
+    compile_batch_mode(dir, reply, step_width, false, false, None)
 }
 
-fn compile_batch_mode(dir: &Path, reply: &[u32], step_width: u32, vision: bool, single: bool) -> PathBuf {
+fn compile_batch_mode(
+    dir: &Path,
+    reply: &[u32],
+    step_width: u32,
+    vision: bool,
+    single: bool,
+    control_fd: Option<RawFd>,
+) -> PathBuf {
     let c_path = dir.join("mock_kimi_batch.c");
     std::fs::write(&c_path, MOCK_BATCH_C_SRC).expect("write mock_kimi_batch.c");
 
@@ -1033,7 +1094,11 @@ fn compile_batch_mode(dir: &Path, reply: &[u32], step_width: u32, vision: bool, 
         .join("include");
     let lib_path = dir.join(lib_name);
     let tokens = reply.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-    let status = Command::new("cc")
+    let mut cc = Command::new("cc");
+    if let Some(fd) = control_fd {
+        cc.arg(format!("-DMOCK_BATCH_CONTROL_FD={fd}"));
+    }
+    let status = cc
         .arg(format!("-DKIMI_VISION={}", u8::from(vision)))
         .arg(format!("-DMOCK_SINGLE_IMAGE={}", u8::from(single)))
         .arg(format!("-DREPLY_TOKENS={tokens}"))
@@ -1065,7 +1130,18 @@ fn parse_stat(text: &str, key: &str) -> u32 {
     text.lines()
         .find_map(|l| l.strip_prefix(&format!("{key}=")))
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(0)
+        .unwrap_or_else(|| panic!("missing or invalid {key} in mock stats:\n{text}"))
+}
+
+async fn expect_mock_event(control: &mut tokio::net::UnixStream, expected: u8) {
+    let mut event = [0];
+    let mut buf = ReadBuf::new(&mut event);
+    let read = poll_fn(|cx| Pin::new(&mut *control).poll_read(cx, &mut buf));
+    tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .unwrap_or_else(|_| panic!("mock did not send event {}", char::from(expected)))
+        .unwrap();
+    assert_eq!(buf.filled(), &[expected]);
 }
 
 fn mock_batch_tokenizer() -> KimiTokenizer {
@@ -1461,11 +1537,20 @@ async fn chat_usage_single_gpu() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
     let tmp = std::env::temp_dir().join(format!("kimi_serve_batch_test_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
-    let lib_path = build_mock_batch_lib(&tmp);
+    let (control, worker_control) = UnixStream::pair().unwrap();
+    control.set_nonblocking(true).unwrap();
+    let lib_path = compile_batch_mode(
+        &tmp,
+        DEFAULT_BATCH_REPLY,
+        2,
+        false,
+        false,
+        Some(worker_control.as_raw_fd()),
+    );
 
     let lib = KimiFastLib::load(Some(&lib_path)).unwrap();
     let engine = FastEngine::open(
@@ -1505,6 +1590,8 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
         engine,
         mock_batch_tokenizer(),
     ));
+    // Close the control socket before joining the engine worker if the test unwinds.
+    let mut control = tokio::net::UnixStream::from_std(control).unwrap();
 
     // 1. Verify /v1/models enforces min(configured_max_model_len, engine_reported_max_context):
     //    configured=262_144, engine=1_048_576 -> 262_144
@@ -1516,6 +1603,8 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
 
     //    configured=2_097_152, engine=1_048_576 -> 1_048_576
     {
+        let model_hi = tmp.join("larger_model");
+        std::fs::create_dir_all(&model_hi).unwrap();
         let lib_hi = KimiFastLib::load(Some(&lib_path)).unwrap();
         let engine_hi = FastEngine::open(
             lib_hi,
@@ -1527,7 +1616,7 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
                 enable_ec_mxfp8: false,
                 enable_dspark: true,
                 enable_l2_prefetch: true,
-                pack_path: &tmp,
+                pack_path: &model_hi,
                 rdma_devs: "",
                 peers: "",
                 spec_len: 4,
@@ -1723,6 +1812,7 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
 
     // 3. Fire C=8 CONCURRENT requests (4 streaming SSE + 4 non-streaming) sharing the cached prefix!
     let mut handles = Vec::new();
+    let mut submissions = Vec::new();
     for i in 0..8usize {
         let st_c = state.clone();
         let streaming = i % 2 == 0;
@@ -1741,13 +1831,45 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
             "seed": (1000 + i) as i64
         }))
         .unwrap();
+        let (submitted, submission) = tokio::sync::oneshot::channel();
+        submissions.push(submission);
         handles.push(tokio::spawn(async move {
-            let (status, body) =
-                read_body(dispatch(Method::POST, "/v1/chat/completions", &payload, st_c).await)
-                    .await;
+            let request = dispatch(Method::POST, "/v1/chat/completions", &payload, st_c);
+            tokio::pin!(request);
+            let (status, body) = if streaming {
+                let resp = request.await;
+                let status = resp.status();
+                let mut body = resp.into_body();
+                // On this current-thread runtime the producer submits the request before the
+                // consumer can read the initial role frame.
+                let role = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                submitted.send(()).unwrap();
+                let rest = body.collect().await.unwrap().to_bytes();
+                (status, String::from_utf8([role, rest].concat()).unwrap())
+            } else {
+                // The first poll queues the request and waits for the paused engine.
+                poll_fn(|cx| {
+                    assert!(request.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                submitted.send(()).unwrap();
+                read_body(request.await).await
+            };
             (streaming, expected_content, status, body)
         }));
     }
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        futures_util::future::try_join_all(submissions),
+    )
+    .await
+    .expect("concurrent requests did not reach submission")
+    .unwrap();
+    let written = poll_fn(|cx| Pin::new(&mut control).poll_write(cx, b"S"))
+        .await
+        .unwrap();
+    assert_eq!(written, 1);
 
     for h in handles {
         let (streaming, expected_content, status, body) = h.await.unwrap();
@@ -1800,7 +1922,8 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
             "model": "kimi-k3.1-pro",
             "messages": [{"role": "user", "content": "Hi"}],
             "max_tokens": 32,
-            "stream": true
+            "stream": true,
+            "seed": 2000,
         }))
         .unwrap();
         let resp = dispatch(
@@ -1812,11 +1935,12 @@ async fn continuous_batching_c8_prefix_cache_stochastic_and_cancellation() {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let mut body = resp.into_body();
-        // Pull first SSE chunk (role delta) and drop body immediately to cancel!
+        // Wait for the mock to start generation, then disconnect and await slot release.
         let first = body.frame().await;
         assert!(first.is_some());
+        expect_mock_event(&mut control, b'A').await;
         drop(body);
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        expect_mock_event(&mut control, b'R').await;
     }
 
     // 5. Verify Prometheus /metrics reflects real 4M KV pool, C=16 concurrency, vllm:spec_decode_*,
@@ -1939,6 +2063,7 @@ async fn batch_step_graph_cache_counters_reach_metrics() {
     ] {
         assert!(metrics.contains(needle), "missing {needle} in:\n{metrics}");
     }
+    drop(state);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -2395,7 +2520,7 @@ async fn image_chat_hands_ordered_grids_and_wrappers_to_acquire() {
         // plan, close-think/open-response, Hello; the single-image mock supports prefill only.
         let tokens = [10, 1, 11, 2, 0, 12, 2, 13];
         let cap = if single { 1 } else { tokens.len() };
-        let path = compile_batch_mode(&dir, &tokens, 1, enabled, single);
+        let path = compile_batch_mode(&dir, &tokens, 1, enabled, single, None);
         let state = usage_test_state(
             KimiFastLib::load(Some(&path)).unwrap(),
             &dir,
