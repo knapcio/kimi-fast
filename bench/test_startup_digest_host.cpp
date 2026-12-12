@@ -813,7 +813,39 @@ void test_dsa_dispatch_record() {
 #endif
 }
 
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+void test_control_policy() {
+    const auto normal = default_build_digest();
+    const auto old = turbo_build_digest(false);
+    std::set<uint32_t> keys{fingerprint_crc(old)};
+    for (bool guarded : {false, true}) for (bool veto : {false, true}) {
+        auto d = normal;
+        kimi::startup_apply_control_policy(d, kimi::startup_control_policy(false, guarded, veto));
+        CHECK(kimi::startup_records_match(normal, d) && same_fingerprint_input(normal, d),
+              "control policy changed default mode");
+        auto key = default_cache_key();
+        key.control_policy = kimi::startup_control_policy(true, guarded, veto);
+        d = old;
+        d.switch_flags &= ~kimi::kStartupSwitchEdvSpecial;
+        const auto off = d;
+        kimi::startup_apply_control_policy(d, key.control_policy);
+        if (!guarded && !veto) {
+            CHECK(kimi::startup_records_match(d, off), "disabled control switches changed the digest");
+            continue;
+        }
+        CHECK(d.sched_policy_version == (old.sched_policy_version | SCHED_V7_POLICY_BIT_TURBO_CONTROL) &&
+              d.switch_flags == old.switch_flags && !kimi::startup_records_match(d, old),
+              "new policy must reject legacy bitmap before exchange");
+        const uint32_t policy[] = {key.control_policy, 0x80u};
+        const uint32_t peer[] = {kimi::startup_control_policy(true, guarded, !veto), 0x80u};
+        CHECK(!kimi::startup_records_match(policy, peer), "mixed veto records agreed");
+        const auto fp = kimi::startup_digest_fingerprint_input(d, key);
+        const auto crc = nvme_cache_crc32c(&fp, kimi::startup_digest_fingerprint_bytes(d), 0x517CC1B7u);
+        CHECK(keys.insert(crc).second, "turbo control policies reused a fingerprint");
+        std::printf("  turbo control guard=%d veto=%d NVMe crc=0x%08x\n", guarded, veto, crc);
+    }
+}
+
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
 void test_edv_special() {
     const std::vector<uint32_t> ids{7, 42, 900};
     auto d = turbo_build_digest(false);
@@ -1571,7 +1603,8 @@ int main() {
     test_switch_flags_bits();
     test_prefill_workspace_agreement();
     test_dsa_dispatch_record();
-#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    test_control_policy();
+#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
     test_edv_special();
 #endif
     test_router_row_modes();

@@ -149,6 +149,7 @@ struct Launch {
     Rule rule;
     uint32_t bound;
     uint32_t exact_rows = 0u;
+    uint32_t cap = EDV_CAP;
 };
 
 struct Result : Routing {
@@ -170,7 +171,7 @@ void dispatch_gate(const Bufs& b, const MoeDecodeWht* w, const Launch& L) {
 #endif
     launch(edv, true, grid, b.st, b.ids, b.gates, b.groups, b.ng, b.state,
         L.bound, pre ? b.x : nullptr, pre ? w->sign_in_mask : nullptr, pre ? w->x_wht : nullptr,
-        edv ? b.pp : nullptr, EDV_CAP
+        edv ? b.pp : nullptr, L.cap
 #if KIMI_TURBO_DECODE_DYNK_STATS
         , b.counts
 #endif
@@ -209,7 +210,7 @@ Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch&
     }
     if (L.rule != Rule::Gate) {
         launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, b.state, em, b.st, fc1_mode, b.x, L.edv ? b.pp : nullptr,
-                                  L.edv ? EDV_CAP : 0u, true, L.rule != Rule::Off
+                                  L.edv ? L.cap : 0u, true, L.rule != Rule::Off
 #if KIMI_TURBO_DECODE_DYNK_STATS
                                   , b.counts
 #endif
@@ -364,6 +365,106 @@ void check_edv_cap(const Bufs& b, const MoeDecodeWht* w) {
 }
 
 #if KIMI_TURBO_EDV_SPECIAL_GUARD
+// Three marker leaves and a high-probability ordinary branch. Its rows
+// share 16 experts, so all fit even in the root-inclusive unguarded run.
+void check_guard_budget(const Bufs& b, const MoeDecodeWht* w, uint32_t m, Rule rule) {
+    KimiStepState tree{};
+    tree.tree_parent[0] = -1;
+    tree.tokens[m - 3] = 7;
+    tree.tokens[m - 2] = 42;
+    tree.tokens[m - 1] = 900;
+    const auto mask = edv_exact_rows({7, 42, 900}, tree.tokens, tree.tree_parent, m);
+    EXPECT(mask == (1u | (7u << (m - 3))), "marker mask M=%u", m);
+    Routing input{std::vector<uint32_t>(NP, DROP), std::vector<float>(NP)};
+    for (uint32_t r = 0; r < m; ++r) {
+        const auto group = (mask & (1u << r)) ? r : 1u;
+        for (uint32_t k = 0; k < K; ++k) {
+            input.ids[r * K + k] = group * K + k;
+            input.g[r * K + k] = 1.f / K;
+        }
+    }
+
+    // With four disjoint full rows the former guard left zero optional
+    // places. Cap 1 reproduces that selection with the single shared pin.
+    Launch arms[] = {{m, true, true, rule, m}, {m, true, true, rule, m, mask, 1},
+                     {m, true, true, rule, m, mask}};
+    const auto off = run<75>(b, w, input, arms[0]);
+    const auto starved = run<75>(b, w, input, arms[1]);
+    const auto fixed = run<75>(b, w, input, arms[2]);
+    for (uint32_t r = 0; r < m; ++r) {
+        const bool full = mask & (1u << r);
+        const auto& want = full ? starved : off;
+        EXPECT(rows_equal(want.out, fixed.out, r) &&
+               !std::memcmp(want.ids.data() + r * K, fixed.ids.data() + r * K, K * sizeof(uint32_t)) &&
+               !std::memcmp(want.g.data() + r * K, fixed.g.data() + r * K, K * sizeof(float)),
+               "guard budget M=%u r=%u", m, r);
+        if (full) {
+            EXPECT(row_live(fixed.ids, r) == K, "lost pin r=%u", r);
+        } else {
+            EXPECT(row_live(starved.ids, r) == 1 && row_live(fixed.ids, r) == (rule == Rule::Off ? K : 12u),
+                   "ordinary row M=%u r=%u", m, r);
+        }
+    }
+    float times[3][15];
+    for (unsigned it = 0; it < 18; ++it) for (unsigned j = 0; j < 3; ++j) {
+        const auto arm = (it + j) % 3;
+        float us;
+        run<75>(b, w, input, arms[arm], &us);
+        if (it >= 3) times[arm][it - 3] = us;
+    }
+    for (auto& arm : times) std::sort(arm, arm + 15);
+    std::printf("guard-budget M=%u markers=3 dynk=%d ordinary(off/starved/fixed)=%u/%u/%u "
+                "us(off/starved/fixed)=%.2f/%.2f/%.2f\n", m, int(rule != Rule::Off),
+                row_live(off.ids, 1), row_live(starved.ids, 1), row_live(fixed.ids, 1),
+                times[0][7], times[1][7], times[2][7]);
+}
+
+void check_guard_overlap(const Bufs& b, const MoeDecodeWht* w) {
+    Routing input{std::vector<uint32_t>(NP, DROP), std::vector<float>(NP)};
+    for (unsigned i = 0; i < 8 * K; ++i) {
+        input.ids[i] = i;
+        input.g[i] = 1.f / K;
+    }
+    // A mandatory pin shared with row 0 and a low-score pick from a marker
+    // are both free. The four ordinary drafts still get 36 private experts.
+    input.ids[4 * K] = 0;
+    input.ids[5 * K - 1] = 5 * K;
+    Launch L{8, true, true, Rule::Off, 8, 0xe1};
+    const auto got = run<75>(b, w, input, L);
+    EXPECT(unique_experts(got.ids, 8) == 4 * K + EDV_CAP && got.ids[4 * K] == 0 &&
+           got.ids[5 * K - 1] == 5 * K, "root and marker overlap charged against EDV");
+    // All full rows vote for the last ordinary slot. Those votes must
+    // not displace a higher-ranked pick of the ordinary row.
+    for (unsigned r : {0u, 5u, 6u, 7u}) input.ids[r * K + 15] = K + 15;
+    L.rule = Rule::Union;
+    for (bool edv : {false, true}) {
+        L.edv = edv;
+        const auto routed = run<75>(b, w, input, L);
+        for (unsigned k = 0; k < K; ++k)
+            EXPECT(routed.ids[K + k] == (k < 12 ? K + k : DROP), "guard vote displaced slot %u", k);
+    }
+}
+
+void check_guard_group_cost(const Bufs& b, const MoeDecodeWht* w) {
+    Routing input{std::vector<uint32_t>(NP, DROP), std::vector<float>(NP)};
+    // Six full rows and two ordinary rows share expert 0. Its two votes
+    // put it ahead of row eight's four private picks in the reuse plan.
+    for (unsigned r = 0; r < 9; ++r) {
+        for (unsigned k = 0; k < K; ++k) {
+            const unsigned i = r * K + k;
+            input.ids[i] = k == (r == 8 ? 4u : 0u) ? 0u : i;
+            input.g[i] = k < 4 ? 0.21875f : 0.125f / 12;
+        }
+    }
+    Launch L{9, true, false, Rule::Gate, 9, 0x3f};
+    const auto gate = run<75>(b, w, input, L);
+    L.rule = Rule::Union;
+    const auto aware = run<75>(b, w, input, L);
+    EXPECT(gate.groups == 1 + 6 * 15 + 2 * 3 + 4 && gate.ids[8 * K + 4] == DROP &&
+           aware.groups == gate.groups && aware.ids == gate.ids && aware.g == gate.g,
+           "guarded reuse added a second group for expert 0");
+}
+
 void check_special_rows(const Bufs& b, const MoeDecodeWht* w) {
     // The marker and its child have disjoint expert sets, exceeding the EDV cap
     // together with the root. The sibling's mass is concentrated in four slots.
@@ -579,6 +680,12 @@ int main() {
 #ifdef KIMI_HAS_PREFILL_V7
     EXPECT(moe_dec_prewht_on(w) && moe_dec_postwht_mask(w), "synthetic layer must verify both WHT sides");
     if (g_fail) return 1;
+#endif
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    check_guard_overlap(b, w);
+    check_guard_group_cost(b, w);
+    for (unsigned m : {5u, 6u, 8u, 10u, 12u, 16u})
+        for (Rule rule : {Rule::Off, Rule::Union}) check_guard_budget(b, w, m, rule);
 #endif
     check_batch_levels(b);
     exactness<decode_dynk::percent(decode_dynk::kInitialLevel)>(b, nullptr, rng);

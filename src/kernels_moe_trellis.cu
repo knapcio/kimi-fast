@@ -6,6 +6,7 @@
 //   4. Fast trellis_k2 (K2=4, BOOK_PMUL1X_F16) Shared MLP (FFN_TP6 = 1024, >= 220 GB/s!)
 //   5. Prefill TP6 k1p5 MoE (bm = 64 WITH PF_WT_DB = true!)
 #include "kimi_kernels.cuh"
+#include "edv_special.h"
 #include "moe_fc1_btab.cuh"
 #include "kimi_ptx.cuh"
 #include <cstdlib>
@@ -174,7 +175,8 @@ __device__ __forceinline__ void moe_dec_pack_warp(
 //     picks by the biased score but the gates are unbiased sigmoid values, so slot 0 is not necessarily the
 //     largest gate; pinning the argmax keeps kept_sum > 0 whenever the row has any positive gate.
 //     Every other expert of the draft-row union is ranked by EDV(e) = sum_r path_prob[r] * g[r][e] (rows in
-//     ascending order) DESC, expert id ASC, and the first max_u - |pinned| are kept. Draft rows keep each pick
+//     ascending order) DESC, expert id ASC. Keep the first max_u minus charged pins. In a guarded window the
+//     root and other full rows are outside the budget, even for experts shared with drafts. Draft rows keep each pick
 //     whose expert is kept, written back as moe_edv_renorm_gate(g, kept_sum, orig_sum) (renorm) or as the sanitized
 //     gate itself (!renorm, KIMI_TURBO_EDV_RENORM=0 builds); dropped picks become id
 //     0xFFFFFFFF (gate 0) in topk_ids / topk_gates, which the Down reducers already skip. Row 0 is never touched,
@@ -224,7 +226,7 @@ __device__ __forceinline__ void moe_edv_filter(
     }
     const uint32_t pin_k = (best_b != 0u) ? best_k : 0u;
 #if KIMI_TURBO_EDV_SPECIAL_GUARD
-    // Exact rows pin their union before the candidate budget and bypass gate rewriting.
+    // Exact rows pin their union and bypass gate rewriting.
     const bool exact = r == 0u || (exact_rows & (1u << r)) != 0u;
 #else
     const bool exact = r == 0u;
@@ -269,7 +271,13 @@ __device__ __forceinline__ void moe_edv_filter(
         s_cscore[slot] = score;
         s_cexp[slot]   = e;
     }
-    const uint32_t n_pinned = uint32_t(__syncthreads_count(is_owner && pinned));
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+    // Charge a distinct mandatory pick only if no full row already reads it.
+    const bool charge = edv_charge_pin(is_owner, pinned, info, exact_rows);
+#else
+    const bool charge = is_owner && pinned;
+#endif
+    const uint32_t n_pinned = uint32_t(__syncthreads_count(charge));
     if (is_owner && !pinned) {
         // Rank by (EDV desc, expert id asc); the candidate list order does not affect the count.
         const uint32_t budget = (max_u > n_pinned) ? (max_u - n_pinned) : 0u;
@@ -316,7 +324,7 @@ __device__ __forceinline__ float moe_dynk_row_sum(float v) {
 }
 
 // Each eligible slot sums the gates of the slots ahead of it. The row thus takes the shortest
-// sufficient prefix in (root, number of voting rows, gate, smaller expert ID, smaller slot) order.
+// sufficient prefix by reuse priority, gate, smaller expert ID and smaller slot.
 __device__ __forceinline__ bool moe_dynk_prefix(uint32_t k, uint32_t e, float g, uint32_t priority,
                                                 float total, uint32_t pct) {
     float before = 0.0f;
@@ -370,7 +378,7 @@ template <bool UnionAware>
 __device__ __forceinline__ void moe_decode_dynk_filter(
     uint32_t tid, uint32_t M, uint32_t exact_rows, uint32_t level,
     uint32_t* __restrict__ topk_ids, float* __restrict__ topk_gates,
-    uint32_t* votes, uint32_t* counts, uint32_t& e, float& g)
+    uint32_t* votes, uint32_t* counts, uint32_t& e, float& g, [[maybe_unused]] bool continuation = false)
 {
     const uint32_t r = tid >> 4u, k = tid & 15u;
     const uint32_t pct = decode_dynk::percent(level);
@@ -403,7 +411,13 @@ __device__ __forceinline__ void moe_decode_dynk_filter(
         if (keep) atomicOr(votes + e, 1u << r);
         __syncthreads();
         const uint32_t rows = live ? votes[e] : 0u;
-        const uint32_t priority = decode_dynk::priority(rows, __popc(rows));
+        uint32_t priority = decode_dynk::priority(rows, __popc(rows));
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
+        // Keep full routes available even with no draft votes. Only filtered
+        // rows vote on reuse order, so repeated markers cannot promote a pick.
+        const uint32_t free_rows = edv_free_rows(exact_rows, continuation);
+        if (free_rows) priority = (rows != 0u) + __popc(rows & ~free_rows);
+#endif
         const bool prefix = moe_dynk_prefix(k, e, gv, priority, total, pct);
         const float mass = moe_dynk_row_sum(prefix ? gv : 0.0f);
         const bool tight = keep && !decode_dynk::enough(ahead, total, pct);
@@ -412,6 +426,8 @@ __device__ __forceinline__ void moe_decode_dynk_filter(
         const bool can_reuse = filter && decode_dynk::enough(mass, total, pct);
         const bool can_tighten = filter && decode_dynk::enough(tight_mass, total, pct);
         const bool owner = keep && uint32_t(__ffs(rows)) == r + 1u;
+        // Full rows keep every pick in every plan. Their union entry cancels
+        // in the deltas, but a ninth user still costs a second dispatch group.
         const auto plan = moe_dynk_choose(tid, e, rows, owner, can_tighten ? tight : keep,
                                           can_reuse ? prefix : keep, counts, deltas);
         if (plan == MoeDynkPlan::Reuse && can_reuse) {
@@ -856,7 +872,9 @@ __global__ void moe_dynk_segments_kernel(uint32_t* ids, float* gates, const deco
     for (uint32_t i = tid; i < KIMI_EXPERTS; i += blockDim.x) votes[i] = counts[i] = 0;
     __syncthreads();
     const auto level = decode_dynk::row_level(seg.level, (seg.deeper >> row) & 1u);
-    moe_decode_dynk_filter<true>(tid, seg.rows, seg.exact, level, ids, gates, votes, counts, e, g);
+    // Only continuation tiles have a parent above zero for their first row.
+    moe_decode_dynk_filter<true>(tid, seg.rows, seg.exact, level, ids, gates, votes, counts, e, g,
+                                 (seg.deeper & 1u) != 0u);
 }
 
 void launch_moe_dynk_segments(uint32_t* ids, float* gates, const decode_dynk::Segment* segments,
