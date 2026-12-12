@@ -130,7 +130,7 @@ attention on tensor cores and prefill KDA in FP16 ([internals.md](internals.md#-
 Row `0` of every verify step keeps full routing, but the accepted draft tokens and the bonus token come from
 approximate rows, so `--turbo` output can differ from the default mode.
 
-**What is checked for each release** (`v1.6.0`):
+**What is checked for each release** (`v1.6.0`, plus the tool-call gate since `v1.6.1`):
 
 | Check | Result |
 |---|---|
@@ -138,6 +138,7 @@ approximate rows, so `--turbo` output can differ from the default mode.
 | `2` identical-text sentinels of `speedbench quick` | `2/2` |
 | RealMark lane 1 (`16` multi-turn tool-call tasks at about `105K` context) | `16/16` tasks, `985.3–992.1` points over two runs on `af23458` and `b3254c3` (default mode on the release build: `979.1`) |
 | Needle retrieval (`5` needles at `31.9K` and `126.9K` tokens of context, `b3254c3`) | `5/5` and `5/5` |
+| Tool-call gate (`probe.py --gate`, thinking disabled): the two reproducer requests `5` times each, then the `8`-call set over HTTP and SSE (new in `v1.6.1`) | `v1.6.1`: `5/5` and `5/5`, `8/8` (`v1.6.0`: `0/5` and `0/5`, `7/8`) |
 
 **The special-token guard.** Some tokens switch the model's output mode, for example the marker that ends the
 thinking block. The rows that read such a control token, and their direct children, decide what comes right after
@@ -147,6 +148,21 @@ each draft row's experts gave an empty answer after the end-of-thinking token on
 those rows, under both EDV and expert pruning. With the guard every tested setting passed `30/30`
 ([benchmarks.md](benchmarks.md#v160-results)). The guard does not prove that a pruned row can never change an
 answer elsewhere. It covers the one failure we observed, whose exact cause (which row, which logits) was not traced.
+
+**What went wrong in `v1.6.0 --turbo`, and the tool-call gate.** The guard itself caused a regression in `v1.6.0`.
+With thinking disabled, `--turbo` committed a control token (`<|close|>think<|sep|>`) inside a tool-call header
+(`call tool="catalog_find` and then the marker instead of the closing quote), and the client received one tool call
+with an empty name and arguments next to the correct one. Measured on the GPU: in the failing step the guard pinned
+rows `0`, `1` and `2`, and their experts counted against the cap of `36` distinct experts that the other draft rows
+share. With the mandatory picks they used `37.55` distinct experts on average, so in `52` of `92` MoE layers no slot
+was left. The row that had to produce the closing quote kept `5.27` of `16` experts on average (`40.3%` of its gate
+mass; one expert in `6` layers), and the marker beat the quote by a logit margin of `1.19`. In `v1.6.1` pinned rows no
+longer use up that budget: the row keeps `13.5` experts (`89%` of its gate mass) and the quote wins by `+14.4` and
+`+12.3` on the two variants of the request. The problem was found with an independent tool-call probe, and its gate
+(`probe.py --gate`, table above) is part of the `--turbo` release checks since `v1.6.1`. On a deliberately hard set of
+`64` requests (not an estimate of how often this happens in normal use), `v1.6.0 --turbo` returned `56/64` exact tool
+calls with five empty-name calls, and `v1.6.1` returned `64/64`. The default mode returned `8/8` on the `8`-call set
+in `v1.6.0` and runs the same device code in `v1.6.1`; `v1.5.2 --turbo` returned `8/8`.
 
 **Not measured for `--turbo`.** KL divergence against the default mode or against a reference engine, full
 benchmark suites, and image input. Run your own quality gate before you rely on `--turbo`.

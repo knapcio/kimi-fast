@@ -4,6 +4,7 @@ All notable milestones for `kimi-fast` are recorded here. Component measurements
 
 | Release | Date | Cold Boot (6× Spark) | 6× Spark `speedbench` (`ALL` med / geo) | Highlights |
 |---|---|---:|---:|---|
+| [v1.6.1](#v161-2026-12-12) | 2026-12-12 | — (not reported) | default unchanged (same device code as `v1.6.0`) | Patch release for `--turbo` tool calls: rows pinned by the special-token guard no longer use up the expert budget of the other draft rows, so no control token lands inside a tool-call header with thinking disabled (reproducers `0/5` → `5/5`, `8`-call set `7/8` → `8/8` over HTTP and SSE, hard `64`-call probe `56/64` → `64/64`); new tool-call gate in the `--turbo` release checks; default mode unchanged; new `--turbo` startup agreement and NVMe prefix-cache key |
 | [v1.6.0](#v160-2026-12-11) | 2026-12-11 | — (not reported) | **`35.16` / `35.98`** *(opt-in `--turbo`: **`45.70` / `45.52`**)* | Image input (base64 PNG / JPEG with a one-time `vision.kimi` pack), three prefix-cache serving features on by default, adaptive wide-copy bets (lossless: RealMark lane 1 `948.2 → 979.1` points, `-3.9%` wall time), new prefill DSA thresholds (cold prefill `+2.0%` to `+4.2%` at `14K–58K` tokens), two-tier local MLA mirror to `32,768` tokens (one-stream step at `32K` `85.2 → 81.8 ms`, `270` instead of `432 MiB` per rank), adaptive draft-row expert pruning with a special-token guard in `--turbo` (`quick` `+4.9%`, RealMark lane 1 `972.9 → 991.5` points at `42.1 tok/s` in `461.3 s`); default `quick` `+0.1%`, `speedbench load` `C=16` `72.6 → 74.1 tok/s`; `30/30` guard in both modes; new startup agreement and NVMe prefix-cache keys |
 | [v1.5.2](#v152-2026-12-11) | 2026-12-11 | — (not re-measured) | **`35.14` / `35.82`** *(opt-in `--turbo`: **`43.58` / `44.29`**)* | Intermediate release: wide verify steps on the decode kernels by default, local MLA mirror from `2,304` tokens, L2 prefetch while collectives wait, leaner prefill and fused decode norms; one-stream step `2.2–3.9 ms` shorter at `2.3K–6.5K` context, `speedbench load` `C=2..16` `+4.9%` to `+11.3%` tok/s with `26–66%` shorter median TTFT (`C=16`: `11.1 → 3.77 s`), cold `32K` prefill `917.2 tok/s` (`+1%`), RealMark lane 1 `940.8 → 948.2` (`--turbo` `972.9`); `quick` `-0.2%` (`27/30` outputs identical to `v1.5.1`); `30/30` guard in both modes; new default NVMe prefix-cache key |
 | [v1.5.1](#v151-2026-12-10) | 2026-12-10 | `21–25 s` cluster to healthy (`about 23 s` `--turbo`) | **`35.21` / `35.63`** *(opt-in `--turbo`: **`44.03` / `44.43`**)* | First announced release after `v1.4.0` (includes `v1.5.0`). Faster lossless kernels as the default build (MLA key tiles and padded pitch, DSA key registers and score tree, union bitmap, KDA linear chain, exact decode / prefill KDA kernels, fused residual epilogues, drafter K/V in one call, tiled drafter attention, fused epilogues), local MLA mirror and slimmer collectives on the long-context path, short-prompt estimator prior up to `16,384` tokens, recommended k1p5-tuned public drafter, `--turbo` tensor-core MLA / DSA and FP16 prefill KDA; `quick` `+7.0%` over `v1.4.0` (`--turbo` `+7.3%`), steady `C=1..16` `40.9 / 55.6 / 68.8 / 89.1 / 97.2 tok/s`, RealMark lane 1 score `940.8` at `33.9 tok/s`; `30/30` guard in both modes; default-mode outputs identical to `v1.5.0` with the same drafter; startup agreement `KIMIV819` |
@@ -50,15 +51,83 @@ boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that ru
 
 ---
 
+## v1.6.1 (2026-12-12)
+
+`v1.6.1` is a patch release that fixes a `--turbo` regression of `v1.6.0`: with thinking disabled, `--turbo` could
+commit a control token inside a tool-call header. The default (lossless) mode was never affected and is unchanged:
+its device code is identical to `v1.6.0`. `v1.5.2 --turbo` was not affected either.
+
+All `v1.6.1` numbers were measured on `2026-12-12` on the same 6× DGX Spark cluster at `T=0`, with an independent
+tool-call probe (`probe.py`).
+
+### What happened in `v1.6.0 --turbo`
+
+- **Symptom.** With thinking disabled, a control token (`<|close|>think<|sep|>`) was committed inside a tool-call
+  header: `call tool="catalog_find` followed by the marker instead of the closing quote. The client received one tool
+  call with an empty name and arguments next to the correct one.
+- **Cause, measured on the GPU.** In the failing verify step, rows `0`, `1` and `2` were pinned by the special-token
+  guard (`KIMI_TURBO_EDV_SPECIAL_GUARD`). Their experts counted against the cap of `36` distinct experts per MoE layer
+  that the other draft rows share (Foveated-EDV). With the mandatory picks they used `37.55` distinct experts on
+  average, above the cap; in `52` of `92` MoE layers no slot was left for the other rows. The row that had to produce
+  the closing quote kept `5.27` of its `16` experts on average (`40.3%` of its gate mass; in `6` layers only one
+  expert). Its logit margin of the quote over the marker was `-1.19`, so the marker won.
+- **With the fix** the same row keeps `13.5` experts (`89%` of its gate mass), and the margin is `+14.4` (letter-O
+  variant of the request) and `+12.3` (digit-0 variant).
+- The issue was found with an independent tool-call probe.
+
+### Changes
+
+**`--turbo`**
+
+- **Pinned rows outside the expert budget** (`work/a151-n20-turbo-guard-budget`). Rows that the special-token guard
+  pins to their full top-16 (and, in such a step, the root row) no longer count against the cap of `36` distinct
+  experts of the other draft rows, and they cast no reuse votes in adaptive expert pruning. The other draft rows get
+  the full budget again. Without pinned rows the filter works as in `v1.6.0`.
+- **`KIMI_TURBO_CONTROL_VETO`** (new build switch, default `0`): experimental, off, known defects (branch-binding of a
+  pending veto, veto on fully routed rows, rank-local readback failure): do not enable. It would defer a control token
+  won by a draft row to a root-only step. With the budget fix in place it changed no decision in measurement and
+  nearly doubled the time of tool-call requests. With `0` none of its code is compiled
+  ([docs/v151-switches.md](docs/v151-switches.md)).
+
+**Release checks**
+
+- **Tool-call gate for `--turbo`.** `probe.py --gate` runs the two reproducer requests `5` times each, then the
+  `8`-call tool-call set over HTTP and SSE. It is now part of the `--turbo` release checks
+  ([docs/quality.md](docs/quality.md#5---turbo-quality)).
+
+### Measured
+
+| | `v1.6.0 --turbo` | **`v1.6.1 --turbo`** |
+|---|---:|---:|
+| The two reproducer requests (`5` repeats each, cold cache) | `0/5` / `0/5` | **`5/5` / `5/5`** |
+| Tool-call set (`8` calls, HTTP and SSE) | `7/8` | **`8/8`** (exact copies `4/4`) |
+| Hard probe set (`64` requests), exact tool calls | `56/64` (five calls with an empty name) | **`64/64`** |
+
+- The `64`-request set was built to be hard. It is not an estimate of how often the problem occurs in normal use.
+- On the `8`-call set, the default mode (`v1.6.0`) and `v1.5.2 --turbo` returned `8/8`.
+- Turbo speed: see v161_numbers.
+- **Default mode.** A SASS comparison of the two libraries finds `543` of `548` kernels identical to `v1.6.0`. The
+  `5` that differ are the `--turbo` expert filters (Foveated-EDV and adaptive pruning, one-stream and batched), which
+  run only with `--turbo`, so the default mode runs the same device code. Its numbers are those of `v1.6.0`.
+
+### Compatibility and upgrade notes
+
+- **Startup agreement, `--turbo`.** The digest layout stays `KIMIV819`. Under `--turbo` the decision-policy word gains
+  bit `31` (turbo control policy) and the exchanged control-token record starts with a policy word in front of the ID
+  bitmap, so a `v1.6.0 --turbo` rank does not start with a `v1.6.1 --turbo` rank.
+- **Startup agreement, default mode.** Unchanged: the default build's digest crc is still `0x2b7bd2e6`. Upgrade all
+  6 ranks together anyway.
+- **NVMe prompt cache.** `--turbo` entries now include the control policy, so `--turbo` starts with a cold disk cache
+  after the upgrade (fingerprint model in `bench/test_startup_digest_host`: `0x20ea3806` → `0xba8fb174`). The
+  default-mode fingerprint is unchanged (`0x80295202`): default entries written by `v1.6.0` stay valid.
+- **Unchanged:** `pack_v6` rank files, `vision.kimi`, the drafter, the API, `kimi-serve` and the library ABI
+  (`kimi_fast_init_edv_special`).
+
+---
+
 ## v1.6.0 (2026-12-11)
 
-> **Known issue in `--turbo` (found 2026-12-12, fix planned for `v1.6.1`).** With thinking disabled, `--turbo` can emit a
-> malformed tool call: a control token is committed in the middle of the call header, and the client receives one tool
-> call with an empty name and arguments next to the correct one. On a deliberately hard 64-call probe set (not an estimate of how often users hit it) `v1.6.0 --turbo` returned `56/64`
-> exact tool calls. On the 8-call set where the problem was found, `v1.6.0 --turbo` returned `7/8`, while the default
-> (lossless) mode and `v1.5.2 --turbo` returned `8/8`.
-> Cause: rows pinned by the new special-token guard count against the shared expert budget of the other draft rows.
-> Until `v1.6.1`, use the default mode for tool calling.
+> **Known issue in `--turbo`:** malformed tool calls with thinking disabled, fixed in [`v1.6.1`](#v161-2026-12-12).
 
 `v1.6.0` adds image input, turns on three prefix-cache serving features by default, sizes wide-copy verify steps
 per sequence, reads long prompts faster, extends the local MLA mirror to `32,768` tokens with less memory reserved at
