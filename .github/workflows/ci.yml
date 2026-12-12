@@ -32,10 +32,14 @@ jobs:
         with:
           workspaces: front
 
+      - name: Install libpng headers (image input is a default feature)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpng-dev
+
       - name: Run cargo test --locked
         run: |
           rustc --version
           cargo test --locked
+          cargo test --locked --no-default-features
 
   host-spec-tests:
     name: Host tests (no CUDA)
