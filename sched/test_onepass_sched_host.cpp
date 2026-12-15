@@ -19,21 +19,6 @@
 #include <utility>
 #include <vector>
 
-#if KIMI_PREFILL_SUPERCHUNK
-#include <cstdlib>
-#include <new>
-static bool count_allocations = false;
-static size_t step_allocations = 0;
-static size_t fail_nth_allocation = 0;
-void* operator new(size_t n) {
-    if (count_allocations) ++step_allocations;
-    if (fail_nth_allocation && --fail_nth_allocation == 0) throw std::bad_alloc();
-    if (void* p = std::malloc(n ? n : 1)) return p;
-    throw std::bad_alloc();
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-#endif
 
 static int g_failures = 0;
 
@@ -67,9 +52,6 @@ EnginePtr make_engine(uint32_t kda_slots, uint32_t world = 1u, uint32_t rank = 0
     cfg.kda_slab_slots = kda_slots;
     SchedEngine* raw = nullptr;
     if (sched_v7_init(&cfg, &raw) != SCHED_OK) raw = nullptr;
-#if KIMI_PREFILL_SUPERCHUNK
-    if (raw && sched_v7_reserve_prefill_prefix(raw) != SCHED_OK) { sched_v7_free(raw); raw = nullptr; }
-#endif
     return EnginePtr(raw, sched_v7_free);
 }
 
@@ -94,9 +76,6 @@ bool chunk_step(SchedEngine* e, uint32_t sid, uint32_t pos, uint32_t len) {
     uint32_t slot = SCHED_INVALID_SLOT, need = 0;
     if (sched_v7_c1_prepare_step(e, sid, pos + len, 1u, 1u, &slot, &need, 0) != SCHED_OK) return false;
     const uint32_t reg = ((pos + len) % kPage == 0u) ? 1u : 0u;
-#if KIMI_PREFILL_SUPERCHUNK
-    sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
-#endif
     return sched_v7_c1_finalize_step(e, sid, nullptr, len, 1u, reg, slot, 0) == SCHED_OK;
 }
 
@@ -104,48 +83,16 @@ bool chunk_step(SchedEngine* e, uint32_t sid, uint32_t pos, uint32_t len) {
 // then the rest of the pass as a chunk. Returns the pass length taken, 0 on a rejection.
 uint32_t one_pass_step(SchedEngine* e, uint32_t sid, uint32_t pos, const SchedV7C1PrefillPass& pass, RunResult& r) {
     if (pass.n_ckpt == 0u) return chunk_step(e, sid, pos, pass.len) ? pass.len : 0u;
-#if KIMI_PREFILL_SUPERCHUNK
-    struct StagedPrefix {
-        SchedEngine* e;
-        bool active;
-        ~StagedPrefix() {
-            if (active) {
-                count_allocations = false;
-                CHECK(step_allocations == 0u);
-                sched_v7_discard_staged_prefix(e);
-            }
-        }
-    } stage{e, pass.len > kMaxChunk};
-    step_allocations = 0;
-    count_allocations = stage.active;
-#endif
     uint32_t slot = SCHED_INVALID_SLOT, need = 0, merged = 0, pages_before = 0;
     uint32_t slots[SCHED_V7_C1_MAX_KDA_CKPTS] = {};
     if (sched_v7_c1_prepare_prefill_pass(e, sid, pos + pass.chunk, pos + pass.len, pass.n_ckpt, &slot, &need, slots,
                                          &merged, &pages_before, 0) != SCHED_OK) {
         return 0u;
     }
-#if KIMI_PREFILL_SUPERCHUNK
-    sched_v7_reclaim_retired_slots(e, sched_v7_current_epoch(e));
-#endif
     if (merged == 0u) {
         const uint32_t reg = ((pos + pass.chunk) % kPage == 0u) ? 1u : 0u;
         return sched_v7_c1_finalize_step(e, sid, nullptr, pass.chunk, 1u, reg, slot, 0) == SCHED_OK ? pass.chunk : 0u;
     }
-#if KIMI_PREFILL_SUPERCHUNK
-    if (stage.active) {
-        CHECK(sched_v7_stage_prefill_prefix(e, sid, 0) == SCHED_ERR_INVALID_ARG);
-        const auto count = e->prefix_cache.nodes.size();
-        const auto next = e->prefix_cache.next_node_id;
-        if (sched_v7_stage_prefill_prefix(e, sid, pos + pass.len) != SCHED_OK) return 0u;
-        // A rejected pass must expose no new nodes before the normal plan retries it.
-        sched_v7_discard_staged_prefix(e);
-        CHECK(e->prefix_cache.nodes.size() == count && e->prefix_cache.next_node_id == next);
-        if (sched_v7_stage_prefill_prefix(e, sid, pos + pass.len) != SCHED_OK) return 0u;
-        CHECK(sched_v7_c1_finalize_step(e, sid, nullptr, pass.len + kPage, 1u, 1u, slot, 0) != SCHED_OK);
-        CHECK(e->seqs[sid].committed_pos == pos);
-    }
-#endif
     r.merged++;
     uint32_t at = pos;
     for (uint32_t i = 0; i < pass.n_ckpt; i++) {
@@ -189,9 +136,6 @@ RunResult prefill(SchedEngine* e, const std::vector<uint32_t>& prompt, bool one_
             len = chunk_step(e, sid, pos, len) ? len : 0u;
         } else {
             auto pass = sched_v7_c1_prefill_pass(pos, n, n, kMaxChunk, false, &kLimits);
-#if KIMI_PREFILL_SUPERCHUNK
-            if (super) pass = sched_v7_c1_superchunk(pass, pos, n, kMaxChunk, kLimits);
-#endif
             len = one_pass_step(e, sid, pos, pass, r);
         }
         if (len == 0u) break;
@@ -441,44 +385,6 @@ void test_shrink_equals_chunk_prepare() {
     }
 }
 
-#if KIMI_PREFILL_SUPERCHUNK
-void test_reservation_failure() {
-    auto e = make_engine(12u);
-    CHECK(e);
-    if (!e) return;
-    sched_v7_release_prefill_prefix(e.get());
-    fail_nth_allocation = 80;
-    CHECK(sched_v7_reserve_prefill_prefix(e.get()) == SCHED_ERR_OOM);
-    fail_nth_allocation = 0;
-    sched_v7_release_prefill_prefix(e.get());
-    const auto run = prefill(e.get(), make_prompt(18000u, 153u), true);
-    CHECK(run.done && run.max_pass <= kMaxChunk && !run.chain.empty());
-}
-
-void test_staged_interval() {
-    auto e = make_engine(12u);
-    CHECK(e);
-    if (!e) return;
-    uint32_t sid[2], slot[2], need;
-    for (unsigned i = 0; i < 2; ++i) {
-        const auto tokens = make_prompt(2 * kPage, i);
-        SchedPrefixMatch pm{};
-        CHECK(sched_v7_seq_create(e.get(), tokens.data(), 2 * kPage, 1, 0, 0, &sid[i], &pm) == SCHED_OK);
-        CHECK(sched_v7_c1_prepare_step(e.get(), sid[i], 2 * kPage, 1, 1, &slot[i], &need, 0) == SCHED_OK);
-    }
-    CHECK(sched_v7_stage_prefill_prefix(e.get(), sid[0], 0) == SCHED_ERR_INVALID_ARG);
-    CHECK(sched_v7_stage_prefill_prefix(e.get(), sid[0], kPage) == SCHED_OK);
-    auto finalize = [&](unsigned i, uint32_t count) {
-        return sched_v7_c1_finalize_step(e.get(), sid[i], nullptr, count, 1, 1, slot[i], 0);
-    };
-    CHECK(finalize(1, kPage) == SCHED_ERR_STATE && finalize(0, 2 * kPage) == SCHED_ERR_STATE);
-    CHECK(e->seqs[sid[0]].committed_pos == 0 && e->seqs[sid[1]].committed_pos == 0);
-    CHECK(e->prefix_cache.nodes.empty() && e->prefix_cache.next_node_id == 1);
-    CHECK(finalize(0, kPage) == SCHED_OK);
-    sched_v7_discard_staged_prefix(e.get());
-    CHECK(finalize(1, kPage) == SCHED_OK);
-}
-#endif
 
 #if KIMI_PARTIAL_TIP_CACHE
 void test_partial_tips() {
@@ -828,21 +734,6 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc != 1) return 2;
-#if KIMI_PREFILL_SUPERCHUNK
-    test_reservation_failure();
-    test_staged_interval();
-    for (auto slots : {12u, 32u}) {
-        auto a = make_engine(slots), b = make_engine(slots);
-        if (!a || !b) return 1;
-        const auto prompt = make_prompt(180000u, 153u);
-        const auto ref = prefill(a.get(), prompt, true), wide = prefill(b.get(), prompt, true, nullptr, true);
-        std::printf("  superchunk: slots=%u done=%d/%d passes=%u/%u kda=%u/%u kv=%u/%u blocks=%zu/%zu\n",
-                    slots, ref.done, wide.done, ref.passes, wide.passes, ref.kda_used, wide.kda_used,
-                    ref.kv_used, wide.kv_used, ref.chain.size(), wide.chain.size());
-        CHECK(ref.max_pass <= kMaxChunk && wide.max_pass > kMaxChunk);
-        CHECK(wide.done && same_outcome(ref, wide) && wide.passes < ref.passes);
-    }
-#endif
 #if KIMI_PARTIAL_TIP_CACHE
     test_partial_tips();
     test_tip_registration_collision();

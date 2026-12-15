@@ -4,8 +4,8 @@
 #ifndef KIMI_B18_SLAB
 #define KIMI_B18_SLAB 0
 #endif
-#if KIMI_B18_SLAB && (KIMI_B18_SLAB != 1 || KIMI_AST_DEC_SLAB != 2)
-#error "KIMI_B18_SLAB=1 needs KIMI_AST_DEC_SLAB=2"
+#if KIMI_B18_SLAB && KIMI_B18_SLAB != 1
+#error "KIMI_B18_SLAB must be 0 or 1"
 #endif
 
 namespace kimi::slab18 {

@@ -5,21 +5,21 @@
 // Every rank runs its own scheduler and drafter and must take the same decisions for the same inputs, so the engine
 // compares this value at startup (StartupDigest.sched_policy_version, outside the NVMe fingerprint). The base value is
 // 18 with the wide-copy gate on and 19 with it off. Bits 26..28 also select the cache-policy revision.
-// Each switch occupies its own bits above the low byte.
+// Each switch occupies its own bits above the low byte. Bits 8..15, 24 and 25 belonged to build switches removed
+// after v1.8.0 (named below). They stay reserved and are always 0.
 //   bit 8       KIMI_BATCH_SAM_SKELETON_FLOOR  batched copy drafting takes a skeleton (identifier-renaming) match only
 //                                              over the longest skeleton window (spec_boost/seq_sam.hpp)
 //   bit 9       KIMI_BATCH_DRAFT_TRIM          batched steps trim weak fused draft-tree tails before verification
-//                                              (dspark_tree/batch_draft_trim.h)
 //   bit 10      KIMI_HORIZON_CONF_FLOOR        the dynamic C=1 verify horizon may go below three rows (down to the root)
 //                                              when every root child is weak (spec_boost/spec_horizon.hpp)
 //   bit 11      KIMI_DSPARK_CTX_WITH_TIP       a C=1 prefix hit restores the drafter's KV window saved with the radix
-//                                              tip (dspark_tree/tip_window.hpp; default in include/kimi_dspark_tip.h)
+//                                              tip
 //   bit 12      KIMI_LONE_DECODER_FAST_PATH    a lone decoder with resident peers (or a decode-only burst of one) runs
 //                                              the C=1 path (its arithmetic difference: StartupDigest switch_flags)
 //   bit 13      KIMI_TREE_D2_SIBLING           C=1 verify trees reserve a calibrated depth-2 runner-up
 //                                              (dspark_tree/d2_sibling.h)
 //   bit 14      KIMI_TREE_DEEP_CHAIN           greedy C=1 trees take conditional depth priors and may continue the main
-//                                              chain past the drafter block (dspark_tree/deep_chain.hpp)
+//                                              chain past the drafter block
 //   bit 15      KIMI_SHORT_SUFFIX_DECODE_PASS  C=1 sharded tails of 1..16 tokens run as decode passes (chunk planning)
 //   bits 16..23 KIMI_WIDE_COPY_MIN_MATCH       when it is not 16 (8..64, spec_boost/copy_index.hpp): the wide-copy
 //                                              gate's threshold
@@ -43,7 +43,6 @@
 #pragma once
 
 #include "cold_prefix.h"
-#include "../include/kimi_dspark_tip.h"
 #include "../include/kimi_policy_switch.h"
 
 #include <stdint.h>
@@ -57,56 +56,11 @@
 #ifndef KIMI_WIDE_COPY_MIN_MATCH
 #define KIMI_WIDE_COPY_MIN_MATCH 16  // default also in spec_boost/copy_index.hpp
 #endif
-#ifndef KIMI_BATCH_SAM_SKELETON_FLOOR
-#define KIMI_BATCH_SAM_SKELETON_FLOOR 0  // default also in spec_boost/seq_sam.hpp
-#endif
-#if KIMI_BATCH_SAM_SKELETON_FLOOR != 0 && KIMI_BATCH_SAM_SKELETON_FLOOR != 1
-#error "KIMI_BATCH_SAM_SKELETON_FLOOR must be 0 or 1"
-#endif
-#ifndef KIMI_BATCH_DRAFT_TRIM
-#define KIMI_BATCH_DRAFT_TRIM 0
-#endif
-#if KIMI_BATCH_DRAFT_TRIM != 0 && KIMI_BATCH_DRAFT_TRIM != 1
-#error "KIMI_BATCH_DRAFT_TRIM must be 0 or 1"
-#endif
-#ifndef KIMI_HORIZON_CONF_FLOOR
-#define KIMI_HORIZON_CONF_FLOOR 0  // default also in spec_boost/spec_horizon.hpp
-#endif
-#if KIMI_HORIZON_CONF_FLOOR != 0 && KIMI_HORIZON_CONF_FLOOR != 1
-#error "KIMI_HORIZON_CONF_FLOOR must be 0 or 1"
-#endif
-#ifndef KIMI_LONE_DECODER_FAST_PATH
-#define KIMI_LONE_DECODER_FAST_PATH 0
-#endif
-#if KIMI_LONE_DECODER_FAST_PATH != 0 && KIMI_LONE_DECODER_FAST_PATH != 1
-#error "KIMI_LONE_DECODER_FAST_PATH must be 0 or 1"
-#endif
-#ifndef KIMI_SHORT_SUFFIX_DECODE_PASS
-#define KIMI_SHORT_SUFFIX_DECODE_PASS 0
-#endif
-#ifndef KIMI_PREFILL_SUPERCHUNK
-#define KIMI_PREFILL_SUPERCHUNK 0
-#endif
-#ifndef KIMI_PACKED_PREFILL
-#define KIMI_PACKED_PREFILL 0
-#endif
 #ifndef KIMI_REPL_HEAD_DEMOTE
 #define KIMI_REPL_HEAD_DEMOTE 1  // docs/v151-switches.md, bit 26
 #endif
 #ifndef KIMI_PARTIAL_TIP_CACHE
 #define KIMI_PARTIAL_TIP_CACHE 1  // docs/v151-switches.md, bit 27; default also in sched/prefill_plan.h
-#endif
-#ifndef KIMI_TREE_D2_SIBLING
-#define KIMI_TREE_D2_SIBLING 0  // default also in dspark_tree/kimi_dspark_tree.h
-#endif
-#if KIMI_TREE_D2_SIBLING != 0 && KIMI_TREE_D2_SIBLING != 1
-#error "KIMI_TREE_D2_SIBLING must be 0 or 1"
-#endif
-#ifndef KIMI_TREE_DEEP_CHAIN
-#define KIMI_TREE_DEEP_CHAIN 0
-#endif
-#if KIMI_TREE_DEEP_CHAIN != 0 && KIMI_TREE_DEEP_CHAIN != 1
-#error "KIMI_TREE_DEEP_CHAIN must be 0 or 1"
 #endif
 #ifndef KIMI_PREFILL_NEAR_TAIL_CKPT
 #define KIMI_PREFILL_NEAR_TAIL_CKPT 0  // default also in sched/prefill_plan.h
@@ -141,17 +95,7 @@
 
 // The switch bits of this build (the run-time admission cap is added by sched_v7_decision_policy_version).
 #define SCHED_V7_POLICY_SWITCH_BITS                                                                                   \
-    (((KIMI_BATCH_SAM_SKELETON_FLOOR) ? SCHED_V7_POLICY_BIT_SKELETON_FLOOR : 0u) |                                    \
-     ((KIMI_BATCH_DRAFT_TRIM) ? SCHED_V7_POLICY_BIT_DRAFT_TRIM : 0u) |                                                \
-     ((KIMI_HORIZON_CONF_FLOOR) ? SCHED_V7_POLICY_BIT_CONF_FLOOR : 0u) |                                              \
-     ((KIMI_DSPARK_CTX_WITH_TIP) ? SCHED_V7_POLICY_BIT_CTX_WITH_TIP : 0u) |                                           \
-     ((KIMI_LONE_DECODER_FAST_PATH) ? SCHED_V7_POLICY_BIT_LONE_DECODER : 0u) |                                        \
-     ((KIMI_TREE_D2_SIBLING) ? SCHED_V7_POLICY_BIT_TREE_D2_SIBLING : 0u) |                                            \
-     ((KIMI_TREE_DEEP_CHAIN) ? SCHED_V7_POLICY_BIT_TREE_DEEP_CHAIN : 0u) |                                            \
-     ((KIMI_SHORT_SUFFIX_DECODE_PASS) ? SCHED_V7_POLICY_BIT_SHORT_SUFFIX : 0u) |                                      \
-     SCHED_V7_POLICY_MIN_MATCH_BITS(KIMI_WIDE_COPY_MIN_MATCH) |                                                       \
-     ((KIMI_PREFILL_SUPERCHUNK) ? SCHED_V7_POLICY_BIT_SUPERCHUNK : 0u) |                                              \
-     ((KIMI_PACKED_PREFILL) ? SCHED_V7_POLICY_BIT_PACKED_PREFILL : 0u) |                                              \
+    (SCHED_V7_POLICY_MIN_MATCH_BITS(KIMI_WIDE_COPY_MIN_MATCH) |                                                       \
      ((KIMI_REPL_HEAD_DEMOTE) ? SCHED_V7_POLICY_BIT_REPL_HEAD_DEMOTE : 0u) |                                          \
      ((KIMI_PARTIAL_TIP_CACHE) ? SCHED_V7_POLICY_BIT_PARTIAL_TIP_CACHE : 0u) |                                        \
      ((KIMI_COALESCE_COLD_PREFIX) ? SCHED_V7_POLICY_BIT_COALESCE_COLD_PREFIX : 0u) |                                  \

@@ -107,18 +107,15 @@ struct Plan {
         early_lines = std::min(lines, std::min(budget, (16u << 20) - budget) / 128u);
     }
 
-#if KIMI_AST_ALTO
     // Separate storage and cursor set for the short, full-precision TP6 verifier.
     // Timing of hints only. Both portions use the stock traversal with 32 slices.
     void configure_short() {
-        static_assert(KIMI_AST_ALTO==1 || KIMI_AST_ALTO==2);
-        constexpr uint32_t first = (KIMI_AST_ALTO==1 ? 19u : 20u) << 19u;
-        constexpr uint32_t later = (KIMI_AST_ALTO==1 ? 10u : 15u) << 19u;
+        constexpr uint32_t first = 20u << 19u;
+        constexpr uint32_t later = 15u << 19u;
         static_assert(((first|later)%4096u)==0 && first+later<=(18u<<20u));
         early_lines = std::min(lines,first/128u);
         budget_lines = later/128u;
     }
-#endif
     Windows windows(Plan* device) const {
         if (!lines || !budget_lines) return {};
         return {{device, first_window}, {device, second_window}};

@@ -65,20 +65,16 @@ __device__ __forceinline__ void postwht_owner_of_row_split(uint32_t row, uint32_
     }
 }
 
-#if KIMI_AST_ZPACK
 __device__ __forceinline__ int ast_dzip_part(uint32_t p, uint32_t lane) {
     const int lo = int((p & 65535u) ^ 32768u) - 32768;
     const int hi = int(((p - uint32_t(lo)) >> 16u) ^ 32768u) - 32768;
     return (lane & 2u) ? hi : lo;
 }
-#endif
 
 template <uint32_t ILP>
 __device__ __forceinline__ void postwht_pack_rows(
     const PostWhtPackArgs& a, uint32_t gwarp, uint32_t nwarps
-#if KIMI_AST_ZPACK
     , const uint32_t* zip_sums = nullptr
-#endif
 ) {
     const uint32_t lane  = threadIdx.x & 31u;
     const uint32_t obs   = a.slice_cols >> 7u;
@@ -86,9 +82,7 @@ __device__ __forceinline__ void postwht_pack_rows(
     const uint32_t ob_lo = a.col_off >> 7u;
     for (uint32_t u0 = gwarp * ILP; u0 < units; u0 += nwarps * ILP) {
         int4 q[ILP];
-#if KIMI_AST_ZPACK
         uint4 pairs[ILP];
-#endif
 #pragma unroll
         for (uint32_t k = 0u; k < ILP; k++) {
             const uint32_t u = u0 + k;
@@ -98,12 +92,10 @@ __device__ __forceinline__ void postwht_pack_rows(
                 const uint32_t obr = u - row * obs;
                 const int32_t* src = a.accum + uint64_t(row) * a.total_cols + a.col_off + (obr << 7u);
                 q[k] = reinterpret_cast<const int4*>(src)[lane];
-#if KIMI_AST_ZPACK
                 if (zip_sums) {
                     const uint32_t vec = (lane >> 2u) * 2u + (lane & 1u);
                     pairs[k] = reinterpret_cast<const uint4*>(zip_sums + u * 64u)[vec];
                 }
-#endif
             }
         }
 #pragma unroll
@@ -117,14 +109,12 @@ __device__ __forceinline__ void postwht_pack_rows(
                 float4* dst = reinterpret_cast<float4*>(
                     a.dst + uint64_t(owner) * a.peer_stride +
                     (uint64_t(lr) * a.slice_cols + (obr << 7u)) * 4ull);
-#if KIMI_AST_ZPACK
                 if (zip_sums) {
                     q[k].x += ast_dzip_part(pairs[k].x, lane);
                     q[k].y += ast_dzip_part(pairs[k].y, lane);
                     q[k].z += ast_dzip_part(pairs[k].z, lane);
                     q[k].w += ast_dzip_part(pairs[k].w, lane);
                 }
-#endif
                 dst[lane] = finalize_down_q14(q[k], a.sign_mask, ob_lo + obr);
             }
         }

@@ -1985,10 +1985,6 @@ CommV5Status kimi_comm_v5_init_engine(const CommV5Config* cfg, CommV5Handle** ou
             const in_addr      r0_addr = peer_addrs[0];
 
             std::vector<QpExchangeMsgV5> all_msgs(world);
-#if KIMI_PREFILL_SUPERCHUNK
-            // No rank opens a QP to itself. Ordinary peers send zero in this cell.
-            my_msg.qpn[0][rank] = local_mib;
-#endif
             // The unused second-rail self-QP negotiates the pre-digest plan vote, even on a single rail.
             // Legacy callers send zero. Default-window engines support the vote but never request it.
             my_msg.qpn[1][rank] = vote_capability;
@@ -2107,9 +2103,6 @@ CommV5Status kimi_comm_v5_init_engine(const CommV5Config* cfg, CommV5Handle** ou
                 epoch = all_msgs[0].epoch;
             }
 
-#if KIMI_PREFILL_SUPERCHUNK
-            if (mesh_mib) *mesh_mib = kimi::comm::prefill_reservation_mib(all_msgs);
-#endif
             const int vote = kimi::comm::mirror_plan_vote(all_msgs);
             if (vote < 0) {
                 std::fprintf(stderr, "[comm_v5 r%u] custom MLA mirror requires startup plan voting on every rank\n", rank);
@@ -2164,14 +2157,6 @@ CommV5Status kimi_comm_v5_init(const CommV5Config* cfg, CommV5Handle** out_handl
     return kimi_comm_v5_init_engine(cfg, out_handle, 0, nullptr, nullptr);
 }
 
-#if KIMI_PREFILL_SUPERCHUNK
-CommV5Status kimi_comm_v5_init_prefill_reservation(const CommV5Config* cfg, CommV5Handle** out_handle,
-                                                   uint32_t local_mib, uint32_t* mesh_mib) {
-    if (!mesh_mib) return COMM_V5_ERR_INVALID_ARG;
-    *mesh_mib = 0;
-    return kimi_comm_v5_init_engine(cfg, out_handle, local_mib, mesh_mib, nullptr);
-}
-#endif
 
 void kimi_comm_v5_shutdown(CommV5Handle* handle) {
     if (!handle) return;

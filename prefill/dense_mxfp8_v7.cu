@@ -1912,18 +1912,7 @@ bool launch_dense_mxfp8_multi_v7(
     const Mxfp8MultiSeg* segs, uint32_t num_segs,
     uint32_t M, uint32_t K, cudaStream_t stream)
 {
-#if KIMI_PREFILL_DOWN_OWNER_ROWS
-    return launch_dense_mxfp8_multi_v7(xq, xs, segs, num_segs, M, K, stream, M);
-}
-
-bool launch_dense_mxfp8_multi_v7(
-    const uint8_t* xq, const uint8_t* xs, const Mxfp8MultiSeg* segs, uint32_t num_segs,
-    uint32_t M, uint32_t K, cudaStream_t stream, uint32_t grid_rows)
-{
-    if (grid_rows < M) return false;
-#else
     const uint32_t grid_rows = M;
-#endif
     if (M == 0u || K == 0u || (K & 63u) != 0u || !xq || !xs || !segs ||
         num_segs == 0u || num_segs > MXFP8_MULTI_MAX_SEGS) {
         return false;

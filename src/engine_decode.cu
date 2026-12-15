@@ -5,7 +5,7 @@
 #include "kimi_turbo_w6a8.cuh"
 #endif
 #if KIMI_S18_SHARED
-static_assert(KIMI_C1_SHORT_UNFUSED && !KIMI_MOE_DOWN_PIPELINED);
+static_assert(KIMI_C1_SHORT_UNFUSED);
 static_assert(8ull * KIMI_HIDDEN * sizeof(float) <= COMM_V5_DECODE_SLOT_BYTES);
 #endif
 #include "short_routed.cuh"
@@ -36,9 +36,6 @@ void ast_rides_block(const AttnResPtrs& ap,
 }
 
 
-#if KIMI_MOE_DOWN_PIPELINED
-#include "decode_pipeline.cuh"
-#endif
 
 #include "ast_jet_scope.h"
 #if KIMI_AST_GLINT
@@ -106,12 +103,10 @@ bool KimiEngine::init_attn_windows(decode_l2::Plan* device) {
     for (uint32_t layout = 0; layout < l2_layouts; ++layout) {
         for (uint32_t l = 0; l < num_layers; ++l) {
             auto& plan = plans[layout][l];
-            const bool sharded = layout >= base_layouts || (KIMI_MOE_DOWN_PIPELINED && layout != 0u);
+            const bool sharded = layout >= base_layouts;
             plan = decode_l2::attention_plan(layers[l], cfg.rank, sharded, weights_v7_repacked,
                                              DECODE_L2_PREFETCH_BYTES);
-#if KIMI_AST_ALTO
             if (layout != 0u) plan.configure_short();
-#endif
             attn_windows[layout][l] = plan.windows(device + layout * KIMI_NUM_LAYERS + l);
         }
     }
@@ -196,8 +191,7 @@ bool KimiEngine::short_check_report(bool release, bool launched) {
 // MoE layer of a decode pass. Called by record_pass (graph capture, optional profiling), run_dynamic_ctx_v6_pass
 // and the C1 sharded pass (prof == nullptr); `rows` is the launch row bound, active rows come from d_state.
 // policy.routed == false keeps the unfused routed c_ms chain (reduce -> AR -> norm/quant) at every row count.
-#if KIMI_AST_DEC_SLAB
-#if !KIMI_C1_SHORT_UNFUSED || KIMI_MOE_DOWN_Q1417 || KIMI_MOE_DOWN_PIPELINED
+#if !KIMI_C1_SHORT_UNFUSED
 #error "SLAB C1 requires the short FP32 verify path"
 #endif
 #if KIMI_B18_SLAB
@@ -211,20 +205,12 @@ void slab18_norm(const float* x, const __nv_bfloat16* norm, uint8_t* q, uint8_t*
 void ast_slab_c1(
     const uint32_t* bt,const uint8_t* blobs,const ActiveExpertGroup* groups,
     const uint32_t* ng,uint32_t mg,cudaStream_t st,float* part,const MoeDecodeWht* wht,MoeLayout layout);
-#endif
 
-#if KIMI_MOE_DOWN_PIPELINED
-bool
-#else
 void
-#endif
 KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t st, uint32_t rows,
                                 uint32_t max_groups, __nv_bfloat16* prefix_ptr, const void* pf_next_attn,
                                 uint32_t pf_next_attn_b, ProfileAcc* prof, cudaEvent_t& e_cur,
                                 C1Fusion policy
-#if KIMI_MOE_DOWN_PIPELINED
-                                , bool in_graph
-#endif
                                 , bool short_decode, bool ast_static
 #if KIMI_S18_SHARED
                                 , bool shared_forked
@@ -248,9 +234,6 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
     const auto routed_path = c1_routed_path(policy, cms_bf16, rows,
         use_sh_ov && L.moe_tp6_buf.ptr != nullptr && moe_partials != nullptr);
 
-#if KIMI_MOE_DOWN_PIPELINED
-    const bool pipe = use_sh_ov && !cms_bf16 && L.moe_tp6_buf.ptr && moe_partials;
-#endif
 
     // The local K2 MLP can start with the pre-c_dr dependency. AUX must
     // still depend on c_dr completion, even when the MLP finishes first.
@@ -282,11 +265,7 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
     cudaEventRecord(ev_join, stream_side);
 
     const MoeDecodeWht* moe_wht = moe_dec_wht.get(l);
-#if KIMI_TURBO_FC1_BTAB
-    const auto fc1_mode = moe_dec_fc1_mode(moe_wht, turbo, max_groups);
-#else
     const auto fc1_mode = moe_wht;
-#endif
     launch_moe_group_dispatch(topk_ids, topk_gates, moe_groups, d_num_groups, d_state, rows, st,
                               fc1_mode, down_lat, d_edv_path_prob, edv_max_u, edv_renorm
 #if KIMI_TURBO_DECODE_DYNK
@@ -310,10 +289,6 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
         launch_moe_tp6_k1p5_fc1_fused(
             down_lat, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
             moe_groups, d_num_groups, max_groups, down_btab, st, fc1_mode, L.moe_layout, moe_partials, rows);
-#if KIMI_MOE_DOWN_PIPELINED
-        if (!pipe)
-#endif
-#if KIMI_AST_DEC_SLAB
         if(ast_static && short_decode && !prof && !turbo && !cms_bf16 &&
            !weights_v7_repacked && use_sh_ov && cfg.world_size==6u && d_state &&
            (rows==4u || rows==6u || rows==8u) && max_groups==rows*KIMI_TOP_K &&
@@ -326,7 +301,6 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
                         moe_groups,d_num_groups,max_groups,st,moe_partials,moe_wht,L.moe_layout);
 #endif
         } else
-#endif
         launch_moe_tp6_k1p5_down_quadob(
             down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr),
             moe_groups, d_num_groups, max_groups, moe_accum, st,
@@ -367,34 +341,17 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
         attn_windows[glint_layout][l + 1u].ms.assign(pf_up, pf_up_b);
     else
 #endif
-#if KIMI_AST_ALTO
     // Use exactly the cursor set chosen for c_up by the caller.
     if (l+1u<num_layers && pf_next_attn_b==decode_l2::second_window &&
         pf_next_attn==attn_windows[1][l+1u].up.ptr)
         attn_windows[1][l+1u].ms.assign(pf_up,pf_up_b);
     else
-#endif
     if (const auto* windows = moe_lookahead(l, rows)) windows->ms.assign(pf_up, pf_up_b);
     else
 #endif
     turbo_l2_prefetch_target(pf_up, pf_up_b);
 
     if (use_sh_ov) {
-#if KIMI_MOE_DOWN_PIPELINED
-        if (pipe) {
-            DownInputs d{down_btab, static_cast<const uint8_t*>(L.moe_tp6_buf.ptr), moe_groups, d_num_groups,
-                         max_groups, moe_partials, topk_ids, moe_wht, L.moe_layout};
-            // KIMI_C1_SHORT_UNFUSED: the short single-sequence path takes the pipeline's unfused form (piece folds,
-            // plain AllReduce, engine RMSNorm / quant), the pipelined counterpart of the short path's standalone fold.
-            bool fused = c1_collective_folds(routed_path);
-#if KIMI_C1_SHORT_UNFUSED
-            fused = fused && !short_decode;
-#endif
-            if (!pipeline.down(d, comm_mem, d_state, rows, L.routed_norm, routed_fp8, routed_sc, moe_accum,
-                          ms_pack_ar_f32, fused, pf_up, pf_up_b, st)) return pipeline_failure(in_graph);
-            cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_DOWN_CMS); e_cur = e_nxt;
-        } else
-#endif
 #if KIMI_C1_SHORT_UNFUSED
         // A folding collective (1..12 rows, FP32 or BF16 wire) takes the short path's routed form: the standalone fold
         // on short single-sequence steps, else the fused fold.
@@ -491,9 +448,6 @@ KimiEngine::record_moe_ffn_tail(const LoadedLayer& L, uint32_t l, cudaStream_t s
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_OTHER); e_cur = e_nxt; }
         }
     }
-#if KIMI_MOE_DOWN_PIPELINED
-    return true;
-#endif
 }
 
 // DSpark target taps of 1-based layer l + 1 (layers {76, 80, 84, 88, 92}): with the tap overlap, quantize the row
@@ -532,16 +486,9 @@ static inline void launch_kda_fa_fb_step(
     const uint8_t* w_fb, const uint8_t* s_fb, __nv_bfloat16* fb_out,
     const KimiStepState* d_state, uint32_t m, cudaStream_t st, bool is_v7)
 {
-#if KIMI_STATIC_ROW_FUSE_FB
-    (void)fa_fp8; (void)fa_sc;
-    if (!launch_mxfp8_gemv_bf16_in_k128(fa_out, w_fb, s_fb, fb_out, 2048u, d_state, m, st, is_v7)) {
-        latch_launch_error(cudaErrorInvalidValue);
-    }
-#else
     launch_act_quant_bf16_to_mxfp8(fa_out, fa_fp8, fa_sc, m, 128u, d_state, st);
     Fp8Seg fb_seg = {w_fb, s_fb, fb_out, 2048u};
     launch_mxfp8_gemv_multi(fa_fp8, fa_sc, &fb_seg, 1u, 128u, d_state, m, nullptr, st, is_v7);
-#endif
 }
 
 static inline cudaError_t launch_attn_res_norm_with_bank_zero(
@@ -608,15 +555,11 @@ static bool record_mla_projection(KimiEngine& e, const LoadedLayer& L, uint32_t 
         {L.w_idx_wk, L.s_idx_wk, e.dsa_k_out,   128u},
     };
     uint32_t n_in = (L.w_idx_wk != nullptr) ? 4u : 3u;
-#if KIMI_MOE_DOWN_PIPELINED
-    if (!e.mla_input(e.norm_fp8, e.norm_sc, mla_in_segs, n_in, e.d_state, max_m, st, unprofiled)) return false;
-#else
 #if KIMI_AST_GLINT
     if(glide) ast_glint::launch(e,mla_in_segs,n_in,max_m,st);
     else
 #endif
     launch_mxfp8_gemv_multi(e.norm_fp8, e.norm_sc, mla_in_segs, n_in, KIMI_HIDDEN, e.d_state, max_m, nullptr, st, e.weights_v7_repacked);
-#endif
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
 #if KIMI_AST_GLINT
     if(glide) ast_glint::join(e,st);
@@ -707,11 +650,9 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
         uint32_t    pf_next_attn_b = 0u;
 #if KIMI_L2_PF_WIDE
         next_decode_window(l, with_head, max_m, pf_next_attn, pf_next_attn_b);
-#if KIMI_AST_ALTO
         if (ast_jet_short && pf_next_attn_b==decode_l2::second_window &&
             l+1u<num_layers && attn_windows[1][l+1u].up.ptr)
             attn_windows[1][l+1u].up.assign(pf_next_attn, pf_next_attn_b);
-#endif
 #if KIMI_AST_GLINT
         if (glide && !L.is_dense_ffn && l + 1u < num_layers && layers[l + 1u].is_mla)
             attn_windows[glint_layout][l + 1u].up.assign(pf_next_attn, pf_next_attn_b);
@@ -789,7 +730,6 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
             // Join immediately after QB so this covers both paths.
             if(glide) ast_glint::join(*this,st);
 #endif
-#if KIMI_AST_TIDE
 #if !KIMI_STATIC_ROW_FUSE
 #error "TIDE requires the fused MLA append"
 #endif
@@ -798,7 +738,6 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                                 pool.d_mla_pages, tkv, kv_cap, mla_part_acc, mla_part_ml, mla_out_lat,
                                 L.wuv_packed, qkvg_out, attn_out, attn_fp8, attn_sc, d_state, max_m, st);
             if (!tidal) {
-#endif
             launch_mla_absorb_q(mla_qb_out, L.kv_b_bf16, mla_q_nope, mla_q_rope, d_state, max_m, st, L.wuk_stride_rows);
 
 #if !KIMI_STATIC_ROW_FUSE
@@ -827,9 +766,7 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 launch_mla_unabsorb_v_gate_quant(mla_out_lat, L.kv_b_bf16, qkvg_out,
                                                  attn_out, attn_fp8, attn_sc, d_state, max_m, st);
             }
-#if KIMI_AST_TIDE
             }
-#endif
             { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_MLA_ATTN); e_cur = e_nxt; }
             mla_idx++;
         }
@@ -929,17 +866,12 @@ void KimiEngine::record_pass(cudaStream_t st, uint32_t max_m, uint32_t max_group
                 { cudaEvent_t e_nxt = mk(st); ad(e_cur, e_nxt, ProfileAcc::B_RTR_DOWN); e_cur = e_nxt; }
             }
 
-#if KIMI_MOE_DOWN_PIPELINED
-            if (!record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, prof, e_cur,
-                                     c1_fusion(false, false), prof == nullptr, short_decode)) return;
-#else
             record_moe_ffn_tail(L, l, st, max_m, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, prof, e_cur,
                                 c1_fusion(false, false), short_decode, with_head && with_greedy_argmax && !inplace_kda
 #if KIMI_S18_SHARED
                                 , shared_forked
 #endif
                                 );
-#endif
         }
 
         // Capture DSpark target taps at 1-based layers {76, 80, 84, 88, 92}
@@ -1261,22 +1193,6 @@ bool KimiEngine::capture_verify_bucket(StaticGraph& slot, uint32_t cap, bool inp
 bool KimiEngine::capture_graphs() {
     if (graphs_captured) return true;
     if (!capture_verify_bucket(verify_graphs[0][0], 1u, true, false)) return false;
-#if KIMI_TURBO_CONTROL_VETO
-    // A veto can force the first stochastic root after step reservation.
-    if (turbo && !verify_graphs[1][0].exec &&
-        !capture_verify_bucket(verify_graphs[1][0], 1u, true, true)) return false;
-#endif
-#if KIMI_TREE_DEEP_CHAIN
-    if (dspark_ctx && !turbo && dspark_cfg.depth_D >= dspark.block_size) {
-        const auto cap = std::min({deep_rows, deep_depth + 1u, 2u * dspark.block_size + 1u,
-                                   uint32_t(KIMI_ROUTED_FUSE_MAX_ROWS)});
-        for (auto rows = dspark.block_size + 2u; rows <= cap; ++rows) {
-            const auto idx = verify_bucket(rows, false);
-            auto& slot = verify_graphs[0][idx];
-            if (!slot.exec && !capture_verify_bucket(slot, verify_caps[idx], false, false)) return false;
-        }
-    }
-#endif
     graphs_captured = true;
     return true;
 }
@@ -1425,11 +1341,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 {L.w_idx_wk, L.s_idx_wk, dsa_k_out,   128u},
                 {L.w_idx_w,  L.s_idx_w,  dsa_w_out,   32u},
             };
-#if KIMI_MOE_DOWN_PIPELINED
-            if (!mla_input(norm_fp8, norm_sc, mla_in, 4u, d_state, M, st, false)) return KIMI_FAST_ERR_CUDA;
-#else
             launch_mxfp8_gemv_multi(norm_fp8, norm_sc, mla_in, 4u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
-#endif
 #if KIMI_L2_PF_WIDE && KIMI_L2_PF_WIDE_CHECK
             check_attn_projection(norm_fp8, norm_sc, mla_in, 4u, d_state, M, st);
 #endif
@@ -1552,13 +1464,7 @@ KimiFastStatus KimiEngine::run_dynamic_ctx_v6_pass(const KimiStepState& eff_stat
                 launch_mxfp8_gemv_multi(norm_fp8, norm_sc, &dp_seg, 1u, KIMI_HIDDEN, d_state, M, nullptr, st, weights_v7_repacked);
                 stages.cut(ProfileAcc::B_RTR_DOWN);
             }
-#if KIMI_MOE_DOWN_PIPELINED
-            if (!record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr,
-                                     pf_next_attn, pf_next_attn_b, prof, stages.prev))
-                return KIMI_FAST_ERR_CUDA;
-#else
             record_moe_ffn_tail(L, l, st, M, max_groups, prefix_ptr, pf_next_attn, pf_next_attn_b, prof, stages.prev);
-#endif
         }
 
         if (glp) glp->apply(l, prefix_ptr, M, d_state, st);

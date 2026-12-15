@@ -62,8 +62,11 @@ boot, which measured `35.14` / `35.82 tok/s` and `490.4 ms` first token; that ru
 Cleanup before `v1.8.1`. The release library has the same device code as `v1.8.0`.
 
 - `make KIMI_PROFILE=170` and `KIMI_180_TRIAL` are gone. A plain `make` builds the release configuration.
-- Twelve build flags of the `v1.7.0` profile are no longer switches. Their code is always built.
+- 23 of the 24 build flags of the `v1.7.0` profile are no longer switches. Their code is always built.
+  `KIMI_AST_KDA_REUSE` stays a switch. `KIMI_PREFILL_DOWN_TRANSPOSED` and `KIMI_ALL_OFF_FLAGS` are gone.
 - Working notes and the benchmark tables of earlier releases moved to `docs/notes/`.
+- The old experiment switches that never shipped are removed, with their tests. Their startup and
+  decision-policy bits stay reserved ([docs/v151-switches.md](docs/v151-switches.md)).
 - The component directories lost their version suffix: `comm/`, `ctx/`, `prefill/`, `sched/`, `nvme_cache/`,
   `spec_boost/`, `kernels/`, `pack/`, `vision/`. File and symbol names are unchanged.
 

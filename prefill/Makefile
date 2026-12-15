@@ -10,16 +10,7 @@ CODE      ?= sm_121a
 NVCCFLAGS := -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels \
              --expt-relaxed-constexpr --ptxas-options=-v -Xcompiler "-fPIC -Wall -Wextra" -lineinfo
 # Build-time switches of the library objects (the top-level Makefile passes its EXTRA_CXXFLAGS), e.g.
-#   make EXTRA_CXXFLAGS="-DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1"
-#   KIMI_PREFILL_TILE_REUSE=1      pre-WHT BM=80 MoE FC1 scales the x_wht tile by alpha once per kb in SMEM (full
-#                                  expert layout; +40,960 B SMEM); default 0
-#   KIMI_PREFILL_DOWN_TRANSPOSED=1 post-WHT BM=80 MoE Down issues each Q14.17 red.add row as one 128 B token-row
-#                                  segment via a 4,352 B SMEM stage per half; default 0
-#   KIMI_PREFILL_DOWN_LOCAL_AGG=1  post-WHT BM=80 MoE Down aggregates Q14.17 per-CTA into private non-atomic shard
-#                                  buffers (zero global red.add atomics) with a 512 B SMEM touched-token bitmap and a
-#                                  coalesced shard-reduce (+ fused WHT); byte-identical to 0; default 0
-# All three are byte-identical to 0 (moe_prefill_v7.cu). test_prefill_v7 tests 12-14/25 build every setting themselves.
-# Extra flags for every object and the test binary (e.g. -DKIMI_PREFILL_GROUP_PARALLEL=1, -DKIMI_TURBO_PREFILL_FP8=1,
+# Extra flags for every object and the test binary (e.g. -DKIMI_TURBO_PREFILL_FP8=1,
 # or -DKIMI_TURBO_KDA_FP16=1: single-pass FP16 --turbo KDA WY prefill, kda_wy_v7.cu; see ../Makefile); a change
 # rebuilds them (build/extra_cxxflags.stamp).
 EXTRA_CXXFLAGS ?=
@@ -74,22 +65,7 @@ build/%.o: %.cu %.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh ../include/
 
 build/kda_wy_v7.o: kda_wy_fp16.cuh
 
-# moe_prefill_v7.cu once per switch setting, each in its own namespace (test_moe_ab.cu), for tests 12-14/25.
-MOE_AB_OBJS := build/moe_ab_off.o build/moe_ab_reuse.o build/moe_ab_rowt.o build/moe_ab_both.o build/moe_ab_lagg.o
-build/moe_ab_off.o:   AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_off   -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=0 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
-build/moe_ab_reuse.o: AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_reuse -DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=0 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
-build/moe_ab_rowt.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_rowt  -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
-build/moe_ab_both.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_both  -DKIMI_PREFILL_TILE_REUSE=1 -DKIMI_PREFILL_DOWN_TRANSPOSED=1 -DKIMI_PREFILL_DOWN_LOCAL_AGG=0
-build/moe_ab_lagg.o:  AB_FLAGS := -DKIMI_MOE_AB_NS=moe_ab_lagg  -DKIMI_PREFILL_TILE_REUSE=0 -DKIMI_PREFILL_DOWN_TRANSPOSED=0 -DKIMI_PREFILL_DOWN_LOCAL_AGG=1
-$(MOE_AB_OBJS): build/moe_ab_%.o: test_moe_ab.cu test_moe_ab.cuh moe_prefill_v7.cu moe_prefill_v7.cuh moe_down_plan.h moe_prewht_mma.cuh p18_fp8_direct.cuh ../include/kimi_fast.h ../include/kimi_ptx.cuh $(MOE_LAYOUT_HDRS) | build
-	$(NVCC) $(NVCCFLAGS_AB) $(AB_FLAGS) -c $< -o $@
-
-# Standalone A/B of KIMI_PREFILL_DOWN_LOCAL_AGG (its two moe_prefill_v7 copies pin their switches; the test program
-# gets this build's EXTRA_CXXFLAGS); ../Makefile test-unit-build builds it when the switch is on.
-build/test_down_local_agg_ab: test_down_local_agg_ab.cu test_moe_ab.cuh moe_prefill_v7.cuh build/moe_ab_rowt.o build/moe_ab_lagg.o $(FLAGS_STAMP) | build
-	$(NVCC) -O3 -std=c++17 -gencode arch=$(ARCH),code=$(CODE) -I. -I../include -I../kernels --expt-relaxed-constexpr \
-		-Xcompiler "-Wall -Wextra" $(EXTRA_CXXFLAGS) test_down_local_agg_ab.cu build/moe_ab_rowt.o build/moe_ab_lagg.o $(LDFLAGS) -o $@
-
+MOE_AB_OBJS :=
 build/dsa_tc_prefill_v7.o: ../sched/sched_page.h
 
 build/libkimi_prefill_v7.a: $(V7_OBJS) | build
@@ -113,39 +89,11 @@ include ../kimi_switches.mk
 MESH_TEST_OBJS :=
 MESH_TEST_LIBS :=
 MESH_TEST_DEPS :=
-# KIMI_PREFILL_DOWN_OWNER_ROWS: test 17 runs the bridge-level owner Down (test_down_owner.cu) on a single-GPU mesh.
-ifeq ($(call kimi_switch_on,KIMI_PREFILL_DOWN_OWNER_ROWS),1)
-MESH_TEST_OBJS += build/test_down_owner.o
-MESH_TEST_DEPS += down_owner_rows.cuh ../src/prefill_down_owner.h
-NEED_MESH := 1
-endif
-# KIMI_PREFILL_DOWN_TWO_PASS: test 18 runs the production ReduceScatter overlap (../src/moe_rs_overlap.cuh) on a mesh.
-ifeq ($(call kimi_switch_on,KIMI_PREFILL_DOWN_TWO_PASS),1)
-MESH_TEST_OBJS += build/ref_extra_dspark.o
-MESH_TEST_DEPS += ../src/moe_rs_overlap.cuh
-NEED_MESH := 1
-endif
-# KIMI_DSA_PERSIST_BOUNDS: test 20 scores paged keys (dsa_pack_shard.cuh); with the opt-in KIMI_DSA_ADAPTIVE_STAGE2 it
-# also runs the production bridge's adaptive stage-2 DSA gather on a single-GPU mesh.
-ifeq ($(call kimi_switch_on,KIMI_DSA_PERSIST_BOUNDS),1)
-MESH_TEST_DEPS += dsa_pack_shard.cuh
-endif
-ifeq ($(call kimi_switch_on,KIMI_DSA_ADAPTIVE_STAGE2),1)
-MESH_TEST_DEPS += ../src/kimi_prefill_v7_bridge.h
-NEED_BRIDGE := 1
-NEED_MESH := 1
-endif
 # KIMI_PREFILL_KDA_L2: test 21 runs whole layers through the production bridge, so the test also links the engine:
 # ENGINE_TEST_LINK, passed by ../Makefile test-unit-build (an archive of libkimi_fast's objects, then its libraries;
 # the reference objects above come first, so the archive only supplies what they leave undefined).
 ifeq ($(call kimi_switch_on,KIMI_PREFILL_KDA_L2),1)
 MESH_TEST_DEPS += ../src/kimi_prefill_v7_bridge.h $(firstword $(ENGINE_TEST_LINK))
-NEED_ENGINE := 1
-NEED_MESH := 1
-endif
-# KIMI_PACKED_PREFILL: test 22 (test_packed_prefill.cuh) runs packed and serial prefills through the engine bridge.
-ifeq ($(call kimi_switch_on,KIMI_PACKED_PREFILL),1)
-MESH_TEST_DEPS += test_packed_prefill.cuh ../src/kimi_prefill_v7_bridge.h $(firstword $(ENGINE_TEST_LINK))
 NEED_ENGINE := 1
 NEED_MESH := 1
 endif
@@ -161,11 +109,6 @@ MESH_TEST_DEPS += test_dsa_dispatch.cuh dsa_dispatch.h ../src/kimi_prefill_v7_br
 NEED_ENGINE := 1
 NEED_MESH := 1
 endif
-# One copy of the production bridge: test_down_owner.o includes it (with the replica TU) when that switch is on,
-# otherwise the engine archive provides it, otherwise build/test_bridge.o.
-ifeq ($(NEED_BRIDGE)|$(NEED_ENGINE)|$(call kimi_switch_on,KIMI_PREFILL_DOWN_OWNER_ROWS),1||)
-MESH_TEST_OBJS += build/test_bridge.o
-endif
 ifeq ($(NEED_ENGINE),1)
 MESH_TEST_LIBS += $(ENGINE_TEST_LINK)
 endif
@@ -177,14 +120,6 @@ MESH_TEST_DEPS += ../comm/build/libkimi_comm_v5.a
 
 ../comm/build/libkimi_comm_v5.a: FORCE
 	$(MAKE) -C ../comm CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" build/libkimi_comm_v5.a
-
-# These two compile engine translation units (../src), which the engine build compiles without -Wextra.
-ENGINE_TU_FLAGS := -Xcompiler=-ffunction-sections,-fdata-sections,-Wno-unused-parameter
-build/test_down_owner.o: test_down_owner.cu $(FLAGS_STAMP) | build
-	$(NVCC) $(NVCCFLAGS) $(ENGINE_TU_FLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
-
-build/test_bridge.o: ../src/kimi_prefill_v7_bridge.cu $(FLAGS_STAMP) | build
-	$(NVCC) $(NVCCFLAGS) $(ENGINE_TU_FLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
 build/ref_attnres_router.o build/ref_extra_dspark.o: build/ref_%.o: ../src/kernels_%.cu $(REF_HDRS) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -MMD -MF $(@:.o=.d) -MT $@ -c $< -o $@
@@ -236,9 +171,6 @@ build/test_kda_prefill_exact_ab: test_kda_prefill_exact_ab.cu test_kda_ab_inst.c
 
 test: build/test_prefill_v7
 	./build/test_prefill_v7 $(if $(MODEL_DIR),"$(MODEL_DIR)")
-ifeq ($(call kimi_switch_on,KIMI_PREFILL_SUPERCHUNK),1)
-	./build/test_prefill_v7 "$(or $(MODEL_DIR),/path/to/models/Kimi-K3.1-Pro-exlr8-k1p5)" 19
-endif
 
 clean:
 	rm -rf build

@@ -7,7 +7,7 @@
 #ifndef KIMI_B18_FINCH
 #define KIMI_B18_FINCH 0
 #endif
-#if KIMI_B18_ALTO && (KIMI_B18_ALTO != 1 || KIMI_AST_ALTO != 2 || (defined(KIMI_L2_PF_WIDE) && !KIMI_L2_PF_WIDE))
+#if KIMI_B18_ALTO && (KIMI_B18_ALTO != 1 || (defined(KIMI_L2_PF_WIDE) && !KIMI_L2_PF_WIDE))
 #error "Batch ALTO requires the ALTO2 pair of windows"
 #endif
 #if KIMI_B18_FINCH && KIMI_B18_FINCH != 1

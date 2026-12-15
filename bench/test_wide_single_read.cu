@@ -16,12 +16,6 @@
 #if KIMI_C1_RESIDUAL_FUSED
 #include <array>
 #endif
-#if KIMI_MOE_DOWN_PIPELINED
-#include "../src/decode_pipeline.h"
-#include "comm_decode_v5.cuh"
-#include "kimi_z2b_mxfp8_cuda.h"
-#include <chrono>
-#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -34,26 +28,6 @@
 #include <string>
 #include <vector>
 
-#if KIMI_MOE_DOWN_PIPELINED
-static bool g_env_max_conn_set = false;
-static uint32_t g_env_max_connections = 0u;
-#if defined(__GNUC__)
-__attribute__((constructor))
-static void kimi_pipeline_sim_set_max_connections() {
-    if (const char* v = std::getenv("CUDA_DEVICE_MAX_CONNECTIONS")) {
-        g_env_max_conn_set = true;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end && end != v && *end == '\0' && parsed > 0 && parsed <= 32) {
-            g_env_max_connections = static_cast<uint32_t>(parsed);
-        }
-    }
-    // Six simulated ranks use 18 streams (main + wire + side); widen the HW queue
-    // pool before primary context creation when unset.
-    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
-}
-#endif
-#endif
 
 using namespace kimi;
 
@@ -601,9 +575,6 @@ void test_c1_residual_fusion() {
 }
 #endif
 
-#if KIMI_MOE_DOWN_PIPELINED
-#include "test_decode_pipeline.cuh"
-#endif
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -626,26 +597,10 @@ int main(int argc, char** argv) {
         return 2;
     }
 #endif
-#if KIMI_MOE_DOWN_PIPELINED
-    if (pipeline_eager && g_env_max_conn_set && (g_env_max_connections < 16u || g_env_max_connections > 32u)) {
-        std::fprintf(stderr, "--pipeline-eager requires CUDA_DEVICE_MAX_CONNECTIONS in 16..32 (got '%s')\n",
-                     std::getenv("CUDA_DEVICE_MAX_CONNECTIONS"));
-        return 2;
-    }
-    if (pipeline_only || unit) {
-        PipelineMesh mesh;
-        test_down_pipeline(mesh, pipeline_eager);
-        test_mla_pipeline(mesh, false, false, pipeline_eager);
-        test_mla_pipeline(mesh, true, false, pipeline_eager);
-        test_mla_pipeline(mesh, false, true, pipeline_eager);
-        if (pipeline_only) return g_fail ? 1 : 0;
-    }
-#else
     if (pipeline_only) {
         std::fprintf(stderr, "%s requires -DKIMI_MOE_DOWN_PIPELINED=1\n", argv[1]);
         return 2;
     }
-#endif
     std::printf("=== Wide single-weight-read parity (17..64 rows vs 16-row tiles) ===\n");
     for (bool v7 : {false, true}) {
         test_dense(KIMI_HIDDEN, {2048u, 2048u, 128u}, v7, "standard multi-seg");

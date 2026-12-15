@@ -194,13 +194,7 @@ inline bool seq_sam_c1_commit(SeqSam& s, SeqSamObs& obs, const std::vector<uint3
 // match proposes nothing, so it neither displaces nor adds rows; at the floor it is a 16-token structural match.
 // Exact-token branches (verbatim copies, short exact matches included) and the leaf stitch are unchanged, so they
 // still fill the rows the step allotted. 0: every window, as before. The C=1 path keeps every window.
-#ifndef KIMI_BATCH_SAM_SKELETON_FLOOR
-#define KIMI_BATCH_SAM_SKELETON_FLOOR 0
-#endif
-#if KIMI_BATCH_SAM_SKELETON_FLOOR != 0 && KIMI_BATCH_SAM_SKELETON_FLOOR != 1
-#error "KIMI_BATCH_SAM_SKELETON_FLOOR must be 0 or 1"
-#endif
-static constexpr uint32_t kSeqSamSkeletonMinWindow = (KIMI_BATCH_SAM_SKELETON_FLOOR) ? 16u : 0u;
+static constexpr uint32_t kSeqSamSkeletonMinWindow = 0u;
 
 // Fuses the sequence's SAM / skeleton-SAM continuations into its drafted tree with the C=1 scoring
 // (sam_grace_fuse_tree: best-first selection over the DSpark nodes plus the SAM branches and the leaf stitch), keeping

@@ -18,7 +18,7 @@ else
 HOST_CXXFLAGS := -O2 -std=c++17 -I. -I../include -I../dspark_tree -I$(CUDA_HOME)/include -Wall -Wextra
 endif
 
-# The top-level build passes its EXTRA_CXXFLAGS (e.g. -DKIMI_HORIZON_STEP_MS=84.6, -DKIMI_BATCH_SAM_SKELETON_FLOOR=1)
+# The top-level build passes its EXTRA_CXXFLAGS (e.g. -DKIMI_HORIZON_STEP_MS=84.6)
 # to every object and test here, with one exception: test_spec_horizon_host stays the frozen default-model regression
 # (no EXTRA_CXXFLAGS); test_spec_horizon_selected_host is the same test built with them. The flag stamp lives here and
 # is rewritten whenever the flags differ from the last build, standalone or from the top level, so every object and

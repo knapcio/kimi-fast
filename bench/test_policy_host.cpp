@@ -321,7 +321,7 @@ spec_boost::SpecHorizonPolicy constant_policy(bool turbo, bool static_buckets) {
     return p;
 }
 
-constexpr uint64_t kHorizonGoldenFingerprint = KIMI_HORIZON_CONF_FLOOR ? 0x41d1a9c7d87f6299ull : 0x68f336560c09cf19ull;
+constexpr uint64_t kHorizonGoldenFingerprint = 0x68f336560c09cf19ull;
 
 #if KIMI_HORIZON_CTX_BANDS
 void test_horizon_defaults_bands_off() { policy::apply(parse_ok("horizon.bands=0\n"), true); }

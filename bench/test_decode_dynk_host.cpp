@@ -2,9 +2,6 @@
 #include "kimi_decode_dynk.h"
 #include "decode_dynk_reference.h"
 #include "../src/edv_special.h"
-#if KIMI_TURBO_CONTROL_VETO
-#include "../src/wide_copy_step.h"
-#endif
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -142,77 +139,6 @@ void test_special_rows() {
 }
 #endif
 
-#if KIMI_TURBO_CONTROL_VETO
-void test_manual_commit() {
-    kimi::SingleControlVeto v;
-    kimi::ControlVetoStats stats;
-    const uint32_t path[] = {11, 12, 42};
-    auto verify = [&]() {
-        v.begin(10, 3);
-        v.limit = v.staged.limit({42}, path, 3, 42, v.delta);
-        assert(v.limit == 2 && !v.retry(12) && stats.attempted == 0);
-    };
-    verify();
-    v.commit(1, stats);
-    assert(!v.retry(11) && !v.retry(12) && !stats.attempted);
-    verify();
-    verify();
-    v.commit(2, stats);
-    assert(v.retry(12) && !v.retry(11) && stats.attempted == 1);
-    for (unsigned winner : {42u, 13u}) {
-        v.begin(12, 1);
-        assert(v.staged.limit({42}, nullptr, 1, winner, v.delta) == 1);
-        assert(v.retry(12) && !stats.resolved && !stats.changed);
-    }
-    v.commit(1, stats);
-    assert(!v.retry(12) && stats.resolved == 1 && stats.changed == 1);
-}
-
-void test_control_veto() {
-    const std::vector<uint32_t> ids{7, 42, 900};
-    kimi::ControlVeto a, b;
-    kimi::ControlVetoStats stats;
-    const uint32_t drafts[] = {7, 8, 42, 900};
-    uint32_t n = 5, matched = 4, bonus = 11;
-    a.trim_tree(ids, drafts, n, matched, bonus, stats);
-    assert(n == 2 && matched == 1 && bonus == 8 && a.pending == 42);  // root 7 allowed
-    assert(!b.retry());
-    n = 2; matched = 1; bonus = 900;
-    b.trim_tree(ids, drafts, n, matched, bonus, stats);
-    assert(n == 1 && !matched && bonus == 7 && b.pending == 900);  // bonus veto
-    assert(a.limit(ids, nullptr, 1, 42, stats) == 1 && !a.retry());
-    assert(b.limit(ids, nullptr, 1, 13, stats) == 1 && !b.retry());
-    assert(stats.attempted == 2 && stats.resolved == 2 && stats.changed == 1);
-
-    SchedRowDesc rows[SCHED_MAX_BATCH_ROWS]{};
-    uint32_t samples[SCHED_MAX_BATCH_ROWS]{}, emitted[SCHED_MAX_BATCH_ROWS]{};
-    for (uint32_t i = 0; i < SCHED_MAX_BATCH_ROWS; ++i) {
-        samples[i] = i == 31 ? 42 : 100 + i;
-        rows[i].token_id = i ? samples[i - 1] : 3;
-        rows[i].kda_out_slot = 1000 + i;
-    }
-    SchedSeqCommitReq c{};
-    n = kimi::commit_copy_prefix(rows, 0, SCHED_MAX_BATCH_ROWS, samples, c, emitted);
-    assert(n == 64);
-    matched = n - 1;
-    a.trim_batch(ids, emitted, n, matched, c, rows, stats);
-    assert(n == 31 && matched == 30 && a.retry() && c.accepted_count == n);
-    assert(c.winning_kda_slot == 1030 && c.bonus_token == samples[30]);
-    // The next step can use a different execution path.
-    n = 1; matched = 0; bonus = 7;
-    a.trim_tree(ids, nullptr, n, matched, bonus, stats);
-    assert(stats.changed == 2 && !a.retry());
-    c.accepted_rows[0] = 4; c.accepted_rows[1] = 9; c.accepted_rows[2] = 12;
-    c.accepted_count = n = 3; matched = 2; c.bonus_token = 900;
-    b.trim_batch(ids, emitted, n, matched, c, rows, stats);
-    assert(n == 2 && matched == 1 && c.winning_kda_slot == 1009 && c.bonus_token == emitted[1]);
-    assert(stats.attempted == 4 && stats.resolved == 3 && stats.changed == 2);
-    // Even a caller-supplied tree on the retry may emit only the root.
-    assert(b.limit(ids, drafts, 5, 11, stats) == 1 && !b.retry());
-    assert(stats.attempted == 4 && stats.resolved == 4 && stats.changed == 3);
-    assert(b.limit(ids, samples, 16, samples[15], stats) == 16 && !b.retry());
-}
-#endif
 
 void test_policy_and_plan() {
     using namespace kimi::decode_dynk;
@@ -274,10 +200,6 @@ int main() {
 #if KIMI_TURBO_EDV_SPECIAL_GUARD
     test_special_rows();
     test_guard_budget();
-#endif
-#if KIMI_TURBO_CONTROL_VETO
-    test_manual_commit();
-    test_control_veto();
 #endif
     using namespace kimi::decode_dynk;
     for (uint32_t pct : {1u, 75u, 80u, 85u, 100u, percent(kInitialLevel)}) {

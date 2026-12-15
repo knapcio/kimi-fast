@@ -1,7 +1,6 @@
-// test_moe_ab.cu — test only (test_prefill_v7 tests 12-14). The Makefile compiles this file once per switch
-// setting with -DKIMI_MOE_AB_NS=<namespace> -DKIMI_PREFILL_TILE_REUSE=<0|1> -DKIMI_PREFILL_DOWN_TRANSPOSED=<0|1>.
-// Every kimi_v7 name of moe_prefill_v7.cu moves into KIMI_MOE_AB_NS, so the copies link side by side with each
-// other and with libkimi_prefill_v7.a.
+// test_moe_ab.cu — test only (test_prefill_v7 test 15ab). The Makefile compiles this file with
+// -DKIMI_MOE_AB_NS=<namespace>. Every kimi_v7 name of moe_prefill_v7.cu moves into KIMI_MOE_AB_NS, so the copy
+// links side by side with libkimi_prefill_v7.a.
 #include "test_moe_ab.cuh"
 
 #ifndef KIMI_MOE_AB_NS
@@ -56,8 +55,7 @@ bool ab_run(const MoeAbCall& c, cudaStream_t stream) {
 }  // namespace
 
 MoeAbApi moe_ab_api() {
-    return MoeAbApi{KIMI_MOE_AB_STR(KIMI_MOE_AB_NS), uint32_t(KIMI_PREFILL_TILE_REUSE),
-                    uint32_t(KIMI_PREFILL_DOWN_TRANSPOSED), uint32_t(KIMI_PREFILL_DOWN_LOCAL_AGG),
+    return MoeAbApi{KIMI_MOE_AB_STR(KIMI_MOE_AB_NS),
                     &ab_alloc, &ab_free, &ab_run, &ab_btab, &ab_btab_bytes};
 }
 

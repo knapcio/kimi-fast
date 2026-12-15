@@ -1,10 +1,6 @@
 #pragma once
 #include <cstdint>
 
-#if KIMI_AST_STAGE_CREDIT
-#if KIMI_AST_STAGE_CREDIT!=1
-#error "Only account for a head staged before the replica vote"
-#endif
 struct DSparkTreeCtx;
 namespace kimi::dspark {
 // A successful DSpark initialization has allocated both arrays, launched
@@ -24,4 +20,3 @@ inline uint64_t remaining_at_vote(uint64_t lazy,uint64_t head_reserve,uint64_t r
     return lazy-resident;
 }
 }
-#endif

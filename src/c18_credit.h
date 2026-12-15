@@ -1,8 +1,8 @@
 #pragma once
 #include <cstdint>
 
-#if KIMI_C18_CREDIT && (KIMI_C18_CREDIT != 1 || !KIMI_AST_STAGE_CREDIT || !KIMI_AST_PAGE_VOTE)
-#error "C18 requires the staged draft and the page-aware replica vote"
+#if KIMI_C18_CREDIT && KIMI_C18_CREDIT != 1
+#error "KIMI_C18_CREDIT must be 0 or 1"
 #endif
 
 namespace kimi::c18 {

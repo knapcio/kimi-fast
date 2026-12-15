@@ -1,6 +1,6 @@
 #pragma once
 #include "decode_pipeline_layout.h"
-#if KIMI_AST_GLINT<1 || KIMI_AST_GLINT>2 || KIMI_MOE_DOWN_PIPELINED || !KIMI_L2_PF_WIDE || !KIMI_STATIC_ROW_FUSE || !KIMI_C1_SHORT_UNFUSED
+#if KIMI_AST_GLINT<1 || KIMI_AST_GLINT>2 || !KIMI_L2_PF_WIDE || !KIMI_STATIC_ROW_FUSE || !KIMI_C1_SHORT_UNFUSED
 #error "GLINT requires arms 1 and 2, static row fusion, the default short C1 and wide L2 paths"
 #endif
 

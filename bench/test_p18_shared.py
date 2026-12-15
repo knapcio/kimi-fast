@@ -32,8 +32,6 @@ driver = r"""
 #include <thread>
 #include <vector>
 #define KIMI_HAS_PREFILL_V7 1
-#define KIMI_AST_ROUTER_PREFIX 1
-#define KIMI_AST_PAGE_VOTE 1
 #define COMM_V5_MAX_RANKS 6
 using __nv_bfloat16 = uint16_t;
 using cudaError_t = int;
@@ -46,6 +44,12 @@ namespace kimi {
 struct HostNumaBuf { uint64_t alloc_bytes = 0; };
 struct LoadedLayer { bool is_dense_ffn = false; const uint8_t* shared_gate_k2 = nullptr; };
 int host_mem_available_bytes(uint64_t& a) { a = available; return query_rc; }
+}
+struct DSparkTreeCtx;
+namespace kimi::dspark {
+// No drafter head is resident here, so the vote keeps the whole lazy plan.
+uint64_t resident_head_bytes(const DSparkTreeCtx*, uint32_t) { return 0; }
+uint64_t remaining_at_vote(uint64_t lazy, uint64_t, uint64_t resident) { assert(!resident); return lazy; }
 }
 struct CommV5Handle {
     struct Round { unsigned arrived=0; std::vector<uint8_t> result; };
@@ -113,6 +117,8 @@ struct Engine {
     std::array<kimi::LoadedLayer,93> layers{};
     Mem comm_mem;
     PrefillReplicaSet pf_replicas;
+    DSparkTreeCtx* dspark_ctx=nullptr;
+    uint32_t vocab_count=0;
     int stream_main=0;
     struct Plan {
         uint64_t ceiling=0,charge=0;
@@ -125,6 +131,7 @@ struct Init {
     Engine* eng;
     Config* cfg;
     uint64_t ram_plan_lazy=lazy;
+    uint64_t planned_head=0;
     bool ram_plan_ok=true;
 """ + vote + r"""
 };

@@ -28,9 +28,6 @@
 #ifndef KIMI_DSPARK_EPILOGUE_FUSED
 #define KIMI_DSPARK_EPILOGUE_FUSED 1
 #endif
-#ifndef KIMI_DSPARK_FC_W6A8
-#define KIMI_DSPARK_FC_W6A8 0
-#endif
 
 #if KIMI_DSPARK_KV_ONE_CALL != 0 && KIMI_DSPARK_KV_ONE_CALL != 1
 #error "KIMI_DSPARK_KV_ONE_CALL must be 0 or 1"
@@ -41,13 +38,10 @@
 #if KIMI_DSPARK_EPILOGUE_FUSED != 0 && KIMI_DSPARK_EPILOGUE_FUSED != 1
 #error "KIMI_DSPARK_EPILOGUE_FUSED must be 0 or 1"
 #endif
-#if KIMI_DSPARK_FC_W6A8 != 0 && KIMI_DSPARK_FC_W6A8 != 1
-#error "KIMI_DSPARK_FC_W6A8 must be 0 or 1"
-#endif
 
 // Any variant compiled in: the context then also exposes the step-variant test hooks (kimi_dspark_tree.h).
 #define KIMI_DSPARK_STEP_VARIANTS \
-    (KIMI_DSPARK_KV_ONE_CALL || KIMI_DSPARK_GQA_TILED || KIMI_DSPARK_EPILOGUE_FUSED || KIMI_DSPARK_FC_W6A8)
+    (KIMI_DSPARK_KV_ONE_CALL || KIMI_DSPARK_GQA_TILED || KIMI_DSPARK_EPILOGUE_FUSED)
 
 // Split count and absolute split width of KIMI_DSPARK_GQA_TILED=2 (8 x 256 keys cover the 2,048-key window).
 #define KIMI_DSPARK_GQA_SPLITS     8u

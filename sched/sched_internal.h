@@ -8,9 +8,6 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
-#if KIMI_PREFILL_SUPERCHUNK
-#include <list>
-#endif
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,11 +40,7 @@ struct PrefixBlockKeyHash {
     }
 };
 
-#if KIMI_PREFILL_SUPERCHUNK
-using PrefixLinks = std::list<uint64_t>;  // edges can be spliced from the workspace without allocating
-#else
 using PrefixLinks = std::vector<uint64_t>;
-#endif
 
 struct PrefixNode {
     std::shared_ptr<const kimi::prefix::Images> images;
@@ -136,20 +129,6 @@ struct PrefixTreeCache {
     std::unordered_map<uint64_t, std::unique_ptr<PrefixNode>> nodes;
     // Bucket map handles theoretical 128-bit hash collisions via exact 256-token memcmp!
     std::unordered_map<PrefixBlockKey, PrefixLinks, PrefixBlockKeyHash> index;
-#if KIMI_PREFILL_SUPERCHUNK
-    struct Reservation {
-        std::vector<decltype(nodes)::node_type> nodes_free;
-        std::vector<decltype(index)::node_type> buckets_free;
-        PrefixLinks links;
-        size_t capacity = 0;
-    } reserve;
-    uint32_t staged_seq = SCHED_INVALID_SEQ;
-    uint32_t staged_start = 0, staged_end = 0;
-    bool permits(uint32_t sid, uint32_t pos, uint32_t end) const {
-        return staged_seq == SCHED_INVALID_SEQ ||
-               (staged_seq == sid && staged_start <= pos && pos < end && end <= staged_end);
-    }
-#endif
     // Lookup scratch, reserved to max_seq_pages at init so a lookup never allocates.
     std::vector<PrefixNode*> match_scratch;
     KdaReclaimScan reclaim_scan;
@@ -689,9 +668,6 @@ bool prefix_cache_reclaim_one_kda(
     uint32_t exclude_slot,
     uint64_t fork_parent,
     bool need_free_slot);
-#if KIMI_PREFILL_SUPERCHUNK
-bool prefix_can_finalize(const SchedEngine* eng, const SequenceState& seq, uint32_t end);
-#endif
 void prefix_cache_register_completed_blocks(
     SchedEngine* eng, SequenceState& seq, uint32_t kda_slot_at_block_end);
 // Removes the unpinned leaf `victim_id` from the tree and its hash index and drops the cache's references to its KV

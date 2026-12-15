@@ -3,9 +3,6 @@
 #pragma once
 
 // Route a short C=1 sharded prompt tail through the target's linear decode tree.
-#ifndef KIMI_SHORT_SUFFIX_DECODE_PASS
-#define KIMI_SHORT_SUFFIX_DECODE_PASS 0
-#endif
 
 // In turbo EDV and decode dynamic K, pin every expert for a control token and its direct children (default 1 since
 // v1.6.0; acts only with --turbo).
@@ -18,12 +15,6 @@
 
 // Under --turbo, defer draft-row control winners to a full-routing root step.
 // Off by default because each deferral can cost another target pass.
-#ifndef KIMI_TURBO_CONTROL_VETO
-#define KIMI_TURBO_CONTROL_VETO 0
-#endif
-#if KIMI_TURBO_CONTROL_VETO != 0 && KIMI_TURBO_CONTROL_VETO != 1
-#error "KIMI_TURBO_CONTROL_VETO must be 0 or 1"
-#endif
 
 #include "kimi_wide_copy_switch.h"
 
@@ -223,7 +214,7 @@ KimiFastStatus kimi_fast_capture_last(KimiFastHandle* h, const uint32_t* tokens,
 KimiFastStatus kimi_fast_init_v2(const KimiFastConfig* cfg, const KimiFastInitOptions* opts,
                                  KimiFastHandle** out_handle);
 
-#if KIMI_TURBO_EDV_SPECIAL_GUARD || KIMI_TURBO_CONTROL_VETO
+#if KIMI_TURBO_EDV_SPECIAL_GUARD
 // Turbo init with the tokenizer's sorted, distinct special IDs. Copies the list before returning.
 KimiFastStatus kimi_fast_init_edv_special(const KimiFastConfig* cfg, uint32_t kv_admission_cap,
                                          const uint32_t* ids, uint32_t count, KimiFastHandle** out_handle);

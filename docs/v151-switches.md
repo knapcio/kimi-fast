@@ -8,12 +8,12 @@ keeps its `v151` name because other documents link to it. The Makefile describes
 [internals.md](internals.md#default-build-switches) explains the default ones.
 
 **Default on.** `KIMI_DEFAULT_ON_SWITCHES` in `kimi_switches.mk` lists the switches whose header default is `1`. A
-plain `make` builds them; `make 'EXTRA_CXXFLAGS=$(KIMI_ALL_OFF_FLAGS)'` turns all of them off (the `v1.5.0`
-configuration, for A/B runs).
+plain `make` builds them. `KIMI_C1_SHORT_UNFUSED`, `KIMI_STATIC_ROW_FUSE` and `KIMI_PREFILL_DSA_THRESH` must stay
+on since the `v1.7.0` kernels need them: the build stops at `0`.
 
 - Since `v1.5.1`: `KIMI_MLA_SMEM_PITCH17`, `KIMI_MLA_KEY_TILES`, `KIMI_DSA_KEY_REGS`, `KIMI_DSA_SCORE_TREE`,
   `KIMI_UNION_BITMAP`, `KIMI_KDA_LINEAR_FAST`, `KIMI_DSPARK_KV_ONE_CALL`, `KIMI_DSPARK_GQA_TILED`,
-  `KIMI_DSPARK_EPILOGUE_FUSED`, `KIMI_PREFILL_DOWN_TRANSPOSED`, `KIMI_KDA_DECODE_OPT`, `KIMI_PREFILL_KDA_SMEM_OPT`,
+  `KIMI_DSPARK_EPILOGUE_FUSED`, `KIMI_KDA_DECODE_OPT`, `KIMI_PREFILL_KDA_SMEM_OPT`,
   `KIMI_C1_RESIDUAL_FUSED`, `KIMI_C1_SHORT_UNFUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_DSA_GLOBAL_THRESHOLD`,
   `KIMI_LONGCTX_CTRL_SLIM`, `KIMI_MLA_LOCAL_MIRROR`, `KIMI_IRLS_SHORT_PRIOR`, and for `--turbo` only
   `KIMI_TURBO_CMS_WIDE`, `KIMI_TURBO_BATCH_EDV`, `KIMI_TURBO_PREFILL_FP8`, `KIMI_TURBO_MLA_TC`, `KIMI_TURBO_DSA_TC`,
@@ -44,16 +44,15 @@ configuration, for A/B runs).
 - Values: `KIMI_IRLS_FIRST_REFIT=24` (since `v1.5.1`), the MLA mirror window `KIMI_MLA_MIRROR_FIRST_TOKENS=2304` to
   `KIMI_MLA_MIRROR_CAPACITY_TOKENS=32768` (`v1.5.1`: `8192` to `16384`; `v1.5.2`: `2304` to `16384`, still the default
   with `KIMI_MLA_MIRROR_COMPACT=0`) and the adaptive decode dynamic K level (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL=-1`,
-  `v1.6.0`). `KIMI_ALL_OFF_FLAGS` sets every switch above to `0` and `KIMI_IRLS_FIRST_REFIT=0`.
+  `v1.6.0`).
 
-**Default off.** Every other switch, including `KIMI_STATIC_ROW_FUSE_FB` (chain `1`), `KIMI_TURBO_CONTROL_VETO`
-(`v1.6.1`; experimental, off, known defects: do not enable, see below) and, new in `v1.7.0` and still being measured,
+**Default off.** Every other switch, including, new in `v1.7.0` and still being measured,
 `KIMI_POLICY_FILE`, `KIMI_STEP_TRACE` and `KIMI_HORIZON_CTX_BANDS` (`work/o-policy`,
-[policy-and-trace.md](policy-and-trace.md)) and `KIMI_WIDE_DECODE_ROWEXACT` (`work/o-wide-exact`: all-fit DSA rows in
-position order in the sharded decode passes, so a row within about 64 tokens below 2,048 gets the same bits in wide
-and narrow steps; a GPU test showed rows depending on the step width there without it and identical with it, cost
-not measured; `use_prefill_v7` bit 29, in the NVMe key; `build/test_wide_rowexact`). The run-time options
+[policy-and-trace.md](policy-and-trace.md)). The run-time options
 `--kv-admission-cap` and `--incremental-tokenize` are off unless passed.
+
+**Removed after `v1.8.0`.** The older experiment switches that never shipped are gone from the code.
+Their bits stay reserved and are always `0`. The tables below mark them `removed`.
 
 ## StartupDigest (`src/startup_digest.h`)
 
@@ -82,41 +81,41 @@ says whether the bit changes the fingerprint (yes = stored KV / KDA state differ
 | | 4, 16..31 | `KIMI_PREFILL_ONE_PASS_FORCE_REDO`, its period | compiled | no |
 | | 5 | `KIMI_TURBO_CMS_WIDE` | effective | no |
 | | 6 | `KIMI_TURBO_BATCH_EDV` | effective | no |
-| | 7 | `KIMI_MOE_DOWN_Q1417` | compiled | yes (copy: sched_ready 30) |
+| | 7 | `KIMI_MOE_DOWN_Q1417` (removed) | compiled | yes (copy: sched_ready 30) |
 | | 8..10 | `KIMI_TURBO_PREFILL_FP8` | compiled | no (effective: use_prefill_v7 22..23) |
 | | 11 / 12 / 13 / 14 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_KDA_FP16` / `_FC1_BTAB` | compiled | no (effective bits below) |
 | | 15 | `KIMI_TURBO_PREFILL_DYNK` | effective | yes (copy: use_prefill_v7 3) |
 | mla_mirror_window (48) | 0..17 / 18..31 | `KIMI_MLA_MIRROR_FIRST_TOKENS` / `KIMI_MLA_MIRROR_CAPACITY_TOKENS` | compiled | no |
 | mla_mirror_window (canonical copy only) | 27 / 28 | guarded rows outside the EDV budget / control veto | effective | yes |
-| use_prefill_v7 | 2 | `KIMI_PREFILL_ALPHA_ON_WEIGHTS` | effective | yes |
+| use_prefill_v7 | 2 | `KIMI_PREFILL_ALPHA_ON_WEIGHTS` (removed) | effective | yes |
 | | 4 | `KIMI_WIDE_DECODE_FAST` | compiled | yes |
 | | 22..23 | `KIMI_TURBO_PREFILL_FP8` | effective | yes |
 | | 24 | `KIMI_TURBO_KDA_FP16` | effective | yes |
-| | 29 | `KIMI_WIDE_DECODE_ROWEXACT` (v1.7.0, default off; masked from the fingerprint before, unused since v1.1) | compiled | yes |
+| | 29 | `KIMI_WIDE_DECODE_ROWEXACT` (v1.7.0, default off; masked from the fingerprint before, unused since v1.1) (removed) | compiled | yes |
 | sched_ready | 1 / 16 / 31 | `KIMI_TURBO_MLA_TC` / `_DSA_TC` / `_FC1_BTAB` | effective | yes |
 | dspark_irls_variant (228) | 0..15, 16 | `KIMI_IRLS_FIRST_REFIT`, `KIMI_IRLS_SHORT_PRIOR` (+ `KIMISP01` record) | compiled | no |
 | switch_flags (232) | 0 | `KIMI_C1_SHORT_UNFUSED_CHECK` | compiled | no |
 | | 1 / 2 | `KIMI_MLA_LOCAL_MIRROR`, `_CHECK` | compiled | no |
-| | 3 / 4 | `KIMI_MOE_DOWN_PIPELINED`, `_CHECK` | compiled | no |
-| | 5 | `KIMI_MLA_RANK_PARTIAL_LSE` | compiled | yes |
-| | 6 | `KIMI_PACKED_PREFILL` | compiled | no |
-| | 7 / 8 | `KIMI_PREFILL_DOWN_TWO_PASS`, `_CHECK` | compiled | no |
+| | 3 / 4 | `KIMI_MOE_DOWN_PIPELINED`, `_CHECK` (removed) | compiled | no |
+| | 5 | `KIMI_MLA_RANK_PARTIAL_LSE` (removed) | compiled | yes |
+| | 6 | `KIMI_PACKED_PREFILL` (removed) | compiled | no |
+| | 7 / 8 | `KIMI_PREFILL_DOWN_TWO_PASS`, `_CHECK` (removed) | compiled | no |
 | | 9 / 10 | `KIMI_PREFILL_SKIP_PLACEHOLDER_ROWS`, `_CHECK` | compiled | no |
-| | 11 | `KIMI_SHORT_SUFFIX_DECODE_PASS` | compiled | yes (also hashes the WHT masks) |
+| | 11 | `KIMI_SHORT_SUFFIX_DECODE_PASS` (removed) | compiled | yes (also hashes the WHT masks) |
 | | 12 | `KIMI_PARTIAL_TIP_CACHE` | compiled | yes |
-| | 13 | `KIMI_LONE_DECODER_FAST_PATH` | compiled | yes |
+| | 13 | `KIMI_LONE_DECODER_FAST_PATH` (removed) | compiled | yes |
 | | 14 | `KIMI_PREFILL_NEAR_TAIL_CKPT` | compiled | yes |
 | | 15 | `KIMI_L2_PF_WIDE_CHECK` (v1.5.2) | compiled | no |
 | | 16 | `KIMI_TURBO_DECODE_DYNK` (v1.6.0) | compiled | no |
 | | 17..18 | decode dynamic K policy (3 for union-aware draft rows, 0 when inactive; 1 and 2 retired) | effective | yes |
 | | 19..25 | decode dynamic K mode: 101 adaptive (default), 102..107 fixed level 0..5 (`KIMI_TURBO_DECODE_DYNK_FIXED_LEVEL`), 0 inactive; `n14` builds put the mass threshold 1..100 here | effective | yes (the tuning record is exchanged after the digest) |
-| | 26 | tokenizer membership for guarded EDV or decode dynamic K, or `KIMI_TURBO_CONTROL_VETO` | effective | yes (sorted ID hash in canonical `spec_dyn_m8_bits`) |
+| | 26 | tokenizer membership for guarded EDV or decode dynamic K | effective | yes (sorted ID hash in canonical `spec_dyn_m8_bits`) |
 | | 27 | `KIMI_PREFILL_DSA_THRESH` (v1.6.0; when set, exchange the 16-byte record of two-stage, shard-prune and slab-prune cutoffs and check mode) | compiled | no |
 | | 28 | Sharded prefill v7 workspace geometry agreement after reservation (primary and packed, v1.6.0) | effective | no |
 | | 29 | `KIMI_MLA_MIRROR_COMPACT` (v1.6.0; bit 19 on its branch, 17 and 18 earlier protocols without the hard-error allocation vote) | compiled | no |
 | | 30 | `KIMI_VISION` image control protocol (v1.6.0; bit 22 on its branch, 19 to 21 earlier protocols without image cache spans, the tower placement vote or per-sequence projection ownership; `78f81c4` put the bit-21 protocol on bit 30, never released) | compiled | no (image pages key on the image hashes and the vision pack checksum instead) |
 | | 31 | `KIMI_PREFILL_COMM_OPT` (v1.7.0; reserved for it in v1.6.0, bit 16 on its branch) | compiled | no |
-| opt_flags | 30 | Prefill split-half MoE Down reduce-scatter (`KIMI_PREFILL_COMM_OPT` with `KIMI_PREFILL_SUPERCHUNK_CHECK` off; v1.7.0) | effective | no |
+| opt_flags | 30 | Prefill split-half MoE Down reduce-scatter (`KIMI_PREFILL_COMM_OPT`; v1.7.0) | effective | no |
 | profile_every (236) | all | `KIMI_FAST_PROFILE_EVERY` cadence (run time) | effective | no |
 
 `switch_flags` bits 16..31 in `v1.6.0`: `work/a151-n11-prefill-dsa-thresh` and `work/a151-n14-dynk-lean` both took bit
@@ -154,15 +153,13 @@ If loading fails, all ranks retry with the next eligible owner and the same chec
 0's pack only, the tower stays on rank 0 and no patches are sent.
 
 Switches without a digest bit are byte-identical (the sieved stack, `KIMI_KDA_DECODE_OPT`,
-`KIMI_PREFILL_KDA_SMEM_OPT`, `KIMI_C1_RESIDUAL_FUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_PREFILL_GROUP_PARALLEL`,
-`KIMI_PREFILL_DOWN_LOCAL_AGG`, `KIMI_PREFILL_DOWN_OWNER_ROWS`, `KIMI_PREFILL_SUPERCHUNK`, `KIMI_PREFILL_KDA_L2`,
-`KIMI_W6A8_REG80`, `KIMI_L2_PF_WIDE` (default on since v1.5.2: decode collective wait warps prefetch the next
-attention weights, `KIMI_L2_PF_BYTES` window), `KIMI_STATIC_ROW_FUSE` and `KIMI_STATIC_ROW_FUSE_FB` (v1.5.2, fused
-decode row-wise kernels), `KIMI_TREE_*` and the other policy switches below) or negotiate in the readiness vote.
+`KIMI_PREFILL_KDA_SMEM_OPT`, `KIMI_C1_RESIDUAL_FUSED`, `KIMI_DSPARK_SHORTLIST_MERGE`, `KIMI_PREFILL_KDA_L2`,
+`KIMI_L2_PF_WIDE` (default on since v1.5.2: decode collective wait warps prefetch the next
+attention weights, `KIMI_L2_PF_BYTES` window), `KIMI_STATIC_ROW_FUSE` (v1.5.2, fused
+decode row-wise kernels) and the policy switches below) or negotiate in the readiness vote.
 
 Readiness vote (one byte, AND over ranks, `src/engine_api.cu`): bit 0 ready; 1 / 2 `KIMI_DSA_GLOBAL_THRESHOLD`
-(+ `_CHECK`); 3 / 4 `KIMI_LONGCTX_CTRL_SLIM` (+ `_CHECK`); 5 / 6 / 7 `KIMI_DSA_PERSIST_BOUNDS` pool (+ `_CHECK`,
-+ `KIMI_DSA_ADAPTIVE_STAGE2`). A failed reservation clears the whole byte.
+(+ `_CHECK`); 3 / 4 `KIMI_LONGCTX_CTRL_SLIM` (+ `_CHECK`); 5 / 6 / 7 reserved (removed). A failed reservation clears the whole byte.
 
 A mirror window other than 8192–16384 (so also the default one) requests a RAM-plan vote through the second rail’s
 unused self-QP in the bootstrap hello. All ranks must support that vote and pass it before scheduler allocation and
@@ -178,8 +175,8 @@ expects the same records in the same order and parses each whole in its own exch
 3. Turbo control record (`v1.6.1`, `switch_flags` bit 26 with decision-policy bit 31): the control policy word, then
    the tokenizer control-token ID bitmap.
 4. `KIMISP01` short prior (`KIMI_IRLS_SHORT_PRIOR`, `dspark_irls_variant` bit 16).
-5. Depth-2 sibling thresholds (`KIMI_TREE_D2_SIBLING`, decision-policy bit 13).
-6. Deep-chain limits and priors (`KIMI_TREE_DEEP_CHAIN`, decision-policy bit 14).
+5. Reserved (decision-policy bit 13, removed).
+6. Reserved (decision-policy bit 14, removed).
 7. `KIMIPL01` run-time policy record (`KIMI_POLICY_FILE`, `v1.7.0`): follows exactly when `sched_policy_version`
    carries the policy-file revision (+20, see below); the mismatch report names the differing knobs.
 
@@ -237,31 +234,28 @@ to go into a record, as the policy file's knobs do.
 
 | Bit | Switch |
 |---|---|
-| 8 | `KIMI_BATCH_SAM_SKELETON_FLOOR` |
-| 9 | `KIMI_BATCH_DRAFT_TRIM` |
-| 10 | `KIMI_HORIZON_CONF_FLOOR` |
-| 11 | `KIMI_DSPARK_CTX_WITH_TIP` |
-| 12 | `KIMI_LONE_DECODER_FAST_PATH` |
-| 13 | `KIMI_TREE_D2_SIBLING` |
-| 14 | `KIMI_TREE_DEEP_CHAIN` |
-| 15 | `KIMI_SHORT_SUFFIX_DECODE_PASS` |
+| 8 | `KIMI_BATCH_SAM_SKELETON_FLOOR` (removed) |
+| 9 | `KIMI_BATCH_DRAFT_TRIM` (removed) |
+| 10 | `KIMI_HORIZON_CONF_FLOOR` (removed) |
+| 11 | `KIMI_DSPARK_CTX_WITH_TIP` (removed) |
+| 12 | `KIMI_LONE_DECODER_FAST_PATH` (removed) |
+| 13 | `KIMI_TREE_D2_SIBLING` (removed) |
+| 14 | `KIMI_TREE_DEEP_CHAIN` (removed) |
+| 15 | `KIMI_SHORT_SUFFIX_DECODE_PASS` (removed) |
 | 16..23 | `KIMI_WIDE_COPY_MIN_MATCH` when not 16 |
-| 24 | `KIMI_PREFILL_SUPERCHUNK` |
-| 25 | `KIMI_PACKED_PREFILL` |
+| 24 | `KIMI_PREFILL_SUPERCHUNK` (removed) |
+| 25 | `KIMI_PACKED_PREFILL` (removed) |
 | 26 | `KIMI_REPL_HEAD_DEMOTE` (default 1) |
 | 27 | `KIMI_PARTIAL_TIP_CACHE` (default 1) |
 | 28 | `KIMI_COALESCE_COLD_PREFIX` (default 1) |
 | 29 | run-time KV admission cap (`--kv-admission-cap`), adds 2 to the base for the ordered allocation quote |
 | 30 | `KIMI_PREFILL_NEAR_TAIL_CKPT` |
-| 31 | Turbo control policy, set in `StartupDigest.sched_policy_version` only when active. The post-digest tokenizer record starts with a uint32 policy word before the ID bitmap. Bit 0 selects `KIMI_TURBO_EDV_SPECIAL_GUARD` with full rows outside the budget and bit 1 selects `KIMI_TURBO_CONTROL_VETO`. |
+| 31 | Turbo control policy, set in `StartupDigest.sched_policy_version` only when active. The post-digest tokenizer record starts with a uint32 policy word before the ID bitmap. Bit 0 selects `KIMI_TURBO_EDV_SPECIAL_GUARD` with full rows outside the budget. Bit 1 is reserved (removed). |
 
 ## Other shared tables
 
 Batch error codes: -10 admission, -11 not found, -12 state, -13 host OOM, -14 prefix wait, -15 KV cap
 (`SCHED_ERR_KV_CAP` = `KIMI_BATCH_ERR_KV_CAP`).
-
-Refused combinations (compile error): `KIMI_TURBO_PREFILL_FP8` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`,
-`KIMI_PREFILL_TILE_REUSE` + `KIMI_PREFILL_ALPHA_ON_WEIGHTS`, `KIMI_C1_SHORT_UNFUSED_CHECK` + `KIMI_MOE_DOWN_PIPELINED`.
 
 `KIMI_TURBO_DECODE_DYNK` (default 1) acts with `--turbo`: union-aware draft pruning on layers 9..84 (policy 3).
 Row 0 stays exact. Draft rows reuse experts after EDV and keep a per-sequence adaptive share of their post-EDV gate
@@ -283,10 +277,6 @@ the root) no longer count against the EDV cap of `36` distinct experts of the ot
 votes in decode dynamic K. In `v1.6.0` they did, which starved the other draft rows (see the `v1.6.1` changelog). The
 effective policy is policy bit 31 with a policy word of `1` in front of the tokenizer bitmap, and the canonical
 fingerprint copy carries it in `mla_mirror_window` bit 27.
-`KIMI_TURBO_CONTROL_VETO` (default 0, `v1.6.1`): **experimental, off, known defects (branch-binding of a pending veto,
-veto on fully routed rows, rank-local readback failure): do not enable.** When on, it would defer a control token that
-a draft row wins to a root-only step. With `0` none of its code is compiled into the library. In measurement it
-changed no decision once the budget fix was in, and it nearly doubled the time of tool-call requests.
 Only builds with `-DKIMI_TURBO_DECODE_DYNK_STATS=1` collect and report the mean kept picks per eligible draft row
 and mean union per filtered C=1 launch on rank 0 at release and shutdown.
 Host checks are `build/host/test_decode_dynk` and `build/test_startup_digest_host`. On one GPU,

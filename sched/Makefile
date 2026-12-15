@@ -46,7 +46,7 @@ lib: libkimi_sched_v7.a
 libkimi_sched_v7.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-SCHED_HDRS := ../include/kimi_wide_copy_switch.h ../include/kimi_prefix_images.h sched_internal.h ../include/kimi_retained_memory.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h ../include/kimi_dspark_tip.h
+SCHED_HDRS := ../include/kimi_wide_copy_switch.h ../include/kimi_prefix_images.h sched_internal.h ../include/kimi_retained_memory.h sched_v7.h sched_policy_version.h cold_prefix.h sched_page.h 
 
 seq_pool.o: seq_pool.cpp $(SCHED_HDRS) $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -84,14 +84,11 @@ HOST_CXXFLAGS := -O2 -std=c++17 -I. -Wall -Wextra -Werror $(EXTRA_CXXFLAGS)
 test_prefill_pick_host: test_prefill_pick_host.cpp prefill_pick.h ../include/kimi_fast_batch.h cold_prefix.h page_restore.h $(FLAGS_STAMP)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
 
-# KIMI_PACKED_PREFILL: the plan test also covers the packed KDA root planning (packed_roots.h -> sched_internal.h,
-# which includes the CUDA runtime header), so it builds against the host stubs.
-PACKED_HOST_FLAGS := $(if $(filter -DKIMI_PACKED_PREFILL=1,$(EXTRA_CXXFLAGS)),-I../spec_boost/host_stubs -D__host__= -D__device__=)
-test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm/prefill_reservation.h ../src/packed_prefill.h ../src/short_suffix.h ../include/kimi_fast.h packed_roots.h $(FLAGS_STAMP)
-	$(HOST_CXX) $(HOST_CXXFLAGS) $(PACKED_HOST_FLAGS) $< -o $@
+test_prefill_plan_host: test_prefill_plan_host.cpp prefill_plan.h ../comm/prefill_reservation.h ../src/short_suffix.h ../include/kimi_fast.h $(FLAGS_STAMP)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< -o $@
 
-test_prefill_plan_near_tail_host: test_prefill_plan_host.cpp prefill_plan.h ../comm/prefill_reservation.h ../src/packed_prefill.h ../src/short_suffix.h ../include/kimi_fast.h packed_roots.h $(FLAGS_STAMP)
-	$(HOST_CXX) $(HOST_CXXFLAGS) $(PACKED_HOST_FLAGS) -DKIMI_PREFILL_NEAR_TAIL_CKPT=1 $< -o $@
+test_prefill_plan_near_tail_host: test_prefill_plan_host.cpp prefill_plan.h ../comm/prefill_reservation.h ../src/short_suffix.h ../include/kimi_fast.h $(FLAGS_STAMP)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -DKIMI_PREFILL_NEAR_TAIL_CKPT=1 $< -o $@
 
 # Scheduler test of the one-pass prefill plan on the metadata-only scheduler: needs the CUDA toolkit (headers,
 # cudart) but no GPU.

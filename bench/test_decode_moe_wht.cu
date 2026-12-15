@@ -12,16 +12,13 @@
 //   5. Timing of dispatch + FC1 + Down + reduce, baseline vs factored, with routing rotated over all experts.
 //   6. Optional (argv[1] = rank*.kimi pack_v6 file): every real MoE layer is streamed through the same build()
 //      (counts verified sides) and sampled layers are checked for parity with real weights; every layer's static
-//      bound on one Down addend is computed from its scales; sampled layers add their FC1 digests (7) and, in a
-//      KIMI_MOE_DOWN_Q1417 build, the Q14.17 vs FP32 comparison (8d). Runs last.
+//      bound on one Down addend is computed from its scales; sampled layers add their FC1 digests (7).
+//      Runs last.
 //   7. FC1 B-table digests for M = 1..16 (fused and 2-chunk FC1, factored and baseline): --fc1-dump FILE writes
-//      them, --fc1-check FILE requires byte-identical FC1 outputs (e.g. KIMI_MOE_FC1_DBUF=1 against a default
-//      build). Each digest covers every row's FC1 output per expert in row order, not the raw buffer: the dispatch
+//      them, --fc1-check FILE requires byte-identical FC1 outputs (two builds).
+//      Each digest covers every row's FC1 output per expert in row order, not the raw buffer: the dispatch
 //      ranks one expert's picks with a shared-memory atomic, so a row's slot inside its group can change from run to
 //      run. FC1 timing per M.
-//   8. KIMI_MOE_DOWN_Q1417 builds: accumulator semantics against a host model (both lanes, the clamp, non-finite
-//      addends, two schedules); identical accumulator words under other Down grids, a permuted group table and a
-//      split launch; error against the FP32 form; Down and Down + reduce timing at M = 1, 6, 12, 16, 48, 64.
 //      Every build (8c): a probe row's output byte-identical at every position and step width (1..16 narrow,
 //      1..64 wide).
 //   9. The fused routed c_ms on an in-process six-rank mesh: stage time per M (compare two builds), rank agreement,
@@ -55,13 +52,6 @@
 #include <vector>
 
 using namespace kimi;
-
-// The FC1 switch lives in kernels_moe_trellis.cu; the test only reports the setting it was built with.
-#ifdef KIMI_MOE_FC1_DBUF
-#define KIMI_MOE_FC1_DBUF_BUILD KIMI_MOE_FC1_DBUF
-#else
-#define KIMI_MOE_FC1_DBUF_BUILD 0
-#endif
 
 #define CK(expr)                                                                              \
     do {                                                                                      \
@@ -377,7 +367,7 @@ void timing_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
 }
 
 
-// ---- Section 7: FC1 B tables across builds (KIMI_MOE_FC1_DBUF) and FC1 timing ----
+// ---- Section 7: FC1 B tables across builds and FC1 timing ----
 // The digest of one FC1 launch must not depend on where the dispatch put each row. The dispatch ranks the picks of
 // one expert with a shared-memory atomic (kimi_moe_group_dispatch_kernel: pos = atomicAdd(&sm_cnt[e], 1)), so for
 // M >= 3 (picks from several warps) which group of an expert a row lands in and its slot inside the group can
@@ -385,8 +375,7 @@ void timing_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
 // consumer finds it again through row_ids, so the order never changes a result, but it moves the row's words in
 // the buffer. The digest therefore hashes, per expert in ascending id, the expert's rows in ascending row order with
 // each row's 4 x 64 output words (its B fragments in the four 128-column blocks), together with ng and the group
-// count per expert. It reads only the B tables (not the partials slab that a KIMI_MOE_DOWN_Q1417 FC1 also clears),
-// so builds with and without that switch give the same lines. Every word outside the live rows of the first ng
+// count per expert. It reads only the B tables. Every word outside the live rows of the first ng
 // slots must keep the canary (FC1 writes nothing else); a stray word fails the test and enters the digest.
 uint64_t fnv64(const void* p, size_t n, uint64_t h = 0xCBF29CE484222325ull) {
     const uint8_t* c = static_cast<const uint8_t*>(p);
@@ -527,7 +516,7 @@ void fc1_timing_suite(const Bufs& b, const MoeDecodeWht* w) {
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     std::printf("  %-4s %-6s %-10s %12s   (2-chunk FC1 barriers per task: %s)\n", "M", "groups", "kernel",
-                "FC1 us", KIMI_MOE_FC1_DBUF_BUILD ? "57, double-buffered" : "84");
+                "FC1 us", "84");
     for (uint32_t M : {1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u}) {
         const uint32_t mg = M * K;
         std::vector<float> t;
@@ -711,346 +700,12 @@ void q_width_suite(const Bufs& b, const WideBufs& wb, const MoeDecodeWht* w, std
     }
 }
 
-#if KIMI_MOE_DOWN_Q1417
-// ---- Section 8: Q14.17 decode Down (KIMI_MOE_DOWN_Q1417 builds) ----
-constexpr uint32_t QW = MOE_DEC_Q_CLEAR_WORDS;  // accumulator words per row
-
-// One warp per addend set (128 values into block 0 of `row`), sets visited in `perm` order by however many warps
-// the launch has.
-__global__ void q_add_sets_kernel(int32_t* row, const float* vals, const uint32_t* perm, uint32_t nsets) {
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t nw   = (gridDim.x * blockDim.x) >> 5u;
-    for (uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u; i < nsets; i += nw) {
-        const uint32_t s = perm[i];
-        float v[4];
-        for (uint32_t k = 0; k < 4u; k++) v[k] = vals[s * 128u + lane + 32u * k];
-        moe_dec_q1417_add(row, 0u, lane, 32u, v);
-    }
-}
-
-__global__ void q_fold_block_kernel(const float* row_base, uint32_t blk, const uint32_t* mask, float* out) {
-    const float4 v = moe_dec_q1417_fold(row_base, blk, mask);
-    reinterpret_cast<float4*>(out)[threadIdx.x & 31u] = v;
-}
-
-struct QRow {
-    float* row = nullptr;  // one partials-slab row
-    float* vals = nullptr;
-    uint32_t* perm = nullptr;
-    float* out = nullptr;
-};
-
-// Adds `vals` (nsets x 128) with two schedules, checks they leave identical words, and returns the words + fold.
-bool q_unit_run(const QRow& q, const std::vector<float>& vals, std::vector<int32_t>& words, std::vector<float>& fold) {
-    const uint32_t nsets = uint32_t(vals.size() / 128u);
-    CK(cudaMemcpy(q.vals, vals.data(), vals.size() * 4u, cudaMemcpyHostToDevice));
-    std::vector<int32_t> w[2];
-    for (int sched = 0; sched < 2; sched++) {
-        std::vector<uint32_t> perm(nsets);
-        for (uint32_t i = 0; i < nsets; i++) perm[i] = sched ? (nsets - 1u - i) : i;
-        CK(cudaMemcpy(q.perm, perm.data(), nsets * 4u, cudaMemcpyHostToDevice));
-        CK(cudaMemset(q.row, 0, QW * 4u));
-        if (sched == 0) q_add_sets_kernel<<<1, 32u * nsets>>>(reinterpret_cast<int32_t*>(q.row), q.vals, q.perm, nsets);
-        else            q_add_sets_kernel<<<nsets, 32>>>(reinterpret_cast<int32_t*>(q.row), q.vals, q.perm, nsets);
-        CK(cudaGetLastError());
-        w[sched].resize(QW);
-        CK(cudaMemcpy(w[sched].data(), q.row, QW * 4u, cudaMemcpyDeviceToHost));
-    }
-    q_fold_block_kernel<<<1, 32>>>(q.row, 0u, nullptr, q.out);
-    CK(cudaGetLastError());
-    fold.resize(128u);
-    CK(cudaMemcpy(fold.data(), q.out, 128u * 4u, cudaMemcpyDeviceToHost));
-    words = w[0];
-    return w[0] == w[1];
-}
-
-// Host model of moe_dec_q1417_add / moe_dec_q1417_fold for block 0 without signs.
-void q_host_model(const std::vector<float>& vals, std::vector<int64_t>& fine, std::vector<int64_t>& esc, uint32_t& flags) {
-    fine.assign(128u, 0); esc.assign(128u, 0); flags = 0u;
-    for (size_t i = 0; i < vals.size(); i++) {
-        const float v = vals[i];
-        const uint32_t c = uint32_t(i % 128u);
-        if (std::fabs(v) <= 1023.0f) {
-            fine[c] += int64_t(std::nearbyint(double(v) * 131072.0));
-        } else if (std::isfinite(v)) {
-            const double s = std::min(std::max(double(v) * 8.0, -134217720.0), 134217720.0);
-            esc[c] += int64_t(std::nearbyint(s));
-            flags |= 1u;
-        } else {
-            flags |= 2u;
-        }
-    }
-}
-
-void q_unit_suite() {
-    QRow q;
-    CK(cudaMalloc(&q.row, MOE_DEC_Q_ROW_WORDS * 4u));
-    CK(cudaMalloc(&q.vals, 64u * 128u * 4u));
-    CK(cudaMalloc(&q.perm, 64u * 4u));
-    CK(cudaMalloc(&q.out, 128u * 4u));
-    std::mt19937 rng(99u);
-    std::normal_distribution<float> n1(0.0f, 1.0f), n600(0.0f, 600.0f);
-    struct Case { const char* name; std::vector<float> v; };
-    std::vector<Case> cases;
-    { Case c{"16 addends N(0,1)", std::vector<float>(16u * 128u)}; for (auto& x : c.v) x = n1(rng); cases.push_back(c); }
-    { Case c{"16 x +1023 (largest Q14.17 sum, 2^31 - 2^21)", std::vector<float>(16u * 128u, 1023.0f)}; cases.push_back(c); }
-    { Case c{"16 x -1023", std::vector<float>(16u * 128u, -1023.0f)}; cases.push_back(c); }
-    { Case c{"16 addends N(0,600): escape lane", std::vector<float>(16u * 128u)}; for (auto& x : c.v) x = n600(rng); cases.push_back(c); }
-    { Case c{"16 x 3e7 (beyond the escape clamp)", std::vector<float>(16u * 128u, 3.0e7f)}; cases.push_back(c); }
-    { Case c{"NaN and Inf addends", std::vector<float>(16u * 128u)}; for (auto& x : c.v) x = n1(rng);
-      c.v[3u * 128u + 5u] = std::numeric_limits<float>::quiet_NaN(); c.v[9u * 128u + 77u] = INFINITY; cases.push_back(c); }
-    for (const Case& c : cases) {
-        std::vector<int32_t> words; std::vector<float> fold;
-        const bool sched_same = q_unit_run(q, c.v, words, fold);
-        std::vector<int64_t> fine, esc; uint32_t flags = 0u;
-        q_host_model(c.v, fine, esc, flags);
-        bool words_ok = (uint32_t(words[MOE_DEC_Q_FLAG_OFF]) == flags);
-        bool fold_ok = true;
-        for (uint32_t col = 0; col < 128u; col++) {
-            words_ok = words_ok && words[col] == int32_t(fine[col]) && words[MOE_DEC_Q_ESC_OFF + col] == int32_t(esc[col]) &&
-                       fine[col] >= INT32_MIN && fine[col] <= INT32_MAX && esc[col] >= INT32_MIN && esc[col] <= INT32_MAX;
-            float want = float(int32_t(fine[col])) * (1.0f / 131072.0f);
-            if (flags & 1u) want += float(int32_t(esc[col])) * 0.125f;
-            if (flags & 2u) fold_ok = fold_ok && std::isnan(fold[col]);
-            else            fold_ok = fold_ok && std::memcmp(&want, &fold[col], 4u) == 0;
-        }
-        std::printf("  %-46s schedules %s, words %s, fold %s (flags %u, col 0 -> %.6g)\n", c.name,
-                    sched_same ? "identical" : "DIFFER", words_ok ? "= host" : "!= host", fold_ok ? "= host" : "!= host",
-                    flags, double(fold[0]));
-        EXPECT(sched_same && words_ok && fold_ok, "Q14.17 unit case '%s'", c.name);
-    }
-    cudaFree(q.row); cudaFree(q.vals); cudaFree(q.perm); cudaFree(q.out);
-}
-
-void q_clear(float* slab, uint32_t rows, cudaStream_t st) {
-    CK(cudaMemset2DAsync(slab, MOE_DEC_Q_ROW_WORDS * 4u, 0, QW * 4u, rows, st));
-}
-
-std::vector<int32_t> q_read(const float* slab, uint32_t rows, cudaStream_t st) {
-    std::vector<int32_t> h(size_t(rows) * QW);
-    CK(cudaStreamSynchronize(st));
-    CK(cudaMemcpy2D(h.data(), QW * 4u, slab, MOE_DEC_Q_ROW_WORDS * 4u, QW * 4u, rows, cudaMemcpyDeviceToHost));
-    return h;
-}
-
-// Same rows, same picks, other CTA schedules: Down grids of 14 / 42 / 98 / 182 CTAs, the group table permuted (and
-// its B tables with it), and the groups split over two Down launches. The accumulator words must not change.
-void q_schedule_suite(const Bufs& b, const MoeDecodeWht* w, std::mt19937& rng) {
-    ActiveExpertGroup* g2 = nullptr; uint32_t* btab2 = nullptr; uint32_t* ng2 = nullptr;
-    CK(cudaMalloc(&g2, 256u * sizeof(ActiveExpertGroup)));
-    CK(cudaMalloc(&btab2, BTAB_BYTES));
-    CK(cudaMalloc(&ng2, 8u));
-    std::vector<uint32_t> all(E);
-    for (uint32_t e = 0; e < E; e++) all[e] = e;
-    std::vector<uint32_t> ids; std::vector<float> g;
-    make_routing(rng, all, ids, g);
-    for (uint32_t M : {6u, 16u}) {
-        upload_routing(b, ids, g, M);
-        launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, nullptr, M, b.st, w, b.x);
-        launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, 256u, b.btab, b.st, w, MoeLayout::Full, b.partials, M);
-        launch_moe_tp6_k1p5_down_quadob(b.btab, b.blob, b.groups, b.ng, 256u, b.out, b.st, b.partials, nullptr, M,
-                                        b.ids, true, w);
-        CK(cudaGetLastError());
-        const std::vector<int32_t> ref = q_read(b.partials, M, b.st);
-        uint32_t ng = 0u;
-        CK(cudaMemcpy(&ng, b.ng, 4u, cudaMemcpyDeviceToHost));
-        uint32_t n_ok = 0u, n_run = 0u;
-        auto check = [&](const char* what) {
-            const bool same = (q_read(b.partials, M, b.st) == ref);
-            n_ok += same ? 1u : 0u; n_run++;
-            EXPECT(same, "M=%u %s: Q14.17 words differ from the reference schedule", M, what);
-        };
-        for (uint32_t mg : {1u, 3u, 7u, 13u}) {
-            q_clear(b.partials, M, b.st);
-            launch_moe_tp6_k1p5_down_quadob(b.btab, b.blob, b.groups, b.ng, mg, b.out, b.st, b.partials, nullptr, M,
-                                            b.ids, true, w);
-            check("grid");
-        }
-        std::vector<ActiveExpertGroup> hg(ng);
-        std::vector<uint32_t> hb(size_t(ng) * 2048u), pb(size_t(ng) * 2048u);
-        CK(cudaMemcpy(hg.data(), b.groups, ng * sizeof(ActiveExpertGroup), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hb.data(), b.btab, hb.size() * 4u, cudaMemcpyDeviceToHost));
-        std::vector<uint32_t> perm(ng);
-        for (uint32_t i = 0; i < ng; i++) perm[i] = i;
-        std::shuffle(perm.begin(), perm.end(), rng);
-        std::vector<ActiveExpertGroup> pg(ng);
-        for (uint32_t i = 0; i < ng; i++) {
-            pg[i] = hg[perm[i]];
-            std::memcpy(pb.data() + size_t(i) * 2048u, hb.data() + size_t(perm[i]) * 2048u, 2048u * 4u);
-        }
-        CK(cudaMemcpy(g2, pg.data(), ng * sizeof(ActiveExpertGroup), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(btab2, pb.data(), pb.size() * 4u, cudaMemcpyHostToDevice));
-        const uint32_t half = ng / 2u, rest = ng - half;
-        CK(cudaMemcpy(ng2, &ng, 4u, cudaMemcpyHostToDevice));
-        q_clear(b.partials, M, b.st);
-        launch_moe_tp6_k1p5_down_quadob(btab2, b.blob, g2, ng2, 256u, b.out, b.st, b.partials, nullptr, M, b.ids,
-                                        true, w);
-        check("permuted groups");
-        CK(cudaMemcpy(ng2, &half, 4u, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(ng2 + 1, &rest, 4u, cudaMemcpyHostToDevice));
-        q_clear(b.partials, M, b.st);
-        launch_moe_tp6_k1p5_down_quadob(btab2, b.blob, g2, ng2, half, b.out, b.st, b.partials, nullptr, M, b.ids,
-                                        true, w);
-        launch_moe_tp6_k1p5_down_quadob(btab2 + size_t(half) * 2048u, b.blob, g2 + half, ng2 + 1, rest, b.out, b.st,
-                                        b.partials, nullptr, M, b.ids, true, w);
-        check("two launches");
-        std::printf("  M=%-2u %u groups: %u / %u schedules leave identical Q14.17 words (grids 14..192 CTAs, "
-                    "permuted groups, split launch)\n", M, ng, n_ok, n_run);
-    }
-    cudaFree(g2); cudaFree(btab2); cudaFree(ng2);
-}
-
-struct QErr { double rel_max = 0.0, rel_elem = 0.0, max_addend = 0.0; };
-
-// Q14.17 against the FP32 form (default build arithmetic) for the same rows: max|diff| / max|ref|, the largest
-// element-wise relative error over elements with |ref| >= 1e-2 * max|ref|, and the largest |addend| (read from
-// the FP32 partials).
-QErr q_vs_f32(const Bufs& b, const MoeDecodeWht* w, uint32_t M) {
-    QErr r;
-    const uint32_t mg = M * K;
-    std::vector<float> o[2];
-    for (int f = 0; f < 2; f++) {
-        launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, nullptr, M, b.st, w, b.x);
-        launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, mg, b.btab, b.st, w, MoeLayout::Full, b.partials, M);
-        if (f == 0) {
-            launch_moe_tp6_k1p5_down_quadob_f32ref(b.btab, b.blob, b.groups, b.ng, mg, b.out, b.st, b.partials, nullptr,
-                                                   M, b.ids, w, MoeLayout::Full, false);
-            CK(cudaStreamSynchronize(b.st));
-            std::vector<float> part(size_t(M) * K * W);
-            CK(cudaMemcpy(part.data(), b.partials, part.size() * 4u, cudaMemcpyDeviceToHost));
-            for (float v : part) r.max_addend = std::max(r.max_addend, double(std::fabs(v)));
-        } else {
-            launch_moe_tp6_k1p5_down_quadob(b.btab, b.blob, b.groups, b.ng, mg, b.out, b.st, b.partials, nullptr, M,
-                                            b.ids, false, w);
-        }
-        CK(cudaGetLastError());
-        CK(cudaStreamSynchronize(b.st));
-        o[f].resize(size_t(M) * W);
-        CK(cudaMemcpy(o[f].data(), b.out, o[f].size() * 4u, cudaMemcpyDeviceToHost));
-    }
-    bool fin = false;
-    r.rel_max = rel_err(o[0], o[1], &fin);
-    double mr = 0.0;
-    for (float v : o[0]) mr = std::max(mr, double(std::fabs(v)));
-    for (size_t i = 0; i < o[0].size(); i++) {
-        if (std::fabs(o[0][i]) >= 1e-2 * mr) {
-            r.rel_elem = std::max(r.rel_elem, std::fabs(double(o[1][i]) - double(o[0][i])) / std::fabs(double(o[0][i])));
-        }
-    }
-    EXPECT(fin, "Q14.17 vs FP32 form: non-finite output");
-    return r;
-}
-
-void q_error_report(const Bufs& b, const MoeDecodeWht* w, const char* tag, std::mt19937& rng) {
-    std::vector<uint32_t> all(E);
-    for (uint32_t e = 0; e < E; e++) all[e] = e;
-    std::vector<uint32_t> ids; std::vector<float> g;
-    make_routing(rng, all, ids, g);
-    for (uint32_t m = 0; m < KIMI_MAX_DECODE_M; m++) {  // normalized gates, as the router writes them
-        float s = 0.0f;
-        for (uint32_t k = 0; k < K; k++) s += g[m * K + k];
-        for (uint32_t k = 0; k < K; k++) g[m * K + k] /= s;
-    }
-    for (uint32_t M : {1u, 6u, 16u}) {
-        upload_routing(b, ids, g, M);
-        const QErr e = q_vs_f32(b, w, M);
-        std::printf("  %-12s M=%-2u Q14.17 vs FP32: max|diff|/max|ref| %.3e, max element rel %.3e (|ref| >= 1%% "
-                    "of max), max |addend| %.4g\n", tag, M, e.rel_max, e.rel_elem, e.max_addend);
-        EXPECT(e.rel_max <= TOL, "%s M=%u: Q14.17 differs from FP32 by %.3e", tag, M, e.rel_max);
-    }
-}
-
-// Down (+ fold) timing, FP32 form against Q14.17, with routing rotated over all experts (L2-cold weights).
-// Narrow M: factored FC1 + Post-WHT Down as the decode graphs; wide M: the engine's wide path (baseline forms).
-void q_timing_suite(const Bufs& b, const WideBufs& wb, const MoeDecodeWht* w) {
-    constexpr uint32_t ROT = 16u, ITERS = 120u, WARM = 6u;
-    std::mt19937 rng(5150u);
-    std::vector<uint32_t> all(E);
-    for (uint32_t e = 0; e < E; e++) all[e] = e;
-    std::vector<std::vector<uint32_t>> ids(ROT);
-    std::vector<float> g;
-    for (uint32_t r = 0; r < ROT; r++) {
-        std::vector<uint32_t> a, b2; std::vector<float> ga;
-        for (uint32_t part = 0; part < WR / KIMI_MAX_DECODE_M; part++) {
-            make_routing(rng, all, a, ga);
-            b2.insert(b2.end(), a.begin(), a.end());
-        }
-        ids[r] = b2;
-    }
-    g.assign(size_t(WR) * K, 1.0f / 16.0f);
-    CK(cudaMemcpy(wb.gates, g.data(), g.size() * 4u, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(b.gates, g.data(), size_t(KIMI_MAX_DECODE_M) * K * 4u, cudaMemcpyHostToDevice));
-    cudaEvent_t e0, e1;
-    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    std::printf("  %-4s %-24s %-24s %s\n", "M", "FP32: Down / Down+reduce", "Q14.17: Down / Down+reduce",
-                "delta Down / Down+reduce (us)");
-    for (uint32_t M : {1u, 6u, 12u, 16u, 48u, 64u}) {
-        const bool wide = M > KIMI_MAX_DECODE_M;
-        const uint32_t mg = M * K;
-        const uint32_t* bt = wide ? wb.btab : b.btab;
-        const ActiveExpertGroup* gr = wide ? wb.groups : b.groups;
-        const uint32_t* ngp = wide ? wb.ng : b.ng;
-        float* out = wide ? wb.out : b.out;
-        float* part = wide ? wb.partials : b.partials;
-        const uint32_t* idp = wide ? wb.ids : b.ids;
-        const MoeDecodeWht* wd = wide ? nullptr : w;
-        // Dispatch + FC1 (which also clears the Q14.17 words) before every timed Down.
-        auto prep = [&](uint32_t it) {
-            if (wide) {
-                CK(cudaMemcpyAsync(wb.ids, ids[it % ROT].data(), size_t(M) * K * 4u, cudaMemcpyHostToDevice, b.st));
-                launch_moe_group_dispatch_wide(wb.ids, wb.gates, wb.groups, wb.ng, M, b.st);
-                launch_moe_tp6_k1p5_fc1_fused(wb.x, b.blob, wb.groups, wb.ng, mg, wb.btab, b.st, nullptr,
-                                              MoeLayout::Full, wb.partials, M);
-            } else {
-                CK(cudaMemcpyAsync(b.ids, ids[it % ROT].data(), size_t(M) * K * 4u, cudaMemcpyHostToDevice, b.st));
-                launch_moe_group_dispatch(b.ids, b.gates, b.groups, b.ng, nullptr, M, b.st, w, b.x);
-                launch_moe_tp6_k1p5_fc1_fused(b.x, b.blob, b.groups, b.ng, mg, b.btab, b.st, w, MoeLayout::Full,
-                                              b.partials, M);
-            }
-        };
-        auto down = [&](int form, bool skip) {
-            if (form == 0) {
-                launch_moe_tp6_k1p5_down_quadob_f32ref(bt, b.blob, gr, ngp, mg, out, b.st, part, nullptr, M, idp, wd,
-                                                       MoeLayout::Full, skip);
-            } else {
-                launch_moe_tp6_k1p5_down_quadob(bt, b.blob, gr, ngp, mg, out, b.st, part, nullptr, M, idp, skip, wd);
-            }
-        };
-        std::vector<float> t[2][2];
-        for (uint32_t it = 0; it < ITERS + WARM; it++) {
-            for (int q = 0; q < 2; q++) {
-                const int form = (it & 1u) ? 1 - q : q;
-                for (int with_reduce = 0; with_reduce < 2; with_reduce++) {
-                    prep(it);
-                    CK(cudaEventRecord(e0, b.st));
-                    down(form, with_reduce == 0);
-                    CK(cudaEventRecord(e1, b.st));
-                    CK(cudaEventSynchronize(e1));
-                    float ms = 0.0f;
-                    CK(cudaEventElapsedTime(&ms, e0, e1));
-                    if (it >= WARM) t[form][with_reduce].push_back(1000.0f * ms);
-                }
-            }
-        }
-        float med[2][2];
-        for (int f = 0; f < 2; f++) {
-            for (int k = 0; k < 2; k++) {
-                std::sort(t[f][k].begin(), t[f][k].end());
-                med[f][k] = t[f][k][ITERS / 2u];
-            }
-        }
-        std::printf("  %-4u %9.1f / %-12.1f %9.1f / %-12.1f %+7.1f / %+7.1f\n", M, med[0][0], med[0][1], med[1][0],
-                    med[1][1], med[1][0] - med[0][0], med[1][1] - med[0][1]);
-    }
-    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
-}
-#endif  // KIMI_MOE_DOWN_Q1417
 
 // ---- Section 9: the routed c_ms stage on an in-process six-rank mesh (kimi_comm_v5_sim_*) ----
 // Every rank runs the MoE of the same rows into its own partials slab, then the six ranks run the fused routed c_ms
 // (fold, rank-order FP32 sum, routed RMSNorm, MXFP8 quant) in the engine's pieces. Timed from one start event to the
 // last rank's end event, median of ITERS; the collective only reads the slab, so it repeats on the same data. The
-// fold is the build's (FP32 top-16 fold, or the Q14.17 read with KIMI_MOE_DOWN_Q1417=1): compare two builds.
+// fold is the FP32 top-16 fold.
 constexpr uint32_t kRanks = 6u;
 struct CmsBufs {
     CommV5SimMesh* mesh = nullptr;
@@ -1140,7 +795,7 @@ void cms_suite(const Bufs& b, const WideBufs& wb, const MoeDecodeWht* w) {
     cudaEvent_t ev0, ev1[kRanks];
     CK(cudaEventCreate(&ev0));
     for (auto& e : ev1) CK(cudaEventCreate(&e));
-    std::printf("  build fold: %s\n", KIMI_MOE_DOWN_Q1417 ? "Q14.17 (one read per column)" : "FP32 top-16 fold");
+    std::printf("  build fold: FP32 top-16 fold\n");
     std::printf("  %-4s %-7s %14s %s\n", "M", "pieces", "c_ms stage us", "ranks agree");
     for (uint32_t M : {1u, 6u, 12u, 16u, 48u, 64u}) {
         const bool wide = M > KIMI_MAX_DECODE_M;
@@ -1296,9 +951,6 @@ void real_pack_suite(const char* path, const Bufs& b, std::mt19937& rng, std::ve
     uint32_t n = 0u, n_in = 0u, n_out = 0u, n_par = 0u;
     double worst = 0.0, bound_max = 0.0;
     uint32_t bound_layer = 0u;
-#if KIMI_MOE_DOWN_Q1417
-    std::mt19937 qrng(1417u);
-#endif
     for (uint32_t l = 0u; l < KIMI_NUM_LAYERS; l++) {
         char nm[64];
         std::snprintf(nm, sizeof(nm), "L%02u.moe_k1p5", l);
@@ -1332,9 +984,6 @@ void real_pack_suite(const char* path, const Bufs& b, std::mt19937& rng, std::ve
             std::printf("  real layer %2u static bound on one Down addend: %.4g (Post-WHT), %.4g (baseline)\n", l,
                         bound, bound * std::sqrt(128.0));
             fc1_digest_suite(b, tab.get(0u), tag, fc1_lines);
-#if KIMI_MOE_DOWN_Q1417
-            q_error_report(b, tab.get(0u), tag, qrng);
-#endif
         }
     }
     std::printf("  largest static addend bound over all layers: %.4g (Post-WHT), %.4g (baseline), layer %u; the "
@@ -1374,23 +1023,6 @@ void init_routed_rank(RoutedRank& b, CommV5SimMesh* mesh, unsigned rank) {
                 std::ldexp(float(int(rng() % 65536u) - 32768), -int(5u + rng() % 22u));
         }
     }
-#if KIMI_MOE_DOWN_Q1417
-    // Q14.17 builds: each row's slab holds the Down accumulators (fine lanes, escape lanes and per-block flags), which
-    // the fused collective and the standalone fold both read with moe_dec_q1417_fold; the other words stay poison.
-    for (uint32_t row = 0; row < short_rows; ++row) {
-        float* base = partials.data() + size_t(row) * K * W;
-        for (unsigned c = 0; c < W; ++c) {
-            const int32_t fine = int32_t(rng() % (1u << 22)) - (1 << 21);
-            const int32_t esc  = (rng() % 4u == 0u) ? int32_t(rng() % 129u) - 64 : 0;
-            std::memcpy(base + c, &fine, sizeof(fine));
-            std::memcpy(base + MOE_DEC_Q_ESC_OFF + c, &esc, sizeof(esc));
-        }
-        for (unsigned blk = 0; blk < W / 128u; ++blk) {
-            const uint32_t flag = rng() % 2u;
-            std::memcpy(base + MOE_DEC_Q_FLAG_OFF + blk, &flag, sizeof(flag));
-        }
-    }
-#endif
     CK(cudaMalloc(&b.partials, partials.size() * sizeof(float)));
     CK(cudaMalloc(&b.fold, short_rows * W * sizeof(float)));
     CK(cudaMalloc(&b.sum, short_rows * W * sizeof(float)));
@@ -1641,7 +1273,6 @@ int main(int argc, char** argv) {
         else pack_path = argv[i];
     }
     std::printf("=== Decode MoE sign factoring parity (Pre-WHT FC1 + Post-WHT Down + compact magnitudes) ===\n");
-    std::printf("build: KIMI_MOE_FC1_DBUF=%d KIMI_MOE_DOWN_Q1417=%d\n", KIMI_MOE_FC1_DBUF_BUILD, KIMI_MOE_DOWN_Q1417);
     std::mt19937 rng(20261208u);
     Bufs b;
     CK(cudaStreamCreateWithFlags(&b.st, cudaStreamNonBlocking));
@@ -1694,24 +1325,9 @@ int main(int argc, char** argv) {
     fc1_timing_suite(b, w);
     WideBufs wb;
     wide_alloc(wb);
-#if KIMI_MOE_DOWN_Q1417
-    {
-        std::mt19937 qrng(1417u);
-        std::printf("[8a] Q14.17 accumulator semantics (fine / escape lanes, clamp, non-finite, two schedules)\n");
-        q_unit_suite();
-        std::printf("[8b] CTA schedule and launch-split invariance (real Down kernel)\n");
-        q_schedule_suite(b, w, qrng);
-        std::printf("[8d] Q14.17 vs FP32 form (synthetic layer); static addend bound %.4g\n",
-                    down_addend_bound(reinterpret_cast<const uint8_t*>(L.sc.data()), size_t(NSC) * 2u));
-        q_error_report(b, w, "synthetic", qrng);
-        std::printf("[8e] Down and Down + top-16 reduce timing, FP32 form vs Q14.17 (L2-cold weights)\n");
-        q_timing_suite(b, wb, w);
-    }
-#endif
     {
         std::mt19937 wrng(8080u);
-        std::printf("[8c] row position and step width invariance (%s Down)\n",
-                    KIMI_MOE_DOWN_Q1417 ? "Q14.17" : "FP32 partials");
+        std::printf("[8c] row position and step width invariance (FP32 partials Down)\n");
         q_width_suite(b, wb, w, wrng);
     }
     std::printf("[9] routed c_ms on an in-process six-rank mesh\n");

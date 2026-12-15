@@ -2,9 +2,6 @@
 // Query-Block (B_q=64) Certified Lossless Page Pruning (0/2048 diff vs exhaustive!)
 #include "dsa_tc_prefill_v7.cuh"
 #include "../include/kimi_ptx.cuh"
-#if KIMI_DSA_PERSIST_BOUNDS
-#include "../sched/sched_page.h"
-#endif
 #include <algorithm>
 #include <float.h>
 #include <math.h>
@@ -12,71 +9,6 @@
 
 namespace kimi_v7 {
 
-#if KIMI_DSA_PERSIST_BOUNDS
-size_t DsaBoundPool::reservation_bytes(uint32_t pages, uint32_t layers, uint32_t rows, uint32_t world,
-                                       uint32_t chunk_rows) {
-    size_t cached = (size_t(pages) + world - 1u) / world;
-    size_t bytes = 4u * cached * layers * (sizeof(DsaPageBoundsV7) + sizeof(uint64_t))
-                 + 4ull * pages * sizeof(DsaPageBoundsV7)
-                 + 2ull * pages * sizeof(uint64_t)
-                 + ((size_t(rows) + 63u) / 64u) * pages * 4u * sizeof(float);
-#if KIMI_DSA_PERSIST_BOUNDS_CHECK
-    bytes += size_t(chunk_rows > rows ? chunk_rows : rows) * DSA_V7_KEEP * sizeof(uint32_t)
-           + size_t(rows) * DSA_V7_KEEP * sizeof(float) + 2u * sizeof(unsigned long long);
-#else
-    (void)chunk_rows;
-#endif
-    return bytes;
-}
-
-cudaError_t DsaBoundPool::reserve(uint32_t page_count, uint32_t layer_count, uint32_t slab_rows, uint32_t world,
-                                  uint32_t chunk_rows) {
-    if (cache || !page_count || !layer_count || !slab_rows || !world) return cudaErrorInvalidValue;
-    pages = page_count;
-    layers = layer_count;
-    rows = slab_rows;
-    cache_pages = 1u + (pages - 1u) / world;
-    const size_t records = size_t(layers) * cache_pages * 4u;
-    const size_t sub_pairs = ((size_t(rows) + 63u) / 64u) * pages * 4u;
-    cudaError_t rc = cudaMalloc(&cache, records * sizeof(*cache));
-    if (rc == cudaSuccess) rc = cudaMalloc(&tags, records * sizeof(*tags));
-    if (rc == cudaSuccess) rc = cudaMemset(tags, 0, records * sizeof(*tags));
-    if (rc == cudaSuccess) rc = cudaMalloc(&overflow, size_t(pages) * 4u * sizeof(*overflow));
-    if (rc == cudaSuccess) rc = cudaMalloc(&nodes, pages * sizeof(*nodes));
-    if (rc == cudaSuccess) rc = cudaMallocHost(&host_nodes, pages * sizeof(*nodes));
-    if (rc == cudaSuccess) rc = cudaEventCreateWithFlags(&ids_uploaded, cudaEventDisableTiming);
-    if (rc == cudaSuccess) rc = cudaEventCreate(&union_begin);
-    if (rc == cudaSuccess) rc = cudaEventCreate(&union_end);
-    if (rc == cudaSuccess) rc = cudaMalloc(&sub_ub, sub_pairs * sizeof(*sub_ub));
-#if KIMI_DSA_PERSIST_BOUNDS_CHECK
-    const size_t ref_pairs = size_t(std::max(chunk_rows, rows)) * DSA_V7_KEEP;
-    if (rc == cudaSuccess) rc = cudaMalloc(&ref_pos, ref_pairs * sizeof(*ref_pos));
-    if (rc == cudaSuccess) rc = cudaMalloc(&ref_scores, size_t(rows) * DSA_V7_KEEP * sizeof(*ref_scores));
-    if (rc == cudaSuccess) rc = cudaMalloc(&mismatches, 2u * sizeof(*mismatches));
-    if (rc == cudaSuccess) rc = cudaMemset(mismatches, 0, 2u * sizeof(*mismatches));
-#else
-    (void)chunk_rows;
-#endif
-    return rc == cudaSuccess ? cudaStreamSynchronize(nullptr) : rc;
-}
-
-DsaBoundLayer DsaBoundPool::layer(uint32_t i, DsaPagedKeys keys) const {
-    size_t off = size_t(i) * cache_pages * 4u;
-    return {cache + off, overflow, tags + off, nodes, sub_ub, cache_pages, pages, (rows - 1u) / 64u + 1u, keys};
-}
-
-DsaBoundPool::~DsaBoundPool() {
-    cudaFree(cache); cudaFree(tags); cudaFree(overflow); cudaFree(nodes); cudaFree(sub_ub);
-    if (host_nodes) cudaFreeHost(host_nodes);
-    if (ids_uploaded) cudaEventDestroy(ids_uploaded);
-    if (union_begin) cudaEventDestroy(union_begin);
-    if (union_end) cudaEventDestroy(union_end);
-#if KIMI_DSA_PERSIST_BOUNDS_CHECK
-    cudaFree(ref_pos); cudaFree(ref_scores); cudaFree(mismatches);
-#endif
-}
-
-#endif
 
 bool DsaTcScratch::alloc(uint32_t max_m, uint32_t max_kv_len, uint32_t wave_pages) {
     free();
@@ -85,7 +17,7 @@ bool DsaTcScratch::alloc(uint32_t max_m, uint32_t max_kv_len, uint32_t wave_page
     max_pages     = (max_kv_len + DSA_V7_PAGE_TOKENS - 1u) / DSA_V7_PAGE_TOKENS;
     wave_cap_keys = wave_pages * DSA_V7_PAGE_TOKENS;
 
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
     size_t count_bytes = (size_t(2u) * max_qblocks + max_pages) * sizeof(uint32_t);
     if (count_bytes > sizeof(inline_counts) && cudaMallocHost(&host_counts, count_bytes) != cudaSuccess) {
         free();
@@ -108,11 +40,8 @@ bool DsaTcScratch::alloc(uint32_t max_m, uint32_t max_kv_len, uint32_t wave_page
 
 void DsaTcScratch::free() {
     auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
     if (host_counts) { cudaFreeHost(host_counts); host_counts = nullptr; }
-#endif
-#if KIMI_DSA_PERSIST_BOUNDS
-    paged = {};
 #endif
     fr(d_qenv); fr(d_page_ub); fr(d_seed_ids); fr(d_seed_cnt);
     fr(d_surv_ids); fr(d_surv_cnt); fr(d_tot_surv); fr(d_tau_q); fr(d_tau_b);
@@ -138,26 +67,12 @@ __device__ __forceinline__ float ord_u32_to_f32(uint32_t u) {
 // ============================================================================
 // 1. Certified Per-Page Key Bounds Builder (1 CTA = 128 threads per 256-token page)
 // ============================================================================
-#if KIMI_DSA_PERSIST_BOUNDS
-__device__ const __nv_bfloat16* physical_page(const __nv_bfloat16* base, DsaPagedKeys keys, uint32_t lp) {
-    const uint32_t gp = keys.gpages[lp];
-    const uint32_t phys = sched_page_local_index(gp, keys.world);
-    return gp != 0xffffffffu && phys < keys.local_pages ? base + uint64_t(phys) * keys.stride : nullptr;
-}
-
-__device__ DsaPageBoundsV7* sub_record(DsaBoundLayer layer, uint32_t sub) {
-    return sub < layer.cache_pages * 4u ? layer.cache + sub : layer.overflow + sub;
-}
-#endif
 __global__ __launch_bounds__(128, 4)
 void dsa_build_page_bounds_v7_kernel(
     const __nv_bfloat16* __restrict__ k_idx,
     uint32_t kv_len,
     uint32_t num_pages,
     DsaPageBoundsV7* __restrict__ out_bounds
-#if KIMI_DSA_PERSIST_BOUNDS
-    , DsaBoundLayer layer = {}, const uint32_t* lps = nullptr
-#endif
     )
 {
     uint32_t pg  = blockIdx.x;
@@ -167,44 +82,17 @@ void dsa_build_page_bounds_v7_kernel(
     uint32_t p_start = pg << DSA_V7_PAGE_SHIFT;
     uint32_t valid   = (kv_len > p_start) ? min(DSA_V7_PAGE_TOKENS, kv_len - p_start) : 0u;
 
-#if KIMI_DSA_PERSIST_BOUNDS
-    const __nv_bfloat16* base;
-    DsaPageBoundsV7* dst;
-    if (layer.cache) {
-        const uint32_t lp = lps[pg / 4u];
-        p_start = pg * 64u;
-        valid = p_start < kv_len ? min(64u, kv_len - p_start) : 0u;
-        if (pg < layer.cache_pages * 4u) {
-            const uint64_t node = lp < layer.page_capacity ? layer.nodes[lp] : 0ull;
-            // Only full registered pages are immutable. Synchronize before replacing the CTA's tag.
-            if (__syncthreads_and(node && valid == 64u && layer.tags[pg] == node)) return;
-            if (tid == 0u) layer.tags[pg] = valid == 64u ? node : 0ull;
-        }
-        dst = sub_record(layer, pg);
-        base = physical_page(k_idx, layer.keys, lp);
-        if (base) base += (pg % 4u) * 64u * DSA_V7_DIM;
-    } else {
-        dst = out_bounds + pg;
-        base = k_idx + uint64_t(p_start) * DSA_V7_DIM;
-    }
-#else
     DsaPageBoundsV7* dst = out_bounds + pg;
-#endif
     if (valid == 0u) {
         dst->k_min[tid] = dst->k_max[tid] = dst->center[tid] = 0.0f;
         if (tid == 0u) { dst->center_norm = dst->radius = 0.0f; dst->valid_count = 0u; }
         return;
     }
 
-#if !KIMI_DSA_PERSIST_BOUNDS
     const __nv_bfloat16* base = k_idx + uint64_t(p_start) * DSA_V7_DIM;
-#endif
     float mn = FLT_MAX, mx = -FLT_MAX, sum = 0.0f;
     for (uint32_t t = 0u; t < valid; t++) {
         float v =
-#if KIMI_DSA_PERSIST_BOUNDS
-            !base ? 0.0f :
-#endif
             __bfloat162float(base[uint64_t(t) * DSA_V7_DIM + tid]);
         mn = fminf(mn, v);
         mx = fmaxf(mx, v);
@@ -231,12 +119,7 @@ void dsa_build_page_bounds_v7_kernel(
     __syncthreads();
 
     for (uint32_t t = 0u; t < valid; t++) {
-#if KIMI_DSA_PERSIST_BOUNDS
-        float key = !base ? 0.0f : __bfloat162float(base[uint64_t(t) * DSA_V7_DIM + tid]);
-        float diff = key - mu;
-#else
         float diff = __bfloat162float(base[uint64_t(t) * DSA_V7_DIM + tid]) - mu;
-#endif
         float wsq  = kimi::warp_sum_f32(diff * diff);
         if (lane == 0u) sm_red[warp] = wsq;
         __syncthreads();
@@ -339,9 +222,6 @@ void dsa_qblock_page_ub_kernel(
     uint32_t num_pages,
     uint32_t num_qblocks,
     float* __restrict__ out_page_ub
-#if KIMI_DSA_PERSIST_BOUNDS
-    , DsaBoundLayer layer = {}
-#endif
     )  // [num_qblocks, num_pages]
 {
     uint32_t qb   = blockIdx.y;
@@ -351,22 +231,6 @@ void dsa_qblock_page_ub_kernel(
     if (qb >= num_qblocks || pg >= num_pages) return;
 
     uint32_t q_last_pos = q_start_pos + min(M, (qb + 1u) * DSA_V7_BQ) - 1u;
-#if KIMI_DSA_PERSIST_BOUNDS
-    const DsaPageBoundsV7* kb;
-    uint32_t page = pg;
-    if (layer.cache) {
-        kb = sub_record(layer, pg);
-        page = pg / 4u;
-    } else {
-        kb = pbounds + pg;
-    }
-    uint32_t lp         = page_lps ? page_lps[page] : page;
-    uint32_t p_first    = lp << DSA_V7_PAGE_SHIFT;
-    if (p_first > q_last_pos || kb->valid_count == 0u) {
-        if (lane == 0u) out_page_ub[uint64_t(qb) * num_pages + pg] = -FLT_MAX;
-        return;
-    }
-#else
     uint32_t lp         = page_lps ? page_lps[pg] : pg;
     uint32_t p_first    = lp << DSA_V7_PAGE_SHIFT;
     if (p_first > q_last_pos || pbounds[pg].valid_count == 0u) {
@@ -375,7 +239,6 @@ void dsa_qblock_page_ub_kernel(
     }
 
     const DsaPageBoundsV7* kb = pbounds + pg;
-#endif
     const DsaQBlockEnv*    qe = qenv + qb;
 
     uint32_t d0 = lane * 4u;
@@ -486,9 +349,6 @@ void dsa_tc_score_64x64_kernel(
     uint32_t out_stride_keys,
     float* __restrict__ out_scores,             // [M, out_stride_keys]
     uint32_t* __restrict__ out_pos
-#if KIMI_DSA_PERSIST_BOUNDS
-    , DsaPagedKeys keys = {}, const float* sub_ub = nullptr, const float* tau = nullptr
-#endif
     )
 {
     uint32_t qb   = blockIdx.y;  // 0 .. num_qblocks - 1
@@ -511,18 +371,6 @@ void dsa_tc_score_64x64_kernel(
     uint32_t lp      = (page_lps && pg < num_pages) ? page_lps[pg] : pg;
     uint32_t gk0_pos = (lp << DSA_V7_PAGE_SHIFT) + sub * DSA_V7_BK;
 
-#if KIMI_DSA_PERSIST_BOUNDS
-    if (sub_ub && sub_ub[(uint64_t(qb) * num_pages + pg) * 4u + sub] < tau[qb]) {
-        for (uint32_t r = 0u; r < min(DSA_V7_BQ, M - q0); ++r) {
-            if (threadIdx.x < DSA_V7_BK) {
-                size_t i = uint64_t(q0 + r) * out_stride_keys + out_k0 + threadIdx.x;
-                out_scores[i] = -FLT_MAX;
-                out_pos[i] = 0xffffffffu;
-            }
-        }
-        return;
-    }
-#endif
     if (page_list == nullptr) {
         // Causal early exit: if entire K-tile is out-of-range or strictly after last query in this block!
         uint32_t q_last_pos = q_start_pos + min(M, q0 + DSA_V7_BQ) - 1u;
@@ -549,9 +397,6 @@ void dsa_tc_score_64x64_kernel(
     uint32_t g    = lane >> 2u;  // 0..7
     uint32_t t    = lane & 3u;   // 0..3
 
-#if KIMI_DSA_PERSIST_BOUNDS
-    const __nv_bfloat16* page_base = keys.gpages ? physical_page(k_idx, keys, lp) : k_idx;
-#endif
     // 1. Load K_tile[64, 128] BF16 ONCE with XOR swizzle (16B chunk seg = 0..15 -> seg ^ (r & 7))
     //    64 x 16 = 1024 x 16B -> 4 cp.async16/thread!
 #pragma unroll
@@ -561,14 +406,8 @@ void dsa_tc_score_64x64_kernel(
         uint32_t seg = idx & 15u;  // 0..15 (8 BF16s = 16 B)
         uint32_t swz = seg ^ (r & 7u);
         uint32_t gk  = k0 + r;
-#if KIMI_DSA_PERSIST_BOUNDS
-        if (gk < kv_len && page_base) {
-            uint32_t off = keys.gpages ? (gk & 255u) : gk;
-            kimi::cp_async16(&sm.k_tile[r][swz * 8u], page_base + uint64_t(off) * DSA_V7_DIM + seg * 8u);
-#else
         if (gk < kv_len) {
             kimi::cp_async16(&sm.k_tile[r][swz * 8u], k_idx + uint64_t(gk) * DSA_V7_DIM + seg * 8u);
-#endif
         } else {
             *reinterpret_cast<uint4*>(&sm.k_tile[r][swz * 8u]) = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -811,7 +650,7 @@ void dsa_copy_incumbent_to_wave_kernel(
     uint32_t wave_stride,
     uint32_t* __restrict__ dst_wave_pos,
     float* __restrict__ dst_wave_scores
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
     , const uint32_t* counts = nullptr, uint32_t page_offset = 0u
 #endif
     )
@@ -819,7 +658,7 @@ void dsa_copy_incumbent_to_wave_kernel(
     uint32_t row = blockIdx.x;
     uint32_t tid = threadIdx.x;
     if (row >= M) return;
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
     if (counts && page_offset >= counts[row / DSA_V7_BQ]) return;
 #endif
     for (uint32_t k = tid; k < keep_k; k += 256u) {
@@ -850,7 +689,7 @@ void dsa_exact_radix_topk_row_kernel(
     uint32_t* __restrict__ out_pos,         // [M, keep_k] (nullable if only computing tau_q!)
     float* __restrict__ out_scores,         // [M, keep_k] (nullable)
     float* __restrict__ out_tau_q           // [M] (nullable)
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
     , bool skip_empty_wave = false
 #endif
     )
@@ -867,11 +706,6 @@ void dsa_exact_radix_topk_row_kernel(
     uint32_t n  = fixed_n;
     if (row_cnt != nullptr) {
         uint32_t tot_pg = row_cnt[qb];
-#if KIMI_DSA_PERSIST_BOUNDS && !KIMI_DSA_GLOBAL_THRESHOLD && !KIMI_PREFILL_DSA_THRESH
-        // The incumbent is already in its output buffers if this block has no more candidates (with
-        // KIMI_DSA_GLOBAL_THRESHOLD the same check runs above).
-        if (skip_empty_wave && page_offset >= tot_pg) return;
-#endif
         uint32_t rem_pg = (tot_pg > page_offset) ? (tot_pg - page_offset) : 0u;
         uint32_t cur_pg = min(rem_pg, max_wave_pages);
         n = min(in_stride, prefix_keep + cur_pg * DSA_V7_PAGE_TOKENS);
@@ -1319,25 +1153,6 @@ static bool ensure_dsa_tc_smem() {
 
 }  // namespace
 
-#if KIMI_DSA_PERSIST_BOUNDS
-bool launch_dsa_sub_bounds(const __nv_bfloat16* keys, const uint32_t* lps, uint32_t n,
-                           DsaBoundLayer layer, cudaStream_t stream) {
-    if (!keys || !lps || !n || !layer.cache || !layer.keys.gpages || !layer.keys.world) return false;
-    const uint32_t pages = (n - 1u) / 256u + 1u;
-    if (pages > layer.page_capacity) return false;
-    uint32_t subs = pages * 4u;
-    dsa_build_page_bounds_v7_kernel<<<subs, 128, 0, stream>>>(keys, n, subs, nullptr, layer, lps);
-    return cudaGetLastError() == cudaSuccess;
-}
-
-__global__ void dsa_reduce_sub_ub(const float4* subs, uint32_t n, float* pages) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float4 v = subs[i];
-        pages[i] = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-    }
-}
-#endif
 
 bool launch_dsa_build_page_bounds_v7(
     const __nv_bfloat16* k_idx, uint32_t kv_len, DsaPageBoundsV7* out_bounds, cudaStream_t stream)
@@ -1442,7 +1257,7 @@ bool launch_dsa_wire_floor_16(const float* samples, uint32_t rows, float* floor,
 static bool read_surviving_pages(DsaTcScratch& sc, uint32_t num_qb, uint32_t num_pages, uint32_t M,
                                  uint32_t q_start_pos, const uint32_t* page_lps, DsaPruneStats* out_stats_host,
                                  cudaStream_t stream, uint32_t& max_extra) {
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
     uint32_t* extra = sc.host_counts ? sc.host_counts : sc.inline_counts;
     uint32_t* total = extra + sc.max_qblocks;
     uint32_t* lps = total + sc.max_qblocks;
@@ -1458,7 +1273,7 @@ static bool read_surviving_pages(DsaTcScratch& sc, uint32_t num_qb, uint32_t num
         if (cudaMemcpyAsync(total, sc.d_tot_surv, num_qb * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
             return false;
         if (page_lps) {
-#if !KIMI_DSA_GLOBAL_THRESHOLD && !KIMI_DSA_PERSIST_BOUNDS && !KIMI_PREFILL_DSA_THRESH
+#if !KIMI_DSA_GLOBAL_THRESHOLD && !KIMI_PREFILL_DSA_THRESH
             h_page_lps.resize(num_pages);
             lps = h_page_lps.data();
 #endif
@@ -1527,9 +1342,6 @@ static bool score_exhaustive_waves(const __nv_bfloat16* q, const float* w, const
         dsa_tc_score_64x64_kernel<<<dim3(tiles, qblocks), 256, sizeof(DsaTcSmem), stream>>>(
             q, w, k, nullptr, nullptr, lps, pages, 0u, offset, prefix, start, rows, keys,
             stride, sc.d_wave_scores, wave_pos
-#if KIMI_DSA_PERSIST_BOUNDS
-            , sc.paged.keys
-#endif
             );
         if (cudaGetLastError() != cudaSuccess) return false;
         dsa_exact_radix_topk_row_kernel<<<rows, 256, 0, stream>>>(sc.d_wave_scores, wave_pos,
@@ -1578,11 +1390,6 @@ bool launch_dsa_tc_pruned_topk_v7(
         }
         return cudaGetLastError() == cudaSuccess;
     }
-#if KIMI_DSA_PERSIST_BOUNDS
-    if (sc.paged.cache && (!sc.paged.keys.world || !sc.paged.keys.gpages ||
-        (kv_len && (kv_len - 1u) / 256u >= sc.paged.page_capacity) ||
-        std::min((M - 1u) / DSA_V7_BQ + 1u, sc.max_qblocks) > sc.paged.qblock_capacity)) return false;
-#endif
     if (!k_idx) return false;
     if (!ensure_dsa_tc_smem()) return false;
 
@@ -1660,17 +1467,6 @@ bool launch_dsa_tc_pruned_topk_v7(
     if (cudaGetLastError() != cudaSuccess) return false;
 
     // 2. Compute certified Dual-Ball ∩ Dual-Box uniform upper bound U_block(B, P)
-#if KIMI_DSA_PERSIST_BOUNDS
-    if (sc.paged.cache) {
-        uint32_t subs = num_pages * 4u;
-        dsa_qblock_page_ub_kernel<<<dim3((subs + 7u) / 8u, num_qb), 256, 0, stream>>>(
-            sc.d_qenv, nullptr, page_lps, q_start_pos, M, subs, num_qb, sc.paged.sub_ub, sc.paged);
-        if (cudaGetLastError() != cudaSuccess) return false;
-        uint32_t pairs = num_pages * num_qb;
-        dsa_reduce_sub_ub<<<(pairs + 255u) / 256u, 256, 0, stream>>>(
-            reinterpret_cast<const float4*>(sc.paged.sub_ub), pairs, sc.d_page_ub);
-    } else
-#endif
     dsa_qblock_page_ub_kernel<<<dim3((num_pages + 7u) / 8u, num_qb), 256, 0, stream>>>(
         sc.d_qenv, page_bounds, page_lps, q_start_pos, M, num_pages, num_qb, sc.d_page_ub);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -1689,9 +1485,6 @@ bool launch_dsa_tc_pruned_topk_v7(
     dsa_tc_score_64x64_kernel<<<dim3(seed_stride * 4u, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
         q_idx, head_w, k_idx, sc.d_seed_ids, sc.d_seed_cnt, page_lps, num_pages, seed_stride, 0u, 0u,
         q_start_pos, M, kv_len, seed_keys, sc.d_wave_scores, sc.d_wave_pos
-#if KIMI_DSA_PERSIST_BOUNDS
-                , sc.paged.keys
-#endif
                 );
     if (cudaGetLastError() != cudaSuccess) return false;
 
@@ -1713,16 +1506,13 @@ bool launch_dsa_tc_pruned_topk_v7(
     if (cudaGetLastError() != cudaSuccess) return false;
 
     // Read extra (non-seed) surviving counts (and total surviving counts + page_lps if stats requested). Waves that
-    // stop on the device counts (KIMI_DSA_GLOBAL_THRESHOLD shared waves, KIMI_DSA_PERSIST_BOUNDS paged keys) launch to
+    // stop on the device counts (KIMI_DSA_GLOBAL_THRESHOLD shared waves) launch to
     // the shard extent without the readback unless statistics are requested.
     uint32_t max_extra = num_pages;
     bool gated_waves = schedule_pages != 0;
 #if KIMI_DSA_GLOBAL_THRESHOLD
     const bool shared_waves = phase == DsaSeedPhase::finish || phase == DsaSeedPhase::reference;
     gated_waves = gated_waves || shared_waves;
-#endif
-#if KIMI_DSA_PERSIST_BOUNDS
-    gated_waves = gated_waves || sc.paged.cache != nullptr;
 #endif
     if ((!gated_waves || out_stats_host) &&
         !read_surviving_pages(sc, num_qb, num_pages, M, q_start_pos, page_lps, out_stats_host, stream, max_extra))
@@ -1744,7 +1534,7 @@ bool launch_dsa_tc_pruned_topk_v7(
 
         dsa_copy_incumbent_to_wave_kernel<<<M, 256, 0, stream>>>(
             out_topk_pos, out_topk_scores, M, keep_k, wave_stride, sc.d_wave_pos, sc.d_wave_scores
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
             , gated_waves ? sc.d_surv_cnt : nullptr, p_off
 #endif
             );
@@ -1753,16 +1543,13 @@ bool launch_dsa_tc_pruned_topk_v7(
         dsa_tc_score_64x64_kernel<<<dim3(cur_pg * 4u, num_qb), 256, sizeof(DsaTcSmem), stream>>>(
             q_idx, head_w, k_idx, sc.d_surv_ids, sc.d_surv_cnt, page_lps, num_pages, num_pages, p_off, keep_k,
             q_start_pos, M, kv_len, wave_stride, sc.d_wave_scores, sc.d_wave_pos
-#if KIMI_DSA_PERSIST_BOUNDS
-                , sc.paged.keys, sc.paged.sub_ub, sc.d_tau_b
-#endif
                 );
         if (cudaGetLastError() != cudaSuccess) return false;
 
         dsa_exact_radix_topk_row_kernel<<<M, 256, 0, stream>>>(
             sc.d_wave_scores, sc.d_wave_pos, sc.d_surv_cnt, p_off, cur_pg, keep_k,
             wave_stride, 0u, M, keep_k, out_topk_pos, out_topk_scores, nullptr
-#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_DSA_PERSIST_BOUNDS || KIMI_PREFILL_DSA_THRESH
+#if KIMI_DSA_GLOBAL_THRESHOLD || KIMI_PREFILL_DSA_THRESH
             , gated_waves
 #endif
             );

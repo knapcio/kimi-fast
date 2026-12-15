@@ -166,9 +166,6 @@ void dispatch_gate(const Bufs& b, const MoeDecodeWht* w, const Launch& L) {
     const bool pre = moe_dec_prewht_on(w);
     const uint32_t grid = pre ? 1u + (L.bound * 28u + 7u) / 8u : 1u;
     auto launch = launch_dispatch_dynk<false, false>;
-#if KIMI_TURBO_FC1_BTAB
-    if (moe_dec_fc1_mode(w, true, L.bound * K).packed_fc1) launch = launch_dispatch_dynk<true, false>;
-#endif
     launch(edv, true, grid, b.st, b.ids, b.gates, b.groups, b.ng, b.state,
         L.bound, pre ? b.x : nullptr, pre ? w->sign_in_mask : nullptr, pre ? w->x_wht : nullptr,
         edv ? b.pp : nullptr, L.cap
@@ -199,11 +196,7 @@ Result run(const Bufs& b, const MoeDecodeWht* w, const Routing& R, const Launch&
 #endif
     CK(cudaMemsetAsync(b.out, 0xff, size_t(MAXM) * W * 4u, b.st));
     const uint32_t em = L.bound, mg = em * K;
-#if KIMI_TURBO_FC1_BTAB
-    const auto fc1_mode = moe_dec_fc1_mode(w, true, mg);
-#else
     const auto fc1_mode = w;
-#endif
     if (us) {
         flush_l2<<<192, 256, 0, b.st>>>(b.flush, b.sink);
         CK(cudaEventRecord(b.start, b.st));

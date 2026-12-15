@@ -4,23 +4,13 @@
 #include <cstdint>
 
 // Split the single post-WHT pass at 512..1170 rows for column-sliced ReduceScatter.
-#ifndef KIMI_PREFILL_DOWN_TWO_PASS
-#define KIMI_PREFILL_DOWN_TWO_PASS 0
-#endif
 // Also split a local Down with no ReduceScatter pack to overlap.
-#ifndef KIMI_PREFILL_DOWN_TWO_PASS_LOCAL
-#define KIMI_PREFILL_DOWN_TWO_PASS_LOCAL 0
-#endif
 // Compare each split Down with the original 28-block pass on the same FC1 tiles.
-#ifndef KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-#define KIMI_PREFILL_DOWN_TWO_PASS_CHECK 0
-#endif
 
 namespace kimi_v7 {
 enum class DownBuild { Single, Split, Checked };
 
-static constexpr DownBuild kDownBuild = !KIMI_PREFILL_DOWN_TWO_PASS ? DownBuild::Single :
-    (KIMI_PREFILL_DOWN_TWO_PASS_CHECK ? DownBuild::Checked : DownBuild::Split);
+static constexpr DownBuild kDownBuild = DownBuild::Single;
 DownBuild linked_down_build();
 
 constexpr bool prefill_split_moe_rs_enabled(bool comm_opt, bool superchunk_check) {

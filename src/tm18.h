@@ -7,7 +7,7 @@
 #define KIMI_TM18 0
 #endif
 static_assert(KIMI_TM18 == 0 || KIMI_TM18 == 1, "KIMI_TM18 must be 0 or 1");
-#if KIMI_TM18 && (!KIMI_PREFILL_ONE_PASS || KIMI_TURBO_PREFILL_DYNK || KIMI_SHORT_SUFFIX_DECODE_PASS)
+#if KIMI_TM18 && (!KIMI_PREFILL_ONE_PASS || KIMI_TURBO_PREFILL_DYNK)
 #error "TM18 needs the stock prefill_v7 one-pass path without DynK or decode suffixes"
 #endif
 #if KIMI_TM18 && KIMI_PREFILL_ONE_PASS_FORCE_REDO > 1

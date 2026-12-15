@@ -11,7 +11,6 @@
 // without erasing curvature. Strictly deterministic and lossless (KL = 0.0: target verifies every draft).
 #include "kimi_dspark_tree.h"
 #include "dspark_margin_math.cuh"
-#include "deep_chain.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -327,50 +326,3 @@ uint32_t dspark_acceptance_estimator_observe_step(
 
 }  // extern "C"
 
-#if KIMI_TREE_DEEP_CHAIN
-namespace kimi::dspark {
-void deep_build_prior(float (&prior)[4]) {
-    const float values[] = {KIMI_TREE_DEEP_CHAIN_B3, KIMI_TREE_DEEP_CHAIN_B4,
-                            KIMI_TREE_DEEP_CHAIN_B5, KIMI_TREE_DEEP_CHAIN_B6};
-    std::copy_n(values, 4, prior);
-}
-
-void init_deep_fit(DeepFit& fit, uint32_t prompt_tokens) {
-    DSparkAcceptanceEstimator seed{};
-    dspark_acceptance_estimator_init_for_prompt(&seed, prompt_tokens);
-    fit = {};
-    fit.slope = seed.slope;
-    fit.first_refit = seed.first_refit;
-    fit.refit_interval = seed.refit_interval;
-    std::copy_n(seed.intercepts, 3, fit.intercepts);
-    float prior[4];
-    deep_build_prior(prior);
-    std::copy_n(prior, 4, fit.intercepts + 3);
-    for (unsigned i = 0; i < 7; ++i) {
-        fit.counts[i] = DSPARK_IRLS_WARM_COUNTS;
-        fit.info[i][0] = DSPARK_IRLS_WARM_CURVATURE * 4.f / 7.f;
-        fit.info[i][2] = DSPARK_IRLS_WARM_CURVATURE;
-    }
-}
-
-void observe_deep_step(DeepFit& fit, const DSparkDraftTree& tree, const uint32_t* tokens,
-                       const uint32_t* path, uint32_t n, uint32_t bonus, uint32_t sam_mask) {
-    const auto before = fit.total_observations;
-    for (unsigned i = 0; i <= n && i < DSPARK_MAX_TREE_NODES; ++i) {
-        const auto p = path[i];
-        if (p >= tree.num_nodes || p >= DSPARK_MAX_TREE_NODES || !dspark_on_top1_chain(tree, p)) break;
-        if ((sam_mask >> p & 1u) || !(tree.parent_cal_prob[p] > 0.f && tree.parent_cal_prob[p] <= 1.f) ||
-            tree.parent_top1_tok[p] >= DSPARK_VOCAB || !std::isfinite(tree.parent_feature[p])) continue;
-        const unsigned bin = std::min(tree.depths[p], 6u);
-        const double f = tree.parent_feature[p];
-        const double q = 1. / (1. + std::exp(-(fit.slope * f + fit.intercepts[bin])));
-        accumulate_obs_f64(&fit, bin, f, q, (i < n ? tokens[i] : bonus) == tree.parent_top1_tok[p]);
-    }
-    if (fit.total_observations == before) return;
-    ++fit.steps_since_refit;
-    if (fit.steps_since_refit >= fit.refit_interval ||
-        (!fit.refits && fit.first_refit && fit.steps_since_refit >= fit.first_refit &&
-         fit.total_observations >= DSPARK_IRLS_FIRST_REFIT_MIN_OBS)) refit(&fit);
-}
-}  // namespace kimi::dspark
-#endif

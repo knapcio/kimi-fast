@@ -30,47 +30,7 @@
 // order: FC1 and Down compute each list slot from its own row alone and read it back from the same slot, and Down
 // accumulates exact Q14.17 integers, so the layer output and the fallback flags are byte-identical and ranks built
 // with and without the switch produce the same bytes.
-// KIMI_PREFILL_GROUP_PARALLEL_CHECK=1 (requires the switch) also runs the single-CTA kernel into separate buffers on
-// every launch and checks both forms on the device (order-free); "[group-check]" lines on stderr.
-#ifndef KIMI_PREFILL_GROUP_PARALLEL
-#define KIMI_PREFILL_GROUP_PARALLEL 0
-#endif
-#ifndef KIMI_PREFILL_GROUP_PARALLEL_CHECK
-#define KIMI_PREFILL_GROUP_PARALLEL_CHECK 0
-#endif
-// 1 = post-WHT BM=80 MoE Down aggregates Q14.17 updates per-CTA into private non-atomic shard buffers (zero
-// global red.add atomics) with a 512 B SMEM touched-token bitmap and a fused coalesced shard-reduce + WHT finalize;
-// byte-identical to 0. Default 0 = compiled out (identical ptxas).
-#ifndef KIMI_PREFILL_DOWN_LOCAL_AGG
-#define KIMI_PREFILL_DOWN_LOCAL_AGG 0
-#endif
-static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_GROUP_PARALLEL)>>::value &&
-                  (KIMI_PREFILL_GROUP_PARALLEL == 0 || KIMI_PREFILL_GROUP_PARALLEL == 1),
-              "KIMI_PREFILL_GROUP_PARALLEL must be the integer constant 0 or 1");
-static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_GROUP_PARALLEL_CHECK)>>::value &&
-                  (KIMI_PREFILL_GROUP_PARALLEL_CHECK == 0 || KIMI_PREFILL_GROUP_PARALLEL_CHECK == 1),
-              "KIMI_PREFILL_GROUP_PARALLEL_CHECK must be the integer constant 0 or 1");
-static_assert(KIMI_PREFILL_GROUP_PARALLEL_CHECK == 0 || KIMI_PREFILL_GROUP_PARALLEL == 1,
-              "KIMI_PREFILL_GROUP_PARALLEL_CHECK requires KIMI_PREFILL_GROUP_PARALLEL=1");
-static_assert(std::is_integral<std::remove_cv_t<decltype(KIMI_PREFILL_DOWN_LOCAL_AGG)>>::value &&
-                  (KIMI_PREFILL_DOWN_LOCAL_AGG == 0 || KIMI_PREFILL_DOWN_LOCAL_AGG == 1),
-              "KIMI_PREFILL_DOWN_LOCAL_AGG must be the integer constant 0 or 1");
-
-// Combine full 4096-row MoE slices, retaining their independent WHT fallback decisions.
-#ifndef KIMI_PREFILL_SUPERCHUNK
-#define KIMI_PREFILL_SUPERCHUNK 0
-#endif
-// Compare each super-chunk with consecutive original launches in separate output storage.
-#ifndef KIMI_PREFILL_SUPERCHUNK_CHECK
-#define KIMI_PREFILL_SUPERCHUNK_CHECK 0
-#endif
-static_assert(!KIMI_PREFILL_SUPERCHUNK_CHECK || KIMI_PREFILL_SUPERCHUNK,
-              "super-chunk checking requires super-chunks");
-
 // In --turbo pre-WHT FC1, scale each FP32 K-block partial after its eight MMAs.
-#ifndef KIMI_PREFILL_ALPHA_ON_WEIGHTS
-#define KIMI_PREFILL_ALPHA_ON_WEIGHTS 0
-#endif
 
 namespace kimi_v7 {
 
@@ -86,10 +46,6 @@ static constexpr uint32_t MOE_V7_WORK_CTRS       = 2048u;
 static constexpr uint32_t MOE_V7_BATCH_TILES     = 12u;                                               // kept for header compatibility
 static constexpr uint32_t MOE_V7_DEFAULT_SB_ROWS = 8192u;                                             // [8192, 512] FP32 = 16 MiB standalone buffer (fits M=4096 ob_step=4 Q31.32 acc_i64 in L2)
 
-#if KIMI_PREFILL_DOWN_TWO_PASS
-// One word per BM80 tile after the normal and debug Down launch counters.
-static constexpr uint32_t MOE_V7_DEFERRED_TILE_OFFSET = 64u;
-#endif
 
 struct MoeV7Tile {
     uint32_t expert_id;
@@ -107,22 +63,8 @@ struct MoeV7SbDesc {
     uint32_t sub1;
 };
 
-#if KIMI_PREFILL_SUPERCHUNK
-constexpr uint32_t MOE_V7_SUPER_M = 4u * MOE_V7_MAX_M;
-#endif
 
 struct MoeV7Scratch {
-#if KIMI_PREFILL_SUPERCHUNK
-    void* super_storage = nullptr;
-    static size_t super_bytes();
-    bool reserve_super();
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-    unsigned long long super_checks = 0, super_diffs = 0, reported_diffs = 0;
-    unsigned long long super_steps = 0, bad_steps = 0;
-    void finish_super_step(bool matched);
-    uint32_t check_rank = 0;
-#endif
-#endif
     uint32_t*    sorted_tok    = nullptr;  // [65536]
     float*       sorted_gate   = nullptr;  // [65536]
     uint32_t*    pair_loc      = nullptr;  // [65536] exact global sorted pair index in [0..total_pairs)
@@ -133,40 +75,9 @@ struct MoeV7Scratch {
     uint32_t*    d_work_ctrs   = nullptr;  // [2048]
     uint32_t*    down_pre_btab = nullptr;  // [4, 9216, 512] uint32 (72.0 MiB)
     float*       tile_out      = nullptr;  // optional [sb_rows, 512] FP32 (0 B when bridge passes ws.ms_in_f32!)
-#if KIMI_PREFILL_GROUP_PARALLEL
-    uint32_t*    group_part    = nullptr;  // [32, 896] per-CTA expert counts, then each CTA's first list slot
-#endif
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-    static constexpr uint32_t DOWN_AGG_MAX_CTAS = 48u;
-    int32_t*     down_agg      = nullptr;  // [48, 4096, 128] int32 private per-CTA Q14.17 shard accumulators (96 MiB)
-    uint32_t*    down_agg_mask = nullptr;  // [48, 128] uint32 touched-token bitmaps (24 KiB)
-#endif
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-    // Outputs of the single-CTA reference grouping, compared with the multi-CTA outputs on every launch.
-    uint32_t*    ref_sorted_tok  = nullptr;  // [65536]
-    float*       ref_sorted_gate = nullptr;  // [65536]
-    uint32_t*    ref_pair_loc    = nullptr;  // [65536]
-    MoeV7Tile*   ref_tiles_dn    = nullptr;  // [2944] Down tiles (BM=128 or BM=80)
-    MoeV7Tile*   ref_tiles_fc1   = nullptr;  // [2944]
-    MoeV7SbDesc* ref_sbs         = nullptr;  // [1408]
-    uint32_t*    ref_num_tiles   = nullptr;  // [4]
-    uint32_t*    ref_mark        = nullptr;  // [65536 + 4] claim bits of the list check, then one launch's results
-#endif
     uint32_t     tile_out_rows = 0u;
-#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
-    bool scale_block_accum = false;  // Engine arithmetic mode, retained across scratch allocation.
-#endif
     size_t       total_bytes   = 0u;
 
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-    static constexpr size_t down_reference_bytes = size_t(kDownSinglePassRows) * KIMI_ROUTED_HIDDEN * sizeof(float);
-    static constexpr size_t down_check_bytes = down_reference_bytes + 2u * sizeof(unsigned long long);
-    float* down_reference = nullptr;  // [kDownSinglePassRows, KIMI_ROUTED_HIDDEN]
-    unsigned long long* down_mismatches = nullptr;  // [2]: FP32 outputs, slice fallback flags
-    uint64_t down_values_checked = 0u;
-    uint64_t down_check_steps = 0u;
-    bool report_down_check(uint32_t rank, bool release);
-#endif
 
     static size_t calc_total_bytes(bool alloc_tile_out = true, uint32_t sb_rows = MOE_V7_DEFAULT_SB_ROWS);
     bool alloc(bool alloc_tile_out = true, uint32_t sb_rows = MOE_V7_DEFAULT_SB_ROWS);
@@ -191,12 +102,6 @@ enum MoeDownPlan : uint32_t {
     MOE_DOWN_PLAN_10_10_8 = 2u,  // {10, 10, 8}: 3 passes, one fewer btab re-read, 20 MiB slices (A/B probe)
 };
 
-#ifndef KIMI_AST_ZPACK
-#define KIMI_AST_ZPACK 0
-#endif
-#if KIMI_AST_ZPACK && !KIMI_AST_DOWN_DZIP
-#error "Use this variant of KIMI_AST_ZPACK with DZIP on the main stream only"
-#endif
 
 struct MoeDownPassCallbacks {
     void (*on_fc1_done)(void* user, cudaStream_t stream) = nullptr;
@@ -211,16 +116,9 @@ struct MoeDownPassCallbacks {
     void (*pack_postwht)(void* user, uint32_t pass, uint32_t n_passes, uint32_t ob0, uint32_t ob_cnt,
                          const MoeV7SignMeta* meta, cudaStream_t stream) = nullptr;
     bool     zero_whole_accum = false;  // A/B reference only: one full memset instead of per-pass L2-resident slices
-#if KIMI_PREFILL_DOWN_TWO_PASS
-    // At 512..1170 rows AUTO and explicit width 14 share the full-width clipping decision.
-    // Other partial widths require opting into the historical per-pass arithmetic.
-    bool legacy_per_pass_clipping = false;
-#endif
-#if KIMI_AST_ZPACK
     // Opt-in synchronous pack. Non-null only on a consumer that understands ZIP sums.
     // The device payload is valid on this stream until the next Down pass starts.
     const uint32_t** ast_zip_slot = nullptr;
-#endif
 };
 
 // Full layout: bitwise sign verification of the layer's expert scales. Compact layout (kimi_moe_compact_scales.h):
@@ -263,29 +161,6 @@ bool launch_moe_prefill_v7(
 uint32_t moe_prefill_v7_turbo_fp8_variant();
 uint32_t moe_prefill_v7_fp8_schedule();
 
-#if KIMI_PREFILL_GROUP_PARALLEL
-enum MoeV7GroupForm : uint32_t {
-    MOE_V7_GROUP_SERIAL   = 0u,  // single-CTA moe_v7_group_hybrid_kernel
-    MOE_V7_GROUP_PARALLEL = 1u,  // count / scan / scatter kernels (the default of this build)
-};
 
-// Test hook: the grouping form launch_moe_prefill_v7 uses from the next launch on (process-wide; set it while no
-// launch is being issued on another thread). The check build always runs both forms.
-void moe_v7_set_group_form(MoeV7GroupForm form);
-
-// Test hook: only the grouping stage of launch_moe_prefill_v7, with the arguments that call derives from the same
-// M / ext_tile_out_cap_rows / overrides (x_latent and out_accum not aliased, no pass callbacks), in `form`.
-// Writes sc.sorted_tok, sorted_gate, pair_loc, tiles, tiles_fc1, sbs, d_num_tiles and clears the work counters.
-bool launch_moe_v7_group_only(const uint32_t* topk_ids, const float* topk_gates, uint32_t M, MoeV7Scratch& sc,
-                              uint32_t ext_tile_out_cap_rows, int prewht_override, int postwht_override,
-                              MoeV7GroupForm form, cudaStream_t stream);
-#endif
-
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-// Check build: waits for `stream`, then prints the cumulative comparison counters after the first call, every 64
-// calls, whenever the mismatch count changed, and when `force` is set (one "[group-check]" line). Returns false when
-// the counters cannot be read.
-bool moe_v7_group_check_report(uint32_t rank, const char* why, bool force, cudaStream_t stream);
-#endif
 
 }  // namespace kimi_v7

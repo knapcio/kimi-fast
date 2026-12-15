@@ -5,7 +5,6 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "kimi_dspark_tree.h"
-#include "../include/kimi_w6a8_reg80.cuh"
 
 namespace kimi::dspark {
 
@@ -36,10 +35,6 @@ void launch_dspark_taps5_quant(
     uint32_t total_k,
     cudaStream_t stream);
 
-#if KIMI_W6A8_REG80
-void launch_dspark_w6_reference(const uint8_t* xq, const uint8_t* xs, const Mxfp8Seg* segs, uint32_t num_segs,
-                                uint32_t M, uint32_t K, cudaStream_t stream, const uint32_t* M_dev = nullptr);
-#endif
 
 // 2. Standalone BF16 -> MXFP8 act_quant for arbitrary [M, K] (K multiple of 32)
 void launch_dspark_act_quant(
@@ -228,24 +223,6 @@ void launch_dspark_add_rmsnorm_quant(
     cudaStream_t stream);
 #endif
 
-#if KIMI_DSPARK_FC_W6A8
-// 5c. launch_dspark_mxfp8_gemv_kslice on draft-only W6 w_fc tiles (launch_dspark_quant_w6 layout over K_full).
-void launch_dspark_w6a8_gemv_kslice(
-    const uint8_t* xq,
-    const uint8_t* xs,
-    const uint8_t* w6_fc_slice,
-    const uint8_t* s_fc_slice,
-    float* acc_f32,
-    __nv_bfloat16* out_bf16,
-    const KimiStepState* d_state,
-    uint32_t max_m,
-    uint32_t N_rows,
-    uint32_t K_slice,
-    uint32_t K_full,
-    uint32_t k_off,
-    uint32_t mode,
-    cudaStream_t stream);
-#endif
 
 // 9. Two-stage shortlist + full-vocab LogSumExp over [M, local_vocab]
 void launch_dspark_vocab_top256(
@@ -329,9 +306,6 @@ struct GpuTreeBuildParams {
     float    root_margin;
     float    root_feature;
     float    root_cal_prob;
-#if KIMI_TREE_D2_SIBLING
-    uint32_t* reserve_d2_sibling;  // Optional private C=1 output: reserved token + 1, or zero.
-#endif
 };
 static_assert((sizeof(GpuTreeBuildParams) & 3u) == 0u, "GpuTreeBuildParams must be 4-byte multiple");
 

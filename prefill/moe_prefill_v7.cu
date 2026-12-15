@@ -5,37 +5,7 @@
 #include "../include/kimi_ptx.cuh"
 #include "../include/kimi_moe_layout.cuh"
 #include <cstddef>
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK || (KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK) || \
-    KIMI_PREFILL_SUPERCHUNK_CHECK
-#include <cstdio>
-#endif
 
-// Build-time prefill switches (Makefile EXTRA_CXXFLAGS). Both change only how the same values are moved, so the
-// outputs are byte-identical with either setting; at 0 the kernels compile exactly as without them.
-//   KIMI_PREFILL_TILE_REUSE=1      pre-WHT BM=80 FC1: each Gate / Up half scales the landed x_wht tile by its alpha
-//                                  once per kb into SMEM; both output-block passes read the scaled tile.
-//   KIMI_PREFILL_DOWN_TRANSPOSED=1 post-WHT BM=80 Down (default 1): Q14.17 updates transposed in SMEM so each red.add
-//                                  instruction covers one 128 B token-row segment instead of four rows.
-#ifndef KIMI_PREFILL_TILE_REUSE
-#define KIMI_PREFILL_TILE_REUSE 0
-#endif
-#ifndef KIMI_AST_CPAIR
-#define KIMI_AST_CPAIR 0
-#endif
-#ifndef KIMI_AST_CFOLD
-#define KIMI_AST_CFOLD 0
-#endif
-#if KIMI_AST_CFOLD && (KIMI_PREFILL_TILE_REUSE || KIMI_PREFILL_ALPHA_ON_WEIGHTS)
-#error "The paired fragment variant uses the release pre-WHT scaling path."
-#endif
-#ifndef KIMI_PREFILL_DOWN_TRANSPOSED
-#define KIMI_PREFILL_DOWN_TRANSPOSED 1
-#endif
-// KIMI_PREFILL_ALPHA_ON_WEIGHTS (--turbo: alpha on the FP32 K-block partial) and KIMI_PREFILL_TILE_REUSE (alpha on the
-// SMEM tile once per kb) replace the same alpha step of the pre-WHT FC1 differently; they are not combined.
-#if KIMI_PREFILL_TILE_REUSE && KIMI_PREFILL_ALPHA_ON_WEIGHTS
-#error "KIMI_PREFILL_TILE_REUSE=1 and KIMI_PREFILL_ALPHA_ON_WEIGHTS=1 cannot both be on (both rewrite the pre-WHT FC1 alpha step)"
-#endif
 
 // Lossy --turbo routed-MoE FC1 (build switch, default 1; 0 compiles none of it). 1 = Gate/Up on kind::mxf8f6f4 E4M3 x E4M3 with
 // MXFP8 activations. Selected per launch by launch_moe_prefill_v7's turbo_fp8 argument.
@@ -58,12 +28,6 @@
 #endif
 #if KIMI_TURBO_PREFILL_FP8 != 0 && KIMI_TURBO_PREFILL_FP8 != 1
 #error "KIMI_TURBO_PREFILL_FP8 must be 0 or 1"
-#endif
-// KIMI_TURBO_PREFILL_FP8 (--turbo E4M3 pre-WHT FC1) and KIMI_PREFILL_ALPHA_ON_WEIGHTS (--turbo block-scaled alpha in the
-// BF16 pre-WHT FC1) replace the same --turbo FC1 launch with different kernels; with both compiled in the FP8 kernel
-// would always run and the alpha switch would only change its digest bit, so they are not combined.
-#if KIMI_TURBO_PREFILL_FP8 && KIMI_PREFILL_ALPHA_ON_WEIGHTS
-#error "KIMI_TURBO_PREFILL_FP8=1 and KIMI_PREFILL_ALPHA_ON_WEIGHTS=1 cannot both be on (both replace the --turbo pre-WHT FC1)"
 #endif
 
 namespace kimi_v7 {
@@ -92,95 +56,8 @@ static constexpr float    Q14_17_MAX_PER_EXPERT = 1023.0f;                 // 16
 static constexpr uint64_t L2_ACC_F32_BUDGET     = 8ull * 1024ull * 1024ull;  // 8 MiB slice (ob_step=4 at M=4096 -> L2-hot on GB10 24 MiB L2)
 static constexpr uint32_t MOE_V7_SIGN_META_SUB  = 9215u;                     // Reserved tail subtile in down_pre_btab slice 0 (max active subtiles <= 8976 < 9215 -> 0 B extra VRAM!)
 
-#if KIMI_PREFILL_GROUP_PARALLEL
-// Multi-CTA grouping: CTA b owns pairs [b * 2048, (b + 1) * 2048) (128 rows); each of its 8 warps owns 256
-// consecutive pairs, 8 per lane.
-static constexpr uint32_t GROUP_CTA_PAIRS  = 2048u;
-static constexpr uint32_t GROUP_THREADS    = 256u;
-static constexpr uint32_t GROUP_WARPS      = GROUP_THREADS / 32u;
-static constexpr uint32_t GROUP_WARP_PAIRS = GROUP_CTA_PAIRS / GROUP_WARPS;  // 256
-static constexpr uint32_t GROUP_LANE_PAIRS = GROUP_WARP_PAIRS / 32u;         // 8
-static constexpr uint32_t GROUP_MAX_CTAS   = MOE_V7_MAX_PAIRS / GROUP_CTA_PAIRS;  // 32
-static constexpr uint32_t GROUP_SCAN_WARPS = KIMI_EXPERTS / 32u;             // 28: one scan thread per expert
-static_assert(MOE_V7_MAX_PAIRS % GROUP_CTA_PAIRS == 0u && GROUP_CTA_PAIRS % KIMI_TOP_K == 0u, "whole rows per CTA");
-static_assert(KIMI_EXPERTS % 32u == 0u && GROUP_SCAN_WARPS <= 32u, "one scan thread per expert, at most 32 warps");
-static constexpr size_t GROUP_PART_WORDS = size_t(GROUP_MAX_CTAS) * KIMI_EXPERTS;
-#endif
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-static constexpr uint32_t GROUP_REF_TILES = MOE_V7_MAX_TILES_32;  // >= BM=80 Down tiles (65536 / 80 + 896)
-static constexpr size_t   GROUP_MARK_WORDS = size_t(MOE_V7_MAX_PAIRS) + 4u;  // claim bits + one launch's results
-#endif
 
-#if KIMI_PREFILL_GROUP_PARALLEL
-static size_t group_scratch_bytes() {
-    size_t b = GROUP_PART_WORDS * sizeof(uint32_t);
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-    b += size_t(MOE_V7_MAX_PAIRS) * (2ull * sizeof(uint32_t) + sizeof(float)) +
-         2ull * GROUP_REF_TILES * sizeof(MoeV7Tile) + size_t(MOE_V7_MAX_TILES) * sizeof(MoeV7SbDesc) +
-         4ull * sizeof(uint32_t) + GROUP_MARK_WORDS * sizeof(uint32_t);
-#endif
-    return b;
-}
 
-static bool group_scratch_alloc(MoeV7Scratch& s) {
-    if (cudaMalloc(&s.group_part, GROUP_PART_WORDS * sizeof(uint32_t)) != cudaSuccess) return false;
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-    if (cudaMalloc(&s.ref_sorted_tok,  MOE_V7_MAX_PAIRS * sizeof(uint32_t))      != cudaSuccess ||
-        cudaMalloc(&s.ref_sorted_gate, MOE_V7_MAX_PAIRS * sizeof(float))         != cudaSuccess ||
-        cudaMalloc(&s.ref_pair_loc,    MOE_V7_MAX_PAIRS * sizeof(uint32_t))      != cudaSuccess ||
-        cudaMalloc(&s.ref_tiles_dn,    GROUP_REF_TILES * sizeof(MoeV7Tile))      != cudaSuccess ||
-        cudaMalloc(&s.ref_tiles_fc1,   GROUP_REF_TILES * sizeof(MoeV7Tile))      != cudaSuccess ||
-        cudaMalloc(&s.ref_sbs,         MOE_V7_MAX_TILES * sizeof(MoeV7SbDesc))   != cudaSuccess ||
-        cudaMalloc(&s.ref_num_tiles,   4ull * sizeof(uint32_t))                  != cudaSuccess ||
-        cudaMalloc(&s.ref_mark,        GROUP_MARK_WORDS * sizeof(uint32_t))      != cudaSuccess) {
-        return false;
-    }
-#endif
-    return true;
-}
-#endif
-
-#if KIMI_PREFILL_SUPERCHUNK
-namespace {
-constexpr uint32_t kSuperPairs = MOE_V7_SUPER_M * KIMI_TOP_K;
-// Each input flag class adds at most one partial tile and subtile per expert.
-constexpr uint32_t kClassTiles = kSuperPairs / 80u + KIMI_EXPERTS;
-constexpr uint32_t kSuperSubStride = (kSuperPairs / 8u + 2u * KIMI_EXPERTS) * 512u;
-struct SuperStorage {
-    MoeV7SignMeta meta;
-    uint32_t counts[8], counters[36];
-    uint32_t sorted_tok[kSuperPairs];
-    float sorted_gate[kSuperPairs];
-    MoeV7Tile fc1[2u * kClassTiles], down[2u * kClassTiles];
-    alignas(16) uint32_t btab[4ull * kSuperSubStride];
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-    alignas(16) float reference[size_t(MOE_V7_MAX_M) * KIMI_ROUTED_HIDDEN];
-    unsigned long long mismatches;
-    uint32_t reference_trace[4], actual_trace[4];
-#endif
-};
-} // namespace
-
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-void MoeV7Scratch::finish_super_step(bool matched) {
-    ++super_steps;
-    bad_steps += !matched;
-    reported_diffs = super_diffs;
-    if (check_rank == 0u && (super_steps == 1 || super_steps % 64 == 0 || !matched))
-        std::fprintf(stderr, "[superchunk-check] steps=%llu calls=%llu local_mismatches=%llu failed_steps=%llu\n",
-                     super_steps, super_checks, super_diffs, bad_steps);
-}
-#endif
-
-size_t MoeV7Scratch::super_bytes() { return sizeof(SuperStorage); }
-
-bool MoeV7Scratch::reserve_super() {
-    if (super_storage) return true;
-    if (cudaMalloc(&super_storage, super_bytes()) != cudaSuccess) return false;
-    total_bytes += super_bytes();
-    return true;
-}
-#endif
 
 size_t MoeV7Scratch::calc_total_bytes(bool alloc_tile_out, uint32_t sb_rows) {
     size_t meta = size_t(MOE_V7_MAX_PAIRS) * (2ull * sizeof(uint32_t) + sizeof(float))
@@ -191,16 +68,6 @@ size_t MoeV7Scratch::calc_total_bytes(bool alloc_tile_out, uint32_t sb_rows) {
     size_t dnb  = 4ull * size_t(MOE_V7_SUB_STRIDE_U32) * sizeof(uint32_t);
     size_t tout = alloc_tile_out ? (size_t(sb_rows) * 512ull * sizeof(float)) : 0ull;
     size_t total = meta + dnb + tout;
-#if KIMI_PREFILL_GROUP_PARALLEL
-    total += group_scratch_bytes();
-#endif
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-    total += size_t(DOWN_AGG_MAX_CTAS) * size_t(MOE_V7_MAX_M) * 128ull * sizeof(int32_t)
-           + size_t(DOWN_AGG_MAX_CTAS) * 128ull * sizeof(uint32_t);
-#endif
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-    total += down_check_bytes;
-#endif
     return total;
 }
 
@@ -223,30 +90,6 @@ bool MoeV7Scratch::alloc(bool alloc_tile_out, uint32_t sb_rows) {
         free();
         return false;
     }
-#if KIMI_PREFILL_GROUP_PARALLEL
-    if (!group_scratch_alloc(*this)) {
-        free();
-        return false;
-    }
-#endif
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-    const size_t agg_b  = size_t(DOWN_AGG_MAX_CTAS) * size_t(MOE_V7_MAX_M) * 128ull * sizeof(int32_t);
-    const size_t mask_b = size_t(DOWN_AGG_MAX_CTAS) * 128ull * sizeof(uint32_t);
-    if (cudaMalloc(&down_agg, agg_b) != cudaSuccess ||
-        cudaMalloc(&down_agg_mask, mask_b) != cudaSuccess) {
-        free();
-        return false;
-    }
-#endif
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-    if (cudaMalloc(&down_reference, down_reference_bytes) != cudaSuccess ||
-        cudaMalloc(&down_mismatches, 2u * sizeof(*down_mismatches)) != cudaSuccess ||
-        cudaMemset(down_mismatches, 0, 2u * sizeof(*down_mismatches)) != cudaSuccess ||
-        cudaStreamSynchronize(nullptr) != cudaSuccess) {
-        free();
-        return false;
-    }
-#endif
     tile_out_rows = alloc_tile_out ? sb_rows : 0u;
     total_bytes   = calc_total_bytes(alloc_tile_out, sb_rows);
     return true;
@@ -254,15 +97,6 @@ bool MoeV7Scratch::alloc(bool alloc_tile_out, uint32_t sb_rows) {
 
 void MoeV7Scratch::free() {
     auto sf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-#if KIMI_PREFILL_SUPERCHUNK
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-    if (super_storage && check_rank == 0u)
-        std::fprintf(stderr, "[superchunk-check] release steps=%llu calls=%llu local_mismatches=%llu failed_steps=%llu\n",
-                     super_steps, super_checks, super_diffs, bad_steps);
-    super_steps = super_checks = super_diffs = reported_diffs = bad_steps = 0;
-#endif
-    sf(super_storage);
-#endif
     sf(sorted_tok);
     sf(sorted_gate);
     sf(pair_loc);
@@ -273,47 +107,10 @@ void MoeV7Scratch::free() {
     sf(d_work_ctrs);
     sf(down_pre_btab);
     sf(tile_out);
-#if KIMI_PREFILL_GROUP_PARALLEL
-    sf(group_part);
-#endif
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-    sf(down_agg);
-    sf(down_agg_mask);
-#endif
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-    sf(ref_sorted_tok);
-    sf(ref_sorted_gate);
-    sf(ref_pair_loc);
-    sf(ref_tiles_dn);
-    sf(ref_tiles_fc1);
-    sf(ref_sbs);
-    sf(ref_num_tiles);
-    sf(ref_mark);
-#endif
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-    sf(down_reference);
-    sf(down_mismatches);
-    down_values_checked = 0u;
-    down_check_steps = 0u;
-#endif
     tile_out_rows = 0u;
     total_bytes   = 0u;
 }
 
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-bool MoeV7Scratch::report_down_check(uint32_t rank, bool release) {
-    if (!down_mismatches) return true;
-    if (!release) ++down_check_steps;
-    unsigned long long bad[2]{};
-    if (cudaMemcpy(bad, down_mismatches, sizeof(bad), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-    if (rank == 0u && (release || down_check_steps == 1u || down_check_steps % 64u == 0u || bad[0] || bad[1])) {
-        std::fprintf(stderr, "[down-check] r0 %s steps=%llu checked_f32=%llu mismatched_f32=%llu flag_mismatches=%llu\n",
-                     release ? "release" : "prefill", (unsigned long long)down_check_steps,
-                     (unsigned long long)down_values_checked, bad[0], bad[1]);
-    }
-    return bad[0] == 0 && bad[1] == 0;
-}
-#endif
 
 namespace {
 
@@ -463,8 +260,7 @@ __device__ __forceinline__ void pf_mma_k1p5_gt10_dispatch(
     }
 }
 
-#if !KIMI_PREFILL_ALPHA_ON_WEIGHTS
-// SCALE = false: the tile already holds x_wht * alpha (KIMI_PREFILL_TILE_REUSE), so the fragments go to the MMA as
+// SCALE = false: the tile already holds x_wht * alpha, so the fragments go to the MMA as
 // loaded. ldmatrix only moves 16-bit values, so a fragment of the scaled tile has the bits of the scaled fragment.
 template <uint32_t NT, uint32_t CAP, bool SCALE = true>
 __device__ __forceinline__ void pf_mma_k1p5_prewht_sub(
@@ -534,7 +330,6 @@ __device__ __forceinline__ void pf_mma_k1p5_prewht_dispatch(
         default: pf_mma_k1p5_prewht_sub<10u, CAP, SCALE>(wtiles, sm_b_u4, alpha_h2, j, lane, wm, acc); break;
     }
 }
-#endif  // !KIMI_PREFILL_ALPHA_ON_WEIGHTS (moe_prewht_mma.cuh has the switch-on forms)
 
 // Stage 1A: Deterministic 8-Warp Grouping -> subtile-aligned FC1 + BM=128/80 Down + L2 Super-Batches
 // Zero host syncs, zero D2H copies! Clears exactly the needed persistent work counters in parallel.
@@ -556,9 +351,6 @@ void moe_v7_group_hybrid_kernel(
     uint32_t* __restrict__ d_work_ctrs,
     uint32_t work_ctrs_to_clear,
     uint32_t M
-#if KIMI_PREFILL_SUPERCHUNK
-    , const MoeV7SignMeta* slice_meta = nullptr, const uint32_t* previous = nullptr
-#endif
     )
 {
     uint32_t tid         = threadIdx.x;
@@ -566,18 +358,6 @@ void moe_v7_group_hybrid_kernel(
     uint32_t lane        = tid & 31u;
     uint32_t total_pairs = M * KIMI_TOP_K;
 
-#if KIMI_PREFILL_SUPERCHUNK
-    uint32_t active = ~0u;
-    if (slice_meta) {
-        const uint32_t all = (1u << (M / MOE_V7_MAX_M)) - 1u;
-        active = (previous ? ~slice_meta->sign_in_ok : slice_meta->sign_in_ok) & all;
-        // The first group clears the counters, including when it has no rows.
-        if (previous && !active) {
-            if (tid == 0u) { d_counts[0] = 0u; d_counts[1] = previous[1]; }
-            return;
-        }
-    }
-#endif
     __shared__ uint32_t sm_wcnt[8][KIMI_EXPERTS];
     __shared__ uint32_t sm_cnt[KIMI_EXPERTS];
     __shared__ uint32_t sm_off[KIMI_EXPERTS];
@@ -593,9 +373,6 @@ void moe_v7_group_hybrid_kernel(
     uint32_t lo   = min(total_pairs, warp * span);
     uint32_t hi   = min(total_pairs, lo + span);
     for (uint32_t p = lo + lane; p < hi; p += 32u) {
-#if KIMI_PREFILL_SUPERCHUNK
-        if (slice_meta && !(active & (1u << (p / MOE_V7_MAX_PAIRS)))) continue;
-#endif
         uint32_t e = topk_ids[p];
         if (e < KIMI_EXPERTS) atomicAdd(&sm_wcnt[warp][e], 1u);
     }
@@ -615,9 +392,6 @@ void moe_v7_group_hybrid_kernel(
 
     if (tid == 0u) {
         uint32_t pair_cur = 0u, t32_cur = 0u, t128_cur = 0u, sub_cur = 0u;
-#if KIMI_PREFILL_SUPERCHUNK
-        if (previous) { t128_cur = previous[1]; pair_cur = previous[2]; sub_cur = previous[3]; }
-#endif
         uint32_t sb_idx = 0u, sb_p0 = 0u, sb_t0 = 0u, sb_sub0 = 0u;
         for (uint32_t e = 0u; e < KIMI_EXPERTS; e++) {
             uint32_t c = sm_cnt[e];
@@ -650,9 +424,6 @@ void moe_v7_group_hybrid_kernel(
         d_counts[0] = t32_cur;
         d_counts[1] = t128_cur;
         d_counts[2] = sb_idx;
-#if KIMI_PREFILL_SUPERCHUNK
-        if (slice_meta) { d_counts[2] = pair_cur; d_counts[3] = sub_cur; }
-#endif
     }
     __syncthreads();
 
@@ -683,9 +454,6 @@ void moe_v7_group_hybrid_kernel(
     __syncthreads();
 
     for (uint32_t p = lo + lane; p < hi; p += 32u) {
-#if KIMI_PREFILL_SUPERCHUNK
-        if (slice_meta && !(active & (1u << (p / MOE_V7_MAX_PAIRS)))) continue;
-#endif
         uint32_t e = topk_ids[p];
         if (e < KIMI_EXPERTS) {
             uint32_t pos = sm_off[e] + atomicAdd(&sm_wcnt[warp][e], 1u);
@@ -698,398 +466,7 @@ void moe_v7_group_hybrid_kernel(
     }
 }
 
-#if KIMI_PREFILL_GROUP_PARALLEL
-// Multi-CTA grouping: the same counts, tiles, super-batches and per-expert pair sets as moe_v7_group_hybrid_kernel.
-// Within one expert the pairs are listed in
-// ascending pair index p = row * 16 + slot: CTA b's pairs precede CTA b + 1's (column prefix over CTAs), warp w's
-// precede warp w + 1's (prefix over warps), a lane's 8 pairs are visited in order, and the lanes of one visit are
-// ranked by lane index with __match_any_sync (no atomic decides an order).
 
-// First pair of a lane of CTA `cta`; the lane's 8 pairs are 32 apart inside its warp's 256.
-__device__ __forceinline__ uint32_t group_first_pair(uint32_t cta, uint32_t warp, uint32_t lane) {
-    return cta * GROUP_CTA_PAIRS + warp * GROUP_WARP_PAIRS + lane;
-}
-
-// Stage 1A-1: per-CTA expert counts -> part[cta][e]; also clears the work counters as the single-CTA kernel does.
-__global__ __launch_bounds__(GROUP_THREADS)
-void moe_v7_group_count_kernel(
-    const uint32_t* __restrict__ topk_ids,
-    uint32_t* __restrict__ part,
-    uint32_t* __restrict__ d_work_ctrs,
-    uint32_t work_ctrs_to_clear,
-    uint32_t total_pairs)
-{
-    __shared__ uint32_t sm_cnt[KIMI_EXPERTS];
-    const uint32_t tid = threadIdx.x;
-    for (uint32_t e = tid; e < KIMI_EXPERTS; e += GROUP_THREADS) sm_cnt[e] = 0u;
-    for (uint32_t i = blockIdx.x * GROUP_THREADS + tid; i < work_ctrs_to_clear; i += gridDim.x * GROUP_THREADS) {
-        d_work_ctrs[i] = 0u;
-    }
-    const uint32_t p0 = group_first_pair(blockIdx.x, tid >> 5u, tid & 31u);
-    uint32_t ids[GROUP_LANE_PAIRS];
-#pragma unroll
-    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
-        const uint32_t p = p0 + i * 32u;
-        ids[i] = (p < total_pairs) ? topk_ids[p] : 0xFFFFFFFFu;
-    }
-    __syncthreads();
-#pragma unroll
-    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
-        if (ids[i] < KIMI_EXPERTS) atomicAdd(&sm_cnt[ids[i]], 1u);
-    }
-    __syncthreads();
-    for (uint32_t e = tid; e < KIMI_EXPERTS; e += GROUP_THREADS) part[blockIdx.x * KIMI_EXPERTS + e] = sm_cnt[e];
-}
-
-__device__ __forceinline__ void group_add4(uint4& a, const uint4& b) {
-    a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
-}
-
-// Inclusive scan of (pairs, FC1 tiles, Down tiles, Down subtiles) over the 896 experts (one thread each), in
-// expert order. Returns the thread's inclusive value; `total` gets the sum over all experts.
-__device__ __forceinline__ uint4 group_block_scan(uint4 v, uint4* sm_wsum, uint4& total) {
-    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
-#pragma unroll
-    for (uint32_t d = 1u; d < 32u; d <<= 1u) {
-        uint4 n;
-        n.x = __shfl_up_sync(0xFFFFFFFFu, v.x, d);
-        n.y = __shfl_up_sync(0xFFFFFFFFu, v.y, d);
-        n.z = __shfl_up_sync(0xFFFFFFFFu, v.z, d);
-        n.w = __shfl_up_sync(0xFFFFFFFFu, v.w, d);
-        if (lane >= d) group_add4(v, n);
-    }
-    if (lane == 31u) sm_wsum[warp] = v;
-    __syncthreads();
-    if (warp == 0u) {
-        uint4 w = (lane < GROUP_SCAN_WARPS) ? sm_wsum[lane] : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-        for (uint32_t d = 1u; d < 32u; d <<= 1u) {
-            uint4 n;
-            n.x = __shfl_up_sync(0xFFFFFFFFu, w.x, d);
-            n.y = __shfl_up_sync(0xFFFFFFFFu, w.y, d);
-            n.z = __shfl_up_sync(0xFFFFFFFFu, w.z, d);
-            n.w = __shfl_up_sync(0xFFFFFFFFu, w.w, d);
-            if (lane >= d) group_add4(w, n);
-        }
-        if (lane < GROUP_SCAN_WARPS) sm_wsum[lane] = w;
-    }
-    __syncthreads();
-    if (warp > 0u) group_add4(v, sm_wsum[warp - 1u]);
-    total = sm_wsum[GROUP_SCAN_WARPS - 1u];
-    return v;
-}
-
-// Stage 1A-2 (one CTA, thread e = expert e): expert totals and offsets, FC1 / Down tiles and counts exactly as the
-// single-CTA walk emits them; part[cta][e] becomes the first list slot of CTA cta's pairs of expert e. The
-// super-batch walk (only when d_sbs != nullptr) stays sequential on thread 0.
-__global__ __launch_bounds__(KIMI_EXPERTS, 1)
-void moe_v7_group_scan_kernel(
-    uint32_t* __restrict__ part,
-    uint32_t n_ctas,
-    MoeV7Tile* __restrict__ tiles32,
-    MoeV7Tile* __restrict__ tiles128,
-    MoeV7SbDesc* __restrict__ d_sbs,
-    uint32_t* __restrict__ d_counts,
-    uint32_t sb_cap_rows,
-    uint32_t fc1_bm,
-    uint32_t down_bm,
-    uint32_t fc1_l2_share)
-{
-    __shared__ uint4    sm_wsum[GROUP_SCAN_WARPS];
-    __shared__ uint32_t sm_cnt[KIMI_EXPERTS];
-    __shared__ uint32_t sm_off[KIMI_EXPERTS];
-    __shared__ uint32_t sm_t128[KIMI_EXPERTS];
-    __shared__ uint32_t sm_sub[KIMI_EXPERTS];
-    const uint32_t e = threadIdx.x;
-
-    uint32_t v[GROUP_MAX_CTAS];
-#pragma unroll
-    for (uint32_t b = 0u; b < GROUP_MAX_CTAS; b++) v[b] = (b < n_ctas) ? part[b * KIMI_EXPERTS + e] : 0u;
-    uint32_t c = 0u;
-#pragma unroll
-    for (uint32_t b = 0u; b < GROUP_MAX_CTAS; b++) c += v[b];
-
-    // Down subtiles of the expert: sum over its Down tiles of ceil(rows / 8), as the walk adds them tile by tile.
-    const uint32_t n_full = c / down_bm;
-    const uint32_t rem    = c - n_full * down_bm;
-    const uint4 mine = make_uint4(c, (c + fc1_bm - 1u) / fc1_bm, (c + down_bm - 1u) / down_bm,
-                                  n_full * ((down_bm + 7u) >> 3u) + ((rem + 7u) >> 3u));
-    uint4 total;
-    uint4 ex = group_block_scan(mine, sm_wsum, total);
-    ex.x -= mine.x; ex.y -= mine.y; ex.z -= mine.z; ex.w -= mine.w;
-
-    uint32_t run = ex.x;
-#pragma unroll
-    for (uint32_t b = 0u; b < GROUP_MAX_CTAS; b++) {
-        if (b < n_ctas) part[b * KIMI_EXPERTS + e] = run;
-        run += v[b];
-    }
-
-    if (c > 0u) {
-        const uint32_t fc1_sub = fc1_bm >> 3u;
-        const uint32_t dn_sub  = down_bm >> 3u;
-        for (uint32_t k = 0u; k < mine.y; k++) {
-            const uint32_t so = k * fc1_bm;
-            const uint32_t nr = min(fc1_bm, c - so);
-            const uint32_t e_tagged = e | ((fc1_l2_share != 0u && (k + 1u < mine.y)) ? FC1_L2_KEEP_BIT : 0u);
-            tiles32[ex.y + k] = {e_tagged, ex.x + so, nr, ex.w + k * fc1_sub};
-        }
-        for (uint32_t k = 0u; k < mine.z; k++) {
-            const uint32_t so = k * down_bm;
-            const uint32_t nr = min(down_bm, c - so);
-            tiles128[ex.z + k] = {e, ex.x + so, nr, ex.w + k * dn_sub};
-        }
-    }
-    if (e == KIMI_EXPERTS - 1u) {
-        d_counts[0] = total.y;
-        d_counts[1] = total.z;
-    }
-
-    if (d_sbs == nullptr) {
-        if (e == 0u) d_counts[2] = 0u;
-        return;
-    }
-    sm_cnt[e]  = c;
-    sm_off[e]  = ex.x;
-    sm_t128[e] = ex.z;
-    sm_sub[e]  = ex.w;
-    __syncthreads();
-    if (e != 0u) return;
-    uint32_t sb_idx = 0u, sb_p0 = 0u, sb_t0 = 0u, sb_sub0 = 0u;
-    for (uint32_t x = 0u; x < KIMI_EXPERTS; x++) {
-        const uint32_t cx = sm_cnt[x];
-        if (cx == 0u) continue;
-        const uint32_t pair_cur = sm_off[x];
-        uint32_t t128_cur = sm_t128[x];
-        uint32_t sub_cur  = sm_sub[x];
-        const uint32_t nt_dn = (cx + down_bm - 1u) / down_bm;
-        for (uint32_t k = 0u; k < nt_dn; k++) {
-            const uint32_t nr    = min(down_bm, cx - k * down_bm);
-            const uint32_t p_end = pair_cur + k * down_bm + nr;
-            if (t128_cur > sb_t0 && (p_end - sb_p0) > sb_cap_rows) {
-                d_sbs[sb_idx++] = {sb_t0, t128_cur, sb_p0, pair_cur + k * down_bm, sb_sub0, sub_cur};
-                sb_t0   = t128_cur;
-                sb_p0   = pair_cur + k * down_bm;
-                sb_sub0 = sub_cur;
-            }
-            sub_cur += (nr + 7u) >> 3u;
-            t128_cur++;
-        }
-    }
-    if (total.z > sb_t0) d_sbs[sb_idx++] = {sb_t0, total.z, sb_p0, total.x, sb_sub0, total.w};
-    d_counts[2] = sb_idx;
-}
-
-// Stage 1A-3: scatter. Per expert, warp w of CTA b starts at part[b][e] plus the pairs of warps 0..w-1; a visit's
-// lanes with the same expert take consecutive slots in lane order, so the list stays in ascending pair order.
-__global__ __launch_bounds__(GROUP_THREADS)
-void moe_v7_group_scatter_kernel(
-    const uint32_t* __restrict__ topk_ids,
-    const float* __restrict__ topk_gates,
-    const uint32_t* __restrict__ part,
-    uint32_t* __restrict__ sorted_tok,
-    float* __restrict__ sorted_gate,
-    uint32_t* __restrict__ pair_loc,
-    uint32_t total_pairs)
-{
-    __shared__ uint32_t sm_slot[GROUP_WARPS][KIMI_EXPERTS];
-    const uint32_t tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    for (uint32_t i = tid; i < GROUP_WARPS * KIMI_EXPERTS; i += GROUP_THREADS) (&sm_slot[0][0])[i] = 0u;
-    const uint32_t p0 = group_first_pair(blockIdx.x, warp, lane);
-    uint32_t ids[GROUP_LANE_PAIRS];
-    float    gates[GROUP_LANE_PAIRS];
-#pragma unroll
-    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
-        const uint32_t p = p0 + i * 32u;
-        ids[i]   = (p < total_pairs) ? topk_ids[p] : 0xFFFFFFFFu;
-        gates[i] = (p < total_pairs) ? topk_gates[p] : 0.0f;
-    }
-    __syncthreads();
-#pragma unroll
-    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
-        if (ids[i] < KIMI_EXPERTS) atomicAdd(&sm_slot[warp][ids[i]], 1u);
-    }
-    __syncthreads();
-    for (uint32_t e = tid; e < KIMI_EXPERTS; e += GROUP_THREADS) {
-        uint32_t run = part[blockIdx.x * KIMI_EXPERTS + e];
-#pragma unroll
-        for (uint32_t w = 0u; w < GROUP_WARPS; w++) {
-            const uint32_t c = sm_slot[w][e];
-            sm_slot[w][e] = run;
-            run += c;
-        }
-    }
-    __syncthreads();
-
-    const uint32_t lanes_below = (1u << lane) - 1u;
-#pragma unroll
-    for (uint32_t i = 0u; i < GROUP_LANE_PAIRS; i++) {
-        const uint32_t p     = p0 + i * 32u;
-        const uint32_t e     = ids[i];
-        const bool     valid = e < KIMI_EXPERTS;
-        const uint32_t peers = __match_any_sync(0xFFFFFFFFu, e);
-        const uint32_t base  = valid ? sm_slot[warp][e] : 0u;
-        __syncwarp();
-        if (valid && (peers >> lane) == 1u) sm_slot[warp][e] = base + __popc(peers);  // highest lane of the group
-        __syncwarp();
-        if (valid) {
-            const uint32_t pos = base + __popc(peers & lanes_below);
-            sorted_tok[pos]  = p / KIMI_TOP_K;
-            sorted_gate[pos] = gates[i];
-            if (pair_loc != nullptr) pair_loc[p] = pos;
-        } else if (pair_loc != nullptr && p < total_pairs) {
-            pair_loc[p] = 0xFFFFFFFFu;
-        }
-    }
-}
-#endif  // KIMI_PREFILL_GROUP_PARALLEL
-
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-// Check build. Order-free metadata (counts, FC1 / Down tiles, super-batches) must be byte-equal between the two
-// forms. The order of pairs inside one expert's list is not compared: the single-CTA kernel ranks the lanes of one
-// visit with a shared-memory atomic, and no consumer depends on that order. Instead each form's lists must hold
-// exactly the expert's (row, gate) pairs (a permutation, checked by claiming every pair once) and each form's
-// pair_loc must send every pair to a slot of its own list that holds it.
-struct GroupCheckCounters {
-    unsigned long long calls;        // grouping launches checked
-    unsigned long long words;        // 32-bit words checked
-    unsigned long long bad_words;    // words that fail a check
-    unsigned long long bad_calls;    // launches with at least one failing word
-    unsigned long long order_words;  // information: list words that differ only by the order inside an expert
-    uint32_t           first_field;  // first failing launch: field | form << 3, word index, M
-    uint32_t           first_index;
-    uint32_t           first_m;
-    uint32_t           pad;
-};
-__device__ GroupCheckCounters g_group_check;
-
-enum : uint32_t {
-    GROUP_FIELD_COUNTS = 0u, GROUP_FIELD_FC1_TILES, GROUP_FIELD_DOWN_TILES, GROUP_FIELD_SBS,
-    GROUP_FIELD_SORTED_TOK, GROUP_FIELD_SORTED_GATE, GROUP_FIELD_PAIR_LOC, GROUP_FIELD_N
-};
-static constexpr uint32_t GROUP_FIELD_META_N = GROUP_FIELD_SORTED_TOK;  // fields compared byte for byte
-
-struct GroupCheckArgs {
-    const uint32_t* a[GROUP_FIELD_N];  // single-CTA outputs
-    const uint32_t* b[GROUP_FIELD_N];  // multi-CTA outputs
-    const MoeV7Tile* ref_tiles_dn;     // slot -> expert, and the number of listed pairs
-    const uint32_t*  topk_ids;
-    const uint32_t*  topk_gate_bits;
-    uint32_t*        mark;             // [65536] claim bits, zero before the launch
-    uint32_t*        launch;           // [3] this launch: failing words, first failure, order-only words
-    uint32_t         total_pairs;
-    uint32_t         M;
-};
-
-static constexpr uint32_t GROUP_CHECK_CTAS    = 32u;
-static constexpr uint32_t GROUP_CHECK_THREADS = 256u;
-
-// Expert of list slot s: the Down tile whose rows contain it (tiles are in slot order).
-__device__ __forceinline__ uint32_t group_slot_expert(const MoeV7Tile* t, uint32_t n, uint32_t s) {
-    uint32_t lo = 0u, hi = n;
-    while (hi - lo > 1u) {
-        const uint32_t mid = (lo + hi) >> 1u;
-        if (t[mid].start_off <= s) lo = mid; else hi = mid;
-    }
-    return t[lo].expert_id;
-}
-
-__device__ __forceinline__ uint32_t group_check_n_pairs(const GroupCheckArgs& g) {
-    const uint32_t n_dn = g.a[GROUP_FIELD_COUNTS][1];
-    return (n_dn > 0u) ? (g.ref_tiles_dn[n_dn - 1u].start_off + g.ref_tiles_dn[n_dn - 1u].nr) : 0u;
-}
-
-__global__ __launch_bounds__(GROUP_CHECK_THREADS)
-void moe_v7_group_check_kernel(GroupCheckArgs g)
-{
-    const uint32_t gtid   = blockIdx.x * GROUP_CHECK_THREADS + threadIdx.x;
-    const uint32_t stride = gridDim.x * GROUP_CHECK_THREADS;
-    const uint32_t* cnt   = g.a[GROUP_FIELD_COUNTS];
-    const uint32_t n_dn   = cnt[1];
-    const uint32_t n_pairs = group_check_n_pairs(g);
-    uint32_t bad = 0u, first = 0xFFFFFFFFu, order = 0u;
-    auto fail = [&](uint32_t code, uint32_t i) {
-        bad++;
-        first = min(first, (code << 24u) | min(i, 0xFFFFFFu));
-    };
-
-    uint32_t n[GROUP_FIELD_META_N];
-    n[GROUP_FIELD_COUNTS]     = 3u;
-    n[GROUP_FIELD_FC1_TILES]  = cnt[0] * 4u;
-    n[GROUP_FIELD_DOWN_TILES] = n_dn * 4u;
-    n[GROUP_FIELD_SBS]        = (g.a[GROUP_FIELD_SBS] != nullptr) ? cnt[2] * 6u : 0u;
-#pragma unroll
-    for (uint32_t f = 0u; f < GROUP_FIELD_META_N; f++) {
-        for (uint32_t i = gtid; i < n[f]; i += stride) {
-            if (g.a[f][i] != g.b[f][i]) fail(f, i);
-        }
-    }
-
-#pragma unroll
-    for (uint32_t form = 0u; form < 2u; form++) {
-        const uint32_t* tok  = form ? g.b[GROUP_FIELD_SORTED_TOK] : g.a[GROUP_FIELD_SORTED_TOK];
-        const uint32_t* gate = form ? g.b[GROUP_FIELD_SORTED_GATE] : g.a[GROUP_FIELD_SORTED_GATE];
-        const uint32_t* loc  = form ? g.b[GROUP_FIELD_PAIR_LOC] : g.a[GROUP_FIELD_PAIR_LOC];
-        const uint32_t claim = 1u << form;
-        for (uint32_t s = gtid; s < n_pairs; s += stride) {
-            const uint32_t e = group_slot_expert(g.ref_tiles_dn, n_dn, s);
-            const uint32_t r = tok[s];
-            bool found = false;
-            for (uint32_t k = 0u; k < KIMI_TOP_K && r < g.M && !found; k++) {
-                const uint32_t p = r * KIMI_TOP_K + k;
-                if (g.topk_ids[p] == e && g.topk_gate_bits[p] == gate[s]) {
-                    found = (atomicOr(&g.mark[p], claim) & claim) == 0u;
-                }
-            }
-            if (!found) fail(GROUP_FIELD_SORTED_TOK | (form << 3u), s);
-            if (form == 0u && (g.a[GROUP_FIELD_SORTED_TOK][s] != g.b[GROUP_FIELD_SORTED_TOK][s] ||
-                               g.a[GROUP_FIELD_SORTED_GATE][s] != g.b[GROUP_FIELD_SORTED_GATE][s])) {
-                order++;
-            }
-        }
-        if (loc == nullptr) continue;
-        const uint32_t slot_claim = 4u << form;
-        for (uint32_t p = gtid; p < g.total_pairs; p += stride) {
-            const uint32_t e = g.topk_ids[p];
-            const uint32_t v = loc[p];
-            bool ok;
-            if (e >= KIMI_EXPERTS) {
-                ok = (v == 0xFFFFFFFFu);
-            } else {
-                ok = v < n_pairs && tok[v] == p / KIMI_TOP_K && gate[v] == g.topk_gate_bits[p] &&
-                     group_slot_expert(g.ref_tiles_dn, n_dn, v) == e &&
-                     (atomicOr(&g.mark[v], slot_claim) & slot_claim) == 0u;
-            }
-            if (!ok) fail(GROUP_FIELD_PAIR_LOC | (form << 3u), p);
-        }
-    }
-
-    if (gtid == 0u) {
-        const uint32_t words = 3u + n[GROUP_FIELD_FC1_TILES] + n[GROUP_FIELD_DOWN_TILES] + n[GROUP_FIELD_SBS] +
-                               4u * n_pairs + ((g.a[GROUP_FIELD_PAIR_LOC] != nullptr) ? 2u * g.total_pairs : 0u);
-        atomicAdd(&g_group_check.words, (unsigned long long)words);
-    }
-    if (bad != 0u) {
-        atomicAdd(&g.launch[0], bad);
-        atomicMin(&g.launch[1], first);
-    }
-    if (order != 0u) atomicAdd(&g.launch[2], order);
-}
-
-// Folds one launch's results into the cumulative counters.
-__global__ void moe_v7_group_check_fold_kernel(const uint32_t* __restrict__ launch, uint32_t M)
-{
-    atomicAdd(&g_group_check.calls, 1ull);
-    atomicAdd(&g_group_check.order_words, (unsigned long long)launch[2]);
-    if (launch[0] == 0u) return;
-    atomicAdd(&g_group_check.bad_words, (unsigned long long)launch[0]);
-    if (atomicAdd(&g_group_check.bad_calls, 1ull) == 0ull) {
-        g_group_check.first_field = launch[1] >> 24u;
-        g_group_check.first_index = launch[1] & 0xFFFFFFu;
-        g_group_check.first_m     = M;
-    }
-}
-#endif  // KIMI_PREFILL_GROUP_PARALLEL_CHECK
 
 // Stage 1C-0: Initialize MoeV7SignMeta deterministically before sign extraction & verification
 __global__ __launch_bounds__(128, 1)
@@ -1330,9 +707,7 @@ __device__ __forceinline__ bool pre_wht128_values(
     const __nv_bfloat16* x_latent, MoeV7SignMeta* meta, uint32_t tok, uint32_t kb,
     uint32_t lane, uint2& out_h, uint32_t slice_bit = 1u)
 {
-#if !KIMI_PREFILL_SUPERCHUNK
     (void)slice_bit;
-#endif
     const uint32_t col = (kb << 7u) + (lane << 2u);
     const uint2 xv = *reinterpret_cast<const uint2*>(x_latent + uint64_t(tok) * KIMI_ROUTED_HIDDEN + col);
     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
@@ -1355,11 +730,7 @@ __device__ __forceinline__ bool pre_wht128_values(
     if (!all_finite || absmax > 32768.0f || (absmax * max_sc) > 65504.0f ||
         (absmax > 0.0f && absmax < 1e-3f)) {
         if (lane == 0u) {
-#if KIMI_PREFILL_SUPERCHUNK
-            atomicAnd(&meta->sign_in_ok, ~slice_bit);
-#else
             atomicExch(&meta->sign_in_ok, 0u);
-#endif
         }
         return false;
     }
@@ -1375,19 +746,9 @@ void moe_v7_pre_wht128_kernel(
     MoeV7SignMeta* __restrict__ meta,
     __half* __restrict__ x_wht_f16,
     uint32_t M
-#if KIMI_PREFILL_SUPERCHUNK
-    , bool sliced = false
-#endif
     )
 {
-#if KIMI_PREFILL_SUPERCHUNK
-    // Each CTA covers eight (row, kb) warps. 4096 * 28 is divisible by eight.
-    const uint32_t slice_bit = sliced ? 1u << (blockIdx.x * 8u / (MOE_V7_MAX_M * 28u)) : 1u;
-    // A wide warp still transforms all its lanes if another warp has already cleared its bit.
-    if (!sliced && meta->sign_in_ok == 0u) return;
-#else
     if (meta->sign_in_ok == 0u) return;
-#endif
 
     const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
     if (wid >= M * 28u) return;
@@ -1397,9 +758,6 @@ void moe_v7_pre_wht128_kernel(
 
     uint2 out_h;
     if (!pre_wht128_values(x_latent, meta, tok, kb, lane, out_h
-#if KIMI_PREFILL_SUPERCHUNK
-                           , slice_bit
-#endif
                            )) return;
     const uint32_t col = (kb << 7u) + (lane << 2u);
     *reinterpret_cast<uint2*>(x_wht_f16 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + col) = out_h;
@@ -1715,14 +1073,7 @@ struct alignas(16) MoeFc1PreWhtBm80Smem {
     union {
         struct {
             uint4    b[2][80u * 16u];    // 40,960 B (double-buffered XOR-swizzled FP16, shared by Gate & Up!)
-#if KIMI_AST_CFOLD
             uint32_t w[2][2][2][768];    // [kb & 1][left/right][gate/up][words]
-#else
-            uint32_t w[2][2][768];       // 12,288 B -> Total k = 53,248 B
-#endif
-#if KIMI_PREFILL_TILE_REUSE
-            uint4    s[2][80u * 16u];    // 40,960 B b[cur] * alpha, Gate in s[cur] and Up in s[cur ^ 1], same layout
-#endif
         } k;
         struct {
             float    og[5u * 8u * 132u]; // 21,120 B (bank-conflict-free stride 132!)
@@ -1732,17 +1083,9 @@ struct alignas(16) MoeFc1PreWhtBm80Smem {
     };
     uint32_t toks[80u];                  //    320 B
     uint32_t work;
-#if KIMI_AST_CFOLD
     uint32_t scale[2][28];
-#endif
 };
-#if KIMI_AST_CFOLD
 static_assert(sizeof(MoeFc1PreWhtBm80Smem) == 66096u, "paired pre-WHT FC1 staging");
-#elif KIMI_PREFILL_TILE_REUSE
-static_assert(sizeof(MoeFc1PreWhtBm80Smem) == 94544u,  "MoeFc1PreWhtBm80Smem must be 94,544 B (with the scaled tiles)");
-#else
-static_assert(sizeof(MoeFc1PreWhtBm80Smem) == 53584u,  "MoeFc1PreWhtBm80Smem must be 53,584 B");
-#endif
 static_assert(sizeof(MoeFc1PreWhtBm80Smem) <= 101376u, "MoeFc1PreWhtBm80Smem must fit <= 101,376 B SM121a opt-in SMEM");
 
 // Stage 2B: Wave-3 512-Thread 4xC BM=40 Shared-X Fused FC1 (0 B spills, 128 regs)
@@ -2131,7 +1474,6 @@ __device__ __forceinline__ void pf_fc1_flush_sub_132_5(
     __syncthreads();
 }
 
-#if KIMI_AST_CFOLD
 // Same per-operand MMA sequence in u=0..7, sharing the *rounded* FP16 B across
 // the two independent 128-column outputs of the current gate or up half.
 template <uint32_t NT>
@@ -2190,16 +1532,11 @@ __device__ __forceinline__ void ast_fc_dispatch(
         default: ast_fc_both<10u>(w0, w1, b, scale, j, lane, wm, acc0, acc1); break;
     }
 }
-#endif
 
 // Stage 2D: 512-Thread 2xC BM=80 Pre-WHT ldmatrix FC1 (53,584 B SMEM)
 // Reads pre-WHT'd FP16 activations via cp.async16 into ONE XOR-swizzled sm.k.b[2][80][128] shared by Gate & Up.
 // Per-kb scalar alpha = gate_su/up_su[kb*128+0] scales the loaded B fragments or the FP32 block partial.
-#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
-template <bool COMPACT, bool SCALE_BLOCK = false>
-#else
 template <bool COMPACT>
-#endif
 __global__ __launch_bounds__(512, 1)
 void moe_v7_fc1_2xc_prewht_bm80_kernel(
     const __half* __restrict__ x_wht_f16,
@@ -2224,29 +1561,19 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
     const uint32_t j     = warp & 7u;
     const uint32_t l_in  = tid & 255u;
 
-#if !KIMI_AST_CFOLD
-    const uint64_t pol       = kimi::l2_evict_first_policy();
-#endif
     const kimi::WordMap wm   = kimi::map_word_pair<3u>(lane);
     const uint32_t tot_work  = d_counts[0];
 
     while (true) {
         if (tid == 0u) sm.work = atomicAdd(d_work_ctr, 1u);
         __syncthreads();
-#if KIMI_AST_CPAIR
         // Adjacent claims cover disjoint columns of one token tile, so their
         // gathered x_wht traffic can meet in L2. No inter-CTA waits or ordering.
         const uint32_t t_idx = sm.work >> 1u;
         const uint32_t first_pair = sm.work & 1u;
-#else
-        const uint32_t t_idx = sm.work;
-#endif
         if (t_idx >= tot_work) break;
 
         const MoeV7Tile td = tiles_fc1[t_idx];
-#if !KIMI_AST_CFOLD
-        const bool keep_l2 = (td.expert_id & FC1_L2_KEEP_BIT) != 0u;
-#endif
         const uint32_t eid = td.expert_id & FC1_EID_MASK;
         const uint32_t nr  = td.nr;
         const uint32_t ati = (nr + 7u) >> 3u;
@@ -2256,20 +1583,12 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
         const __half*  sc_p    = reinterpret_cast<const __half*>(blob + OFF_SCALES_F16);
         const uint8_t* wc_base = blob + (is_up ? OFF_UP_CODES : OFF_GATE_CODES);
         const __half*  su_p    = kimi::moe_full_scale_ptr<COMPACT>(sc_p, is_up ? SC_UP_SU : SC_GATE_SU);
-#if !KIMI_AST_CFOLD
-        auto ld_wc = [&](const uint8_t* ptr) -> uint4 {
-            return keep_l2 ? kimi::ld_stream_v4(ptr) : kimi::ld_evict_v4(ptr, pol);
-        };
-
-#endif
-#if KIMI_AST_CFOLD
         // Every thread in a half will eventually read the same 28 values.
         // Retire scale address calculations before either accumulator array is live.
         if (l_in < 28u) {
             const uint32_t a = pf_load_su_b0<COMPACT>(sc_p, su_p, is_up, l_in);
             sm.scale[is_up][l_in] = a | (a << 16u);
         }
-#endif
         __syncthreads();
         const uint32_t n_u4   = nr << 4u;
         const uint32_t pad_u4 = ati << 7u;
@@ -2292,13 +1611,8 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
             kimi::cp_async_commit();
         };
 
-#if !KIMI_AST_CPAIR
-        for (uint32_t c_pair = 0u; c_pair < 2u; c_pair++)
-#endif
         {
-#if KIMI_AST_CPAIR
             const uint32_t c_pair = first_pair;
-#endif
             const uint32_t c0 = c_pair * 2u;
             const uint32_t c1 = c0 + 1u;
 
@@ -2311,7 +1625,6 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
 
             const uint8_t* wc0 = wc_base + uint64_t(c0) * 28u * 3072u;
             const uint8_t* wc1 = wc_base + uint64_t(c1) * 28u * 3072u;
-#if KIMI_AST_CFOLD
             // The thread's two 16 B code copies and up to three X copies
             // form one group. The CTA barrier protects both readers and writers.
             auto cp_pair = [&](uint32_t st, uint32_t kb) {
@@ -2337,83 +1650,6 @@ void moe_v7_fc1_2xc_prewht_bm80_kernel(
                     __syncthreads();
                 }
             }
-#else
-            cp_b(0u, 0u);
-            uint4 rw{};
-            if (l_in < 192u) rw = ld_wc(wc0 + uint64_t(l_in) * 16u);
-            kimi::cp_async_wait<0>();
-            if (l_in < 192u) reinterpret_cast<uint4*>(sm.k.w[0][is_up])[l_in] = rw;
-            __syncthreads();
-
-            for (uint32_t kb = 0u; kb < 28u; kb++) {
-                const uint32_t cur = kb & 1u, nxt = cur ^ 1u;
-                if (kb + 1u < 28u) cp_b(nxt, kb + 1u);
-
-                const uint16_t a_bits   = pf_load_su_b0<COMPACT>(sc_p, su_p, is_up, kb);
-                const uint32_t alpha_h2 = (uint32_t(a_bits) << 16u) | uint32_t(a_bits);
-
-#if KIMI_PREFILL_TILE_REUSE
-                // Full layout: this half's rows [0, ati * 8) of b[cur] times alpha into s[is_up ^ cur], once per kb,
-                // element by element with the mul.rn.f16x2 of the per-fragment path. Gate and Up swap the two
-                // buffers every kb, so the tile address changes with kb like b[cur] (an invariant address lets the
-                // compiler keep every ldmatrix address live across the loop, which spills). s[is_up ^ cur] was last
-                // read by the other half in kb - 1, before the CTA barrier that ended it. The compact layout keeps
-                // the per-fragment scaling: its instantiation spills with the scaled tile.
-                if constexpr (!COMPACT) {
-                    const uint2* src = reinterpret_cast<const uint2*>(sm.k.b[cur]);
-                    uint2* dst = reinterpret_cast<uint2*>(sm.k.s[is_up ^ cur]);
-#pragma unroll 1
-                    for (uint32_t i = l_in; i < 2u * pad_u4; i += 256u) {
-                        uint2 v = src[i];
-                        v.x = mul_f16x2(v.x, alpha_h2);
-                        v.y = mul_f16x2(v.y, alpha_h2);
-                        dst[i] = v;
-                    }
-                    half_cta_sync(is_up);
-                }
-#endif
-                if (l_in < 192u) rw = ld_wc(wc1 + uint64_t(kb) * 3072u + uint64_t(l_in) * 16u);
-#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
-                pf_mma_k1p5_prewht_dispatch<SCALE_BLOCK>(ati, sm.k.w[0][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc0);
-#else
-#if KIMI_PREFILL_TILE_REUSE
-                if constexpr (!COMPACT) {
-                    pf_mma_k1p5_prewht_dispatch<10u, false>(ati, sm.k.w[0][is_up], sm.k.s[is_up ^ cur], alpha_h2, j,
-                                                            lane, wm, acc0);
-                } else {
-                    pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[0][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc0);
-                }
-#else
-                pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[0][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc0);
-#endif
-#endif
-                if (l_in < 192u) reinterpret_cast<uint4*>(sm.k.w[1][is_up])[l_in] = rw;
-                half_cta_sync(is_up);
-
-                if (kb + 1u < 28u && l_in < 192u) {
-                    rw = ld_wc(wc0 + uint64_t(kb + 1u) * 3072u + uint64_t(l_in) * 16u);
-                }
-#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
-                pf_mma_k1p5_prewht_dispatch<SCALE_BLOCK>(ati, sm.k.w[1][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc1);
-#else
-#if KIMI_PREFILL_TILE_REUSE
-                if constexpr (!COMPACT) {
-                    pf_mma_k1p5_prewht_dispatch<10u, false>(ati, sm.k.w[1][is_up], sm.k.s[is_up ^ cur], alpha_h2, j,
-                                                            lane, wm, acc1);
-                } else {
-                    pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[1][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc1);
-                }
-#else
-                pf_mma_k1p5_prewht_dispatch<10u>(ati, sm.k.w[1][is_up], sm.k.b[cur], alpha_h2, j, lane, wm, acc1);
-#endif
-#endif
-                if (kb + 1u < 28u) {
-                    if (l_in < 192u) reinterpret_cast<uint4*>(sm.k.w[0][is_up])[l_in] = rw;
-                    kimi::cp_async_wait<0>();
-                    __syncthreads();
-                }
-            }
-#endif
             __syncthreads();
 
             const uint32_t col_o = (j << 4u) + (lane >> 2u);
@@ -2817,54 +2053,22 @@ using MoeDownSmemBtab4 = MoeDownSmemBtabT<4u>;
 static_assert(sizeof(MoeDownSmemBtab4) == 99856u,  "MoeDownSmemBtab4 must be 99,856 B");
 static_assert(sizeof(MoeDownSmemBtab4) <= 101376u, "MoeDownSmemBtab4 must fit <= 101,376 B SM121a opt-in SMEM");
 
-#ifndef KIMI_AST_DOWN_DZIP
-#define KIMI_AST_DOWN_DZIP 0
-#endif
-#ifndef KIMI_AST_DOWN_ZIP
-#define KIMI_AST_DOWN_ZIP KIMI_AST_DOWN_DZIP
-#elif KIMI_AST_DOWN_DZIP && !KIMI_AST_DOWN_ZIP
-#error "KIMI_AST_DOWN_DZIP requires KIMI_AST_DOWN_ZIP"
-#endif
-#if KIMI_AST_DOWN_ZIP
 static_assert(KIMI_TOP_K == 16u, "16 contributions per row at most");
-#endif
-#ifndef KIMI_AST_DOWN_WAVE
-#define KIMI_AST_DOWN_WAVE KIMI_AST_DOWN_ZIP
-#elif KIMI_AST_DOWN_ZIP && !KIMI_AST_DOWN_WAVE
-#error "KIMI_AST_DOWN_ZIP needs the eight-row stage"
-#endif
-#if KIMI_AST_DOWN_WAVE
 // One half, one of two independently live ring slots. Tile kb=2
 // retires slot 0 before kb=3 starts reading slot 1.
 union alignas(16) AstDownSlot {
     uint32_t wt[768];
     int32_t parity[2][4][136];
 };
-#endif
 struct alignas(16) MoeDownPostWht512Smem {
     uint32_t btab[4u * 5120u];  // 81,920 B (all 4 kb x 10 subtiles SMEM-resident across all ob_r, BM=80 -> ati<=10 always!)
-#if KIMI_AST_DOWN_WAVE
     AstDownSlot slots[2][2];
     __device__ __forceinline__ uint32_t* code(uint32_t s, uint32_t h) { return slots[h][s].wt; }
-#else
-    uint32_t wt[2][2][768];
-    __device__ __forceinline__ uint32_t* code(uint32_t s, uint32_t h) { return wt[s][h]; }
-#endif
     float    gates[80u];        //    320 B
     uint32_t toks[80u];         //    320 B
     uint32_t work;              //      4 B -> Total = 94,864 B <= 101,376 B (sm.u.out 16,896 B deleted!)
-#if KIMI_PREFILL_DOWN_TRANSPOSED && !KIMI_AST_DOWN_WAVE
-    int32_t  rowt[2][4][136];   //  4,352 B per half: 4 token rows x 128 columns of Q14.17 (stride 136: no bank
-                                //          conflicts on the column-pair writes) -> Total = 99,216 B
-#endif
 };
-#if KIMI_AST_DOWN_WAVE
 static_assert(sizeof(MoeDownPostWht512Smem) == 99984u, "paired Down row stages");
-#elif KIMI_PREFILL_DOWN_TRANSPOSED
-static_assert(sizeof(MoeDownPostWht512Smem) == 99216u,  "MoeDownPostWht512Smem must be 99,216 B (with the row stage)");
-#else
-static_assert(sizeof(MoeDownPostWht512Smem) == 94864u,  "MoeDownPostWht512Smem must be 94,864 B");
-#endif
 static_assert(sizeof(MoeDownPostWht512Smem) <= 101376u, "MoeDownPostWht512Smem must fit <= 101,376 B SM121a opt-in SMEM");
 
 // ati <= 10 sweep of moe_v7_down_bm128_fused_smem_btab_kernel: all 4 kb of down_pre_btab stay SMEM-resident for
@@ -3002,17 +2206,9 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
     float* __restrict__ out_f32,
     uint32_t* __restrict__ d_work_ctr,
     const uint32_t* __restrict__ run_only_if_zero = nullptr
-#if KIMI_PREFILL_SUPERCHUNK
-    , uint32_t slice_mask = 0u
-#endif
     )
 {
-#if KIMI_PREFILL_SUPERCHUNK
-    const uint32_t keep = run_only_if_zero ? *run_only_if_zero : 0u;
-    if (slice_mask ? keep == slice_mask : keep != 0u) return;
-#else
     if (run_only_if_zero != nullptr && *run_only_if_zero != 0u) return;
-#endif
 
     static_assert(SCATTER_MODE == 3 && PREFETCH_OPT && ENABLE_2XOB);
     constexpr uint32_t OUT_SUBS = 4u;
@@ -3030,9 +2226,6 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
     const uint32_t tot_tiles = d_counts[1];
 
     auto scatter_4 = [&](uint32_t tok, uint32_t col_base, const float yv[4], const float sc[4], float gw) {
-#if KIMI_PREFILL_SUPERCHUNK
-        if (slice_mask && (keep & (1u << (tok / MOE_V7_MAX_M)))) return;
-#endif
         int32_t* dst = reinterpret_cast<int32_t*>(out_f32) + uint64_t(tok) * KIMI_ROUTED_HIDDEN + col_base;
         red_add_s32(dst + 0, f32_to_q14_17(yv[0] * sc[0] * gw));
         red_add_s32(dst + 1, f32_to_q14_17(yv[1] * sc[1] * gw));
@@ -3254,37 +2447,7 @@ void moe_v7_down_bm128_fused_smem_btab_kernel(
     }
 }
 
-#if KIMI_PREFILL_DOWN_TWO_PASS
-// Every deferred dot has 512 finite FP16 terms with integer weights in [-510,510].
-// 1024 leaves a factor of two for FP32 MMA accumulation rounding. Bound the exact
-// epilogue scale order; a nonfinite operand makes the tile run all blocks now.
-template <bool COMPACT>
-__device__ __forceinline__ bool can_defer_down_tile(const MoeDownPostWht512Smem& sm, uint32_t nr,
-                                                    const uint8_t* blob, const __half* dsv) {
-    const uint32_t lane = threadIdx.x & 31u;
-    uint32_t gate = 0u;
-    for (uint32_t r = lane; r < nr; r += 32u)
-        gate = max(gate, __float_as_uint(sm.gates[r]) & 0x7fffffffu);
-    gate = __reduce_max_sync(0xffffffffu, gate);
-    float sv = lane < 14u ? __half2float(pf_load_down_sv_b0<COMPACT>(blob, dsv, 14u + lane)) : 0.f;
-    uint32_t scale = __reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(sv * kimi::MUL1_SCALE)));
-    float factor = __fmul_ru(__uint_as_float(gate), __uint_as_float(scale));
 
-    uint32_t mag = 0u;
-    const uint32_t words = ((nr + 7u) / 8u) * 512u;
-    for (uint32_t kb = 0; kb < 4u; ++kb) {
-        for (uint32_t i = threadIdx.x; i < words; i += blockDim.x) {
-            uint32_t h2 = sm.btab[kb * 5120u + i];
-            mag = max(mag, max(h2 & 0x7fffu, (h2 >> 16u) & 0x7fffu));
-        }
-    }
-    float x = __half2float(__ushort_as_half(static_cast<uint16_t>(mag)));
-    return __syncthreads_and(mag < 0x7c00u && isfinite(factor) &&
-                             __fmul_ru(x * (512.f * 1024.f), factor) <= Q14_17_MAX_PER_EXPERT);
-}
-#endif
-
-#if KIMI_AST_DOWN_ZIP
 // Accumulate up to sixteen pairs each in [-2048,2047]. Their two sums L and H
 // independently fit int16 even when every route picks the same expert. By
 // linearity modulo 2^32, P = L + 65536 H. Recover L by sign extension and
@@ -3299,27 +2462,15 @@ __device__ __forceinline__ uint32_t ast_pack(int a, int b) {
 __device__ __forceinline__ int ast_sext16(uint32_t x) {
     return int((x & 65535u) ^ 32768u) - 32768;
 }
-#if !KIMI_AST_DOWN_DZIP
-__device__ __forceinline__ void ast_unpair(uint32_t p, int& x, int& y) {
-    const int lo = ast_sext16(p);
-    x += lo;
-    y += ast_sext16((p - uint32_t(lo)) >> 16u);
-}
-#endif
 __device__ __forceinline__ void ast_reduce_pair(uint32_t* dst, int32_t* side, int a, int b) {
     if (ast_small(a, b)) {
         const uint32_t v = ast_pack(a, b);
         asm volatile("red.global.add.u32 [%0], %1;" :: "l"(dst), "r"(v) : "memory");
     } else {
         red_add_s32(side, a);
-#if KIMI_AST_DOWN_DZIP
         red_add_s32(side + 8u, b);
-#else
-        red_add_s32(side + 1u, b);
-#endif
     }
 }
-#endif
 
 __device__ __forceinline__ void stage_first_down_tile(
     MoeDownPostWht512Smem& sm, uint32_t tid, uint32_t nv4, const uint32_t* down_pre_btab,
@@ -3352,13 +2503,7 @@ __device__ __forceinline__ void stage_first_down_tile(
 // Warps 0..7 compute `ob`, Warps 8..15 compute `ob+1` in parallel sharing 100% SMEM-resident `sm.btab` (94,864 B <= 101,376 B).
 // Each warp holds ONLY 1 ob (`acc_lo[8][4] + acc_hi[2][4]` = 40 acc regs -> ~75 regs/thread, 0 B spills, 16 warps/SM!).
 // Directly scatters Q14.17 `red_add_s32` from registers (ZERO WHT128, ZERO sm.u.out transpose, ZERO epilogue sync!).
-#if KIMI_AST_DOWN_ZIP
 template <bool COMPACT, bool TWO_PASS = false, bool ZIP = false>
-#elif KIMI_PREFILL_DOWN_TWO_PASS
-template <bool COMPACT, bool TWO_PASS = false>
-#else
-template <bool COMPACT>
-#endif
 __global__ __launch_bounds__(512, 1)
 void moe_v7_down_bm80_2ob_512_kernel(
     const uint32_t* __restrict__ down_pre_btab,
@@ -3373,15 +2518,7 @@ void moe_v7_down_bm80_2ob_512_kernel(
     uint32_t ob_cnt,
     float* __restrict__ out_f32,
     uint32_t* __restrict__ d_work_ctr
-#if KIMI_PREFILL_DOWN_TWO_PASS
-    , uint32_t* __restrict__ deferred = nullptr
-#endif
-#if KIMI_PREFILL_SUPERCHUNK
-    , bool sliced = false
-#endif
-#if KIMI_AST_DOWN_ZIP
     , uint32_t* __restrict__ packed = nullptr
-#endif
     )
 {
     // Another CTA of this kernel may clear sign_out_ok on clip/NaN at any time: sample it ONCE per CTA (coherent
@@ -3408,9 +2545,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
     const kimi::WordMap wm = kimi::map_word_pair<3u>(lane);
     const uint32_t tot_tiles = d_counts[1];
     int32_t* const out_i32   = reinterpret_cast<int32_t*>(out_f32);
-#if KIMI_PREFILL_SUPERCHUNK
-    uint32_t clipped_slices = 0u;
-#endif
     bool clipped_local       = false;
 
     while (true) {
@@ -3419,12 +2553,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
         const uint32_t bt = sm.work;
         if (bt >= tot_tiles) break;
 
-#if KIMI_PREFILL_DOWN_TWO_PASS
-        if (TWO_PASS && ob0 == 14u && !deferred[bt]) {
-            __syncthreads();
-            continue;
-        }
-#endif
         const MoeV7Tile td = tiles80[bt];
         const uint32_t nr  = td.nr;
         const uint32_t ati = (nr + 7u) >> 3u;  // BM=80 guarantees ati in [1..10]
@@ -3441,13 +2569,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
                               half, ob_cnt, ob0, l_in, blob, pol);
 
         uint32_t tile_ob_cnt = ob_cnt;
-#if KIMI_PREFILL_DOWN_TWO_PASS
-        if (TWO_PASS && ob0 == 0u) {
-            const bool safe = can_defer_down_tile<COMPACT>(sm, nr, blob, dsv_p);
-            if (tid == 0u) deferred[bt] = safe;
-            if (!safe) tile_ob_cnt = 28u;
-        }
-#endif
         // Both halves run independently with half_cta_sync(half) over sm.btab (read-only) and private sm.wt[0..1][half]
         for (uint32_t ob_r = half; ob_r < tile_ob_cnt; ob_r += 2u) {
             const uint32_t ob          = ob0 + ob_r;
@@ -3486,22 +2607,16 @@ void moe_v7_down_bm80_2ob_512_kernel(
 
             auto check_q14 = [&](float v, uint32_t row) -> int32_t {
                 if (!isfinite(v) || fabsf(v) > Q14_17_MAX_PER_EXPERT) {
-#if KIMI_PREFILL_SUPERCHUNK
-                    if (sliced) clipped_slices |= 1u << (sm.toks[row] / MOE_V7_MAX_M);
-                    else
-#endif
                     clipped_local = true;
                     return 0;
                 }
                 return f32_to_q14_17(v);
             };
-#if KIMI_AST_DOWN_WAVE
             // Half-local ping-pong. A preceding kb=2 barrier frees slot 0.
             // Every ti reads just after the barrier and finishes reading before
             // the next barrier, so its slot can safely be reused at ti+2.
             // The ti=0 barrier also retires the last reads of wt[1].
             auto scatter_sub = [&](uint32_t ti, const float a[4]) {
-#if KIMI_AST_DOWN_DZIP
                 if constexpr (ZIP) {
                     // One warp issues four adjacent 32-byte sectors per parity. In
                     // each sector a fixed token receives all eight MMA pairs (x,x+8).
@@ -3520,7 +2635,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
                     }
                     return;
                 }
-#endif
                 auto& stage = sm.slots[half][ti & 1u].parity;
                 const uint32_t q = lane & 3u;
 #pragma unroll
@@ -3540,7 +2654,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
                 if (rr < nr) {
                     int32_t* row = out_i32 + uint64_t(sm.toks[rr]) * KIMI_ROUTED_HIDDEN + (ob << 7u);
                     const int32_t* src = stage[j & 1u][j >> 1u];
-#if KIMI_AST_DOWN_ZIP
                     if constexpr (ZIP) {
                         const uint32_t slot = sm.toks[rr] * ob_cnt + ob_r;
                         auto* dst = packed + slot * 64u;
@@ -3551,7 +2664,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
                             ast_reduce_pair(dst + x, row + x * 2u, vals.x, vals.y);
                         }
                     } else
-#endif
                     {
 #pragma unroll
                         for (uint32_t v = 0u; v < 128u; v += 32u)
@@ -3559,58 +2671,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
                     }
                 }
             };
-#elif KIMI_PREFILL_DOWN_TRANSPOSED
-            // Rows (ti << 3) + 2 q + par of sub-tile ti (q = lane & 3): par 0 holds a[0] / a[2] at col0 / col1,
-            // par 1 holds a[1] / a[3]. Per parity, the 8 warps of the half write their Q14.17 values of 4 rows x
-            // 16 columns into the stage, then warp j adds stage row j / 2, columns (j & 1) * 64 .. + 63, as two
-            // 32-lane red.add rows. Same values, same clip predicate, same number of updates; integer adds make
-            // the order irrelevant.
-            int32_t (*const stage)[136] = sm.rowt[half];
-            const uint32_t q    = lane & 3u;
-            const uint32_t srow = j >> 1u;
-            const uint32_t scol = (j & 1u) << 6u;
-            auto scatter_sub = [&](uint32_t ti, const float a[4]) {
-#pragma unroll
-                for (uint32_t par = 0u; par < 2u; par++) {
-                    const uint32_t r = (ti << 3u) + r2 + par;
-                    int32_t v0 = 0, v1 = 0;
-                    if (r < nr) {
-                        const float s = sm.gates[r] * d_sv0_mul1;
-                        v0 = check_q14(a[par] * s, r);
-                        v1 = check_q14(a[2u + par] * s, r);
-                    }
-                    stage[q][col0] = v0;
-                    stage[q][col1] = v1;
-                    half_cta_sync(half);
-                    const uint32_t rr = (ti << 3u) + (srow << 1u) + par;
-                    if (rr < nr) {
-                        int32_t* row = out_i32 + uint64_t(sm.toks[rr]) * KIMI_ROUTED_HIDDEN + (ob << 7u) + scol;
-                        red_add_s32(row + lane, stage[srow][scol + lane]);
-                        red_add_s32(row + 32u + lane, stage[srow][scol + 32u + lane]);
-                    }
-                    half_cta_sync(half);
-                }
-            };
-#else
-            const uint32_t gcol0   = (ob << 7u) + col0;
-            const uint32_t gcol1   = (ob << 7u) + col1;
-            auto scatter_sub = [&](uint32_t ti, const float a[4]) {
-                const uint32_t r_even = (ti << 3u) + r2;
-                const uint32_t r_odd  = r_even + 1u;
-                if (r_even < nr) {
-                    const float s0 = sm.gates[r_even] * d_sv0_mul1;
-                    int32_t* row0  = out_i32 + uint64_t(sm.toks[r_even]) * KIMI_ROUTED_HIDDEN;
-                    red_add_s32(row0 + gcol0, check_q14(a[0] * s0, r_even));
-                    red_add_s32(row0 + gcol1, check_q14(a[2] * s0, r_even));
-                }
-                if (r_odd < nr) {
-                    const float s1 = sm.gates[r_odd] * d_sv0_mul1;
-                    int32_t* row1  = out_i32 + uint64_t(sm.toks[r_odd]) * KIMI_ROUTED_HIDDEN;
-                    red_add_s32(row1 + gcol0, check_q14(a[1] * s1, r_odd));
-                    red_add_s32(row1 + gcol1, check_q14(a[3] * s1, r_odd));
-                }
-            };
-#endif
 
 #pragma unroll
             for (uint32_t ti = 0u; ti < 8u; ti++) {
@@ -3623,13 +2683,9 @@ void moe_v7_down_bm80_2ob_512_kernel(
             }
 
             if (has_next_ob) {
-#if KIMI_AST_DOWN_WAVE
                 // Only transposed scatter can still be reading slot 0.
-#if KIMI_AST_DOWN_DZIP
                 if constexpr (!ZIP)
-#endif
                 half_cta_sync(half);
-#endif
                 if (l_in < 192u) reinterpret_cast<uint4*>(sm.code(0, half))[l_in] = rw;
                 half_cta_sync(half);
             }
@@ -3637,13 +2693,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
         __syncthreads();
     }
 
-#if KIMI_PREFILL_SUPERCHUNK
-    if (sliced) {
-        const uint32_t bits = __reduce_or_sync(0xffffffffu, clipped_slices);
-        if (lane == 0u && bits) atomicAnd(&meta->sign_out_ok, ~bits);
-        return;
-    }
-#endif
     if (__any_sync(0xFFFFFFFFu, clipped_local)) {
         if (lane == 0u) {
             atomicExch(&meta->sign_out_ok, 0u);
@@ -3651,259 +2700,6 @@ void moe_v7_down_bm80_2ob_512_kernel(
     }
 }
 
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-// With KIMI_PREFILL_DOWN_TRANSPOSED also on, this kernel replaces the dual-OB Down whose scatter that switch rewrites
-// (local aggregation takes precedence; both are byte-identical to the release). KIMI_PREFILL_DOWN_TWO_PASS split
-// passes and super-chunk calls (KIMI_PREFILL_SUPERCHUNK) keep the dual-OB kernel (moe_prefill_v7_run, run_super).
-// Stage 3E (KIMI_PREFILL_DOWN_LOCAL_AGG=1): Zero-Global-Atomic OB-Partitioned Local-Aggregated BM=80 Down.
-// Grid: (n_shards, ob_cnt) <= 48 CTAs (256 threads / 8 warps each). Every CTA owns a private [M, 128] int32
-// Q14.17 accumulator shard and a 512 B SMEM touched-token bitmap (zero DRAM zeroing; first touch is a pure
-// int4 store, subsequent touches are plain non-atomic int4 load-add-store). All ob_cnt CTAs of the same shard
-// step through bt = shard, shard + n_shards, ... in lockstep so down_pre_btab stays L2-resident across obs.
-// Duplicate tokens within an 8-row subtile (possible on synthetic skewed routes) are folded in SMEM before write.
-// Integer addition is associative/commutative -> bit-identical to red.global.add.s32.
-struct alignas(16) MoeDownLocalAggSmem {
-    uint32_t btab[4u * 5120u];  // 81,920 B (all 4 kb x 10 subtiles)
-    uint32_t wt[2][768];        //  6,144 B (double-buffered trellis codes for 1 ob)
-    int32_t  rowt[8][136];      //  4,352 B (8 rows of 1 subtile x 128 cols, stride 136 -> 0 bank conflicts)
-    float    gates[80u];        //    320 B
-    uint32_t toks[80u];         //    320 B
-    uint32_t touched[128u];     //    512 B (4,096-bit touched-token bitmap)
-};
-static_assert(sizeof(MoeDownLocalAggSmem) == 93568u, "MoeDownLocalAggSmem must be 93,568 B");
-static_assert(sizeof(MoeDownLocalAggSmem) <= 101376u, "MoeDownLocalAggSmem must fit <= 101,376 B SM121a opt-in SMEM");
-
-template <bool COMPACT>
-__global__ __launch_bounds__(256, 1)
-void moe_v7_down_bm80_local_agg_kernel(
-    const uint32_t* __restrict__ down_pre_btab,
-    uint32_t sub_stride_u32,
-    const uint8_t* __restrict__ moe_blobs,
-    MoeV7SignMeta* __restrict__ meta,
-    const uint32_t* __restrict__ sorted_tok,
-    const float* __restrict__ sorted_gate,
-    const MoeV7Tile* __restrict__ tiles80,
-    const uint32_t* __restrict__ d_counts,
-    uint32_t ob0,
-    uint32_t M,
-    int32_t* __restrict__ down_agg,
-    uint32_t* __restrict__ down_agg_mask)
-{
-    __shared__ uint32_t s_sign_ok;
-    if (threadIdx.x == 0u) s_sign_ok = atomicAdd(&meta->sign_out_ok, 0u);
-    __syncthreads();
-    if (s_sign_ok == 0u) return;
-
-    extern __shared__ __align__(128) unsigned char smem_raw[];
-    MoeDownLocalAggSmem& sm = *reinterpret_cast<MoeDownLocalAggSmem*>(smem_raw);
-
-    const uint32_t tid      = threadIdx.x;
-    const uint32_t j        = tid >> 5u;    // 0..7
-    const uint32_t lane     = tid & 31u;
-    const uint32_t col0     = (j << 4u) + (lane >> 2u);
-    const uint32_t col1     = col0 + 8u;
-    const uint32_t r2       = (lane & 3u) << 1u;
-    const uint64_t pol      = kimi::l2_evict_first_policy();
-    const kimi::WordMap wm  = kimi::map_word_pair<3u>(lane);
-    const uint32_t tot_tiles = d_counts[1];
-
-    const uint32_t shard    = blockIdx.x;
-    const uint32_t n_shards = gridDim.x;
-    const uint32_t ob_r     = blockIdx.y;
-    const uint32_t ob       = ob0 + ob_r;
-    const uint32_t cta_id   = ob_r * n_shards + shard;
-    int32_t* const shard_base = down_agg + uint64_t(cta_id) * M * 128u;
-    uint32_t* const mask_dst  = down_agg_mask + uint64_t(cta_id) * 128u;
-
-    if (tid < 128u) sm.touched[tid] = 0u;
-    __syncthreads();
-
-    bool clipped_local = false;
-    auto check_q14 = [&](float v) -> int32_t {
-        if (!isfinite(v) || fabsf(v) > Q14_17_MAX_PER_EXPERT) {
-            clipped_local = true;
-            return 0;
-        }
-        return f32_to_q14_17(v);
-    };
-
-    for (uint32_t bt = shard; bt < tot_tiles; bt += n_shards) {
-        const MoeV7Tile td = tiles80[bt];
-        const uint32_t nr  = td.nr;
-        const uint32_t ati = (nr + 7u) >> 3u;  // BM=80 -> ati in [1..10]
-        const uint32_t nv4 = ati * 128u;
-        if (tid < nr) {
-            sm.gates[tid] = sorted_gate[td.start_off + tid];
-            sm.toks[tid]  = sorted_tok[td.start_off + tid];
-        }
-
-        const uint8_t*  blob  = moe_blobs + uint64_t(td.expert_id) * kimi::MoeBlobLayout<COMPACT>::STRIDE;
-        const __half*   dsv_p = kimi::moe_full_scale_ptr<COMPACT>(
-            reinterpret_cast<const __half*>(blob + OFF_SCALES_F16), SC_DOWN_SV);
-        const uint32_t* xbase = down_pre_btab + uint64_t(td.sub_off) * 512u;
-        const uint8_t*  wbase = blob + OFF_DOWN_CODES + uint64_t(ob) * 4u * 3072u;
-
-        for (uint32_t kb = 0u; kb < 4u; kb++) {
-            const uint32_t* src = xbase + uint64_t(kb) * sub_stride_u32;
-            uint32_t* dst = sm.btab + kb * 5120u;
-            for (uint32_t i = tid; i < nv4; i += 256u) {
-                kimi::cp_async16(dst + (i << 2u), src + (i << 2u));
-            }
-        }
-        kimi::cp_async_commit();
-
-        uint4 rw0{};
-        if (tid < 192u) rw0 = kimi::ld_evict_v4(wbase + uint64_t(tid) * 16u, pol);
-        kimi::cp_async_wait<0>();
-        if (tid < 192u) reinterpret_cast<uint4*>(sm.wt[0])[tid] = rw0;
-        __syncthreads();
-
-        float acc_lo[8][4], acc_hi[2][4];
-#pragma unroll
-        for (uint32_t ti = 0u; ti < 8u; ti++) {
-            acc_lo[ti][0] = acc_lo[ti][1] = acc_lo[ti][2] = acc_lo[ti][3] = 0.0f;
-        }
-#pragma unroll
-        for (uint32_t ti = 0u; ti < 2u; ti++) {
-            acc_hi[ti][0] = acc_hi[ti][1] = acc_hi[ti][2] = acc_hi[ti][3] = 0.0f;
-        }
-
-        uint4 rw{};
-        for (uint32_t kb = 0u; kb < 4u; kb++) {
-            const uint32_t cur = kb & 1u, nxt = cur ^ 1u;
-            if (kb + 1u < 4u && tid < 192u) {
-                rw = kimi::ld_evict_v4(wbase + uint64_t(kb + 1u) * 3072u + uint64_t(tid) * 16u, pol);
-            }
-            pf_mma_k1p5_le10_dispatch(ati, sm.wt[cur], sm.btab + kb * 5120u, j, lane, wm, acc_lo, acc_hi);
-            if (kb + 1u < 4u) {
-                if (tid < 192u) reinterpret_cast<uint4*>(sm.wt[nxt])[tid] = rw;
-                __syncthreads();
-            }
-        }
-
-        const float d_sv0_mul1 = __half2float(pf_load_down_sv_b0<COMPACT>(blob, dsv_p, ob)) * kimi::MUL1_SCALE;
-
-        auto agg_sub = [&](uint32_t ti, const float a[4]) {
-            const uint32_t base_r = ti << 3u;
-            const uint32_t r_even = base_r + r2;
-            const uint32_t r_odd  = r_even + 1u;
-            if (r_even < nr) {
-                const float s0 = sm.gates[r_even] * d_sv0_mul1;
-                sm.rowt[r2][col0] = check_q14(a[0] * s0);
-                sm.rowt[r2][col1] = check_q14(a[2] * s0);
-            }
-            if (r_odd < nr) {
-                const float s1 = sm.gates[r_odd] * d_sv0_mul1;
-                sm.rowt[r2 + 1u][col0] = check_q14(a[1] * s1);
-                sm.rowt[r2 + 1u][col1] = check_q14(a[3] * s1);
-            }
-            __syncthreads();
-
-            const uint32_t my_rr = base_r + j;
-            if (my_rr < nr) {
-                const uint32_t tok = sm.toks[my_rr];
-                bool is_dup_later = false;
-                uint32_t match_mask = 0u;
-#pragma unroll
-                for (uint32_t p = 0u; p < 8u; p++) {
-                    if (base_r + p < nr && sm.toks[base_r + p] == tok) {
-                        if (p < j) is_dup_later = true;
-                        else if (p > j) match_mask |= (1u << p);
-                    }
-                }
-                if (!is_dup_later) {
-                    int4 v = *reinterpret_cast<const int4*>(&sm.rowt[j][lane << 2u]);
-                    if (match_mask != 0u) {
-#pragma unroll
-                        for (uint32_t p = 0u; p < 8u; p++) {
-                            if ((match_mask >> p) & 1u) {
-                                const int4 u = *reinterpret_cast<const int4*>(&sm.rowt[p][lane << 2u]);
-                                v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w;
-                            }
-                        }
-                    }
-                    const uint32_t word_idx = tok >> 5u;
-                    const uint32_t bit_mask = 1u << (tok & 31u);
-                    uint32_t old_word = 0u;
-                    if (lane == 0u) old_word = atomicOr(&sm.touched[word_idx], bit_mask);
-                    const bool first = ((__shfl_sync(0xFFFFFFFFu, old_word, 0) & bit_mask) == 0u);
-                    int4* dst4 = reinterpret_cast<int4*>(shard_base + uint64_t(tok) * 128u) + lane;
-                    if (first) {
-                        *dst4 = v;
-                    } else {
-                        const int4 prev = *dst4;
-                        *dst4 = make_int4(prev.x + v.x, prev.y + v.y, prev.z + v.z, prev.w + v.w);
-                    }
-                }
-            }
-            __syncthreads();
-        };
-
-#pragma unroll
-        for (uint32_t ti = 0u; ti < 8u; ti++) {
-            if (ti >= ati) break;
-            agg_sub(ti, acc_lo[ti]);
-        }
-        if (ati > 8u) {
-            agg_sub(8u, acc_hi[0]);
-            if (ati > 9u) agg_sub(9u, acc_hi[1]);
-        }
-    }
-
-    if (tid < 128u) mask_dst[tid] = sm.touched[tid];
-    if (__any_sync(0xFFFFFFFFu, clipped_local)) {
-        if (lane == 0u) atomicExch(&meta->sign_out_ok, 0u);
-    }
-}
-
-// Coalesced shard reduction (+ fused Post-WHT finalize when fused_pack == 0) over touched shards only.
-// When meta->sign_out_ok == 0 (clip/NaN fallback), writes zeros so BM=128 fallback starts from a clean slice.
-__global__ __launch_bounds__(256, 4)
-void moe_v7_reduce_shards_kernel(
-    const int32_t* __restrict__ down_agg,
-    const uint32_t* __restrict__ down_agg_mask,
-    const MoeV7SignMeta* __restrict__ meta,
-    float* __restrict__ out_f32,
-    uint32_t M,
-    uint32_t ob0,
-    uint32_t ob_cnt,
-    uint32_t n_shards,
-    uint32_t fused_pack)
-{
-    const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
-    if (wid >= M * ob_cnt) return;
-    const uint32_t tok  = wid / ob_cnt;
-    const uint32_t ob_r = wid - tok * ob_cnt;
-    const uint32_t ob   = ob0 + ob_r;
-    const uint32_t lane = threadIdx.x & 31u;
-
-    float* dst_ptr = out_f32 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + (ob << 7u) + (lane << 2u);
-    if (meta->sign_out_ok == 0u) {
-        st_cs_f4(dst_ptr, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
-        return;
-    }
-
-    const uint32_t word_idx = tok >> 5u;
-    const uint32_t bit_mask = 1u << (tok & 31u);
-    int4 acc = make_int4(0, 0, 0, 0);
-    for (uint32_t s = 0u; s < n_shards; s++) {
-        const uint32_t cta_id = ob_r * n_shards + s;
-        if ((down_agg_mask[uint64_t(cta_id) * 128u + word_idx] & bit_mask) != 0u) {
-            const int4 v = reinterpret_cast<const int4*>(
-                down_agg + (uint64_t(cta_id) * M + tok) * 128u)[lane];
-            acc.x += v.x;
-            acc.y += v.y;
-            acc.z += v.z;
-            acc.w += v.w;
-        }
-    }
-    if (fused_pack != 0u) {
-        *reinterpret_cast<int4*>(dst_ptr) = acc;
-    } else {
-        st_cs_f4(dst_ptr, kimi::finalize_down_q14(acc, meta->sign_out_mask, ob));
-    }
-}
-#endif  // KIMI_PREFILL_DOWN_LOCAL_AGG
 
 // Stage 4C (MODE=3 Finalize): Vectorized in-place int4 (Q14.17) -> float4 convert on L2-hot out_f32 slice
 __global__ __launch_bounds__(256, 4)
@@ -3913,14 +2709,8 @@ void moe_v7_i32_to_f32_inplace_kernel(
     uint32_t ob0,
     uint32_t ob_cnt,
     const uint32_t* __restrict__ run_only_if_zero = nullptr
-#if KIMI_PREFILL_SUPERCHUNK
-    , bool sliced = false
-#endif
     )
 {
-#if KIMI_PREFILL_SUPERCHUNK
-    if (!sliced)
-#endif
     if (run_only_if_zero != nullptr && *run_only_if_zero != 0u) return;
 
     const uint32_t cols4  = ob_cnt << 5u;
@@ -3929,9 +2719,6 @@ void moe_v7_i32_to_f32_inplace_kernel(
     if (idx >= tot_v4) return;
 
     const uint32_t tok = idx / cols4;
-#if KIMI_PREFILL_SUPERCHUNK
-    if (sliced && (*run_only_if_zero & (1u << (tok / MOE_V7_MAX_M)))) return;
-#endif
     const uint32_t c4  = idx - tok * cols4;
     float* ptr = out_f32 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + (ob0 << 7u) + (c4 << 2u);
     const int4 q = *reinterpret_cast<const int4*>(ptr);
@@ -3954,12 +2741,7 @@ void moe_v7_i32_to_f32_wht_kernel(
     uint32_t ob0,
     uint32_t ob_cnt,
     uint32_t wipe_only
-#if KIMI_PREFILL_SUPERCHUNK
-    , bool sliced = false
-#endif
-#if KIMI_AST_DOWN_ZIP
     , const uint32_t* __restrict__ packed = nullptr
-#endif
     )
 {
     const uint32_t wid = (blockIdx.x * 256u + threadIdx.x) >> 5u;
@@ -3970,19 +2752,12 @@ void moe_v7_i32_to_f32_wht_kernel(
     const uint32_t lane = threadIdx.x & 31u;
 
     float* ptr = out_f32 + uint64_t(tok) * KIMI_ROUTED_HIDDEN + (ob << 7u) + (lane << 2u);
-#if KIMI_PREFILL_SUPERCHUNK
-    const uint32_t bit = sliced ? 1u << (tok / MOE_V7_MAX_M) : 1u;
-    if (!(meta->sign_out_ok & bit)) {
-#else
     if (meta->sign_out_ok == 0u) {
-#endif
         // Fail-closed wipe: clear any partial dirty writes from down_bm80_2ob_512 before baseline fallback runs.
         st_cs_f4(ptr, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
         return;
     }
-#if KIMI_AST_DOWN_ZIP
     if (packed) {
-#if KIMI_AST_DOWN_DZIP
         // The two lanes separated by 2 read one common vector, then restore
         // their low or high four columns directly into the original Q14 row.
         const uint32_t vec = (lane >> 2u) * 2u + (lane & 1u);
@@ -3997,17 +2772,10 @@ void moe_v7_i32_to_f32_wht_kernel(
         q.y += part(sums.y);
         q.z += part(sums.z);
         q.w += part(sums.w);
-#else
-        const uint2 sums = reinterpret_cast<const uint2*>(packed + wid * 64u)[lane];
-        int4 q = *reinterpret_cast<const int4*>(ptr);
-        ast_unpair(sums.x, q.x, q.y);
-        ast_unpair(sums.y, q.z, q.w);
-#endif
         if (wipe_only) *reinterpret_cast<int4*>(ptr) = q;
         else st_cs_f4(ptr, kimi::finalize_down_q14(q, meta->sign_out_mask, ob));
         return;
     }
-#endif
     if (wipe_only != 0u) return;
 
     const int4 q = *reinterpret_cast<const int4*>(ptr);
@@ -4044,10 +2812,10 @@ static uint32_t select_moe_fc1_bm(uint32_t M) {
     return M < 512u ? MOE_V7_FC1_BM : 40u;
 }
 
-static uint32_t select_moe_down_ob_step(uint32_t M, bool use_postwht_4pass, bool pack_postwht) {
+static uint32_t select_moe_down_ob_step(uint32_t M, bool use_postwht_4pass) {
     static constexpr uint32_t kDivs[6] = {28u, 14u, 7u, 4u, 2u, 1u};
     if (use_postwht_4pass) {
-        return postwht_down_ob_step(M, KIMI_PREFILL_DOWN_TWO_PASS && (pack_postwht || KIMI_PREFILL_DOWN_TWO_PASS_LOCAL));
+        return postwht_down_ob_step(M, false);
     }
     for (uint32_t d : kDivs) {
         if (uint64_t(M) * uint64_t(d) * 128ull * sizeof(float) <= L2_ACC_F32_BUDGET) {
@@ -4090,91 +2858,6 @@ static bool build_down_pass_schedule(uint32_t ob_step, bool allow_8, uint32_t pl
     return true;
 }
 
-#if KIMI_PREFILL_GROUP_PARALLEL
-// Inputs and outputs of the grouping stage, as moe_prefill_v7_run passes them to moe_v7_group_hybrid_kernel.
-struct GroupStageArgs {
-    const uint32_t* topk_ids;
-    const float*    topk_gates;
-    uint32_t*       sorted_tok;
-    float*          sorted_gate;
-    uint32_t*       pair_loc;    // nullable
-    MoeV7Tile*      tiles32;
-    MoeV7Tile*      tiles_down;
-    MoeV7SbDesc*    sbs;         // nullable
-    uint32_t*       counts;
-    uint32_t        sb_cap_rows;
-    uint32_t        fc1_bm;
-    uint32_t        down_bm;
-    uint32_t        fc1_l2_share;
-    uint32_t*       work_ctrs;
-    uint32_t        work_ctrs_to_clear;
-    uint32_t        M;
-};
-
-MoeV7GroupForm g_group_form = MOE_V7_GROUP_PARALLEL;
-
-void launch_group_serial(const GroupStageArgs& g, cudaStream_t stream) {
-    moe_v7_group_hybrid_kernel<<<1, 256, 0, stream>>>(
-        g.topk_ids, g.topk_gates, g.sorted_tok, g.sorted_gate, g.pair_loc,
-        g.tiles32, g.tiles_down, g.sbs, g.counts,
-        g.sb_cap_rows, g.fc1_bm, g.down_bm, g.fc1_l2_share, g.work_ctrs, g.work_ctrs_to_clear, g.M);
-}
-
-void launch_group_parallel(const GroupStageArgs& g, uint32_t* part, cudaStream_t stream) {
-    const uint32_t total  = g.M * KIMI_TOP_K;
-    const uint32_t n_ctas = (total + GROUP_CTA_PAIRS - 1u) / GROUP_CTA_PAIRS;
-    moe_v7_group_count_kernel<<<n_ctas, GROUP_THREADS, 0, stream>>>(
-        g.topk_ids, part, g.work_ctrs, g.work_ctrs_to_clear, total);
-    moe_v7_group_scan_kernel<<<1, KIMI_EXPERTS, 0, stream>>>(
-        part, n_ctas, g.tiles32, g.tiles_down, g.sbs, g.counts, g.sb_cap_rows, g.fc1_bm, g.down_bm, g.fc1_l2_share);
-    moe_v7_group_scatter_kernel<<<n_ctas, GROUP_THREADS, 0, stream>>>(
-        g.topk_ids, g.topk_gates, part, g.sorted_tok, g.sorted_gate, g.pair_loc, total);
-}
-
-// The grouping stage of one launch. The check build runs the single-CTA form into the reference buffers first, then
-// the multi-CTA form into the live buffers (which the rest of the launch reads), then compares them.
-void launch_group_stage(const GroupStageArgs& g, MoeV7Scratch& sc, cudaStream_t stream) {
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-    GroupStageArgs r = g;
-    r.sorted_tok  = sc.ref_sorted_tok;
-    r.sorted_gate = sc.ref_sorted_gate;
-    r.pair_loc    = g.pair_loc ? sc.ref_pair_loc : nullptr;
-    r.tiles32     = sc.ref_tiles_fc1;
-    r.tiles_down  = sc.ref_tiles_dn;
-    r.sbs         = g.sbs ? sc.ref_sbs : nullptr;
-    r.counts      = sc.ref_num_tiles;
-    launch_group_serial(r, stream);
-    launch_group_parallel(g, sc.group_part, stream);
-    GroupCheckArgs c{};
-    const uint32_t* ra[GROUP_FIELD_N] = {
-        r.counts, reinterpret_cast<const uint32_t*>(r.tiles32), reinterpret_cast<const uint32_t*>(r.tiles_down),
-        reinterpret_cast<const uint32_t*>(r.sbs), r.sorted_tok, reinterpret_cast<const uint32_t*>(r.sorted_gate),
-        r.pair_loc};
-    const uint32_t* gb[GROUP_FIELD_N] = {
-        g.counts, reinterpret_cast<const uint32_t*>(g.tiles32), reinterpret_cast<const uint32_t*>(g.tiles_down),
-        reinterpret_cast<const uint32_t*>(g.sbs), g.sorted_tok, reinterpret_cast<const uint32_t*>(g.sorted_gate),
-        g.pair_loc};
-    for (uint32_t f = 0u; f < GROUP_FIELD_N; f++) { c.a[f] = ra[f]; c.b[f] = gb[f]; }
-    c.ref_tiles_dn   = r.tiles_down;
-    c.topk_ids       = g.topk_ids;
-    c.topk_gate_bits = reinterpret_cast<const uint32_t*>(g.topk_gates);
-    c.mark           = sc.ref_mark;
-    c.launch         = sc.ref_mark + MOE_V7_MAX_PAIRS;
-    c.total_pairs    = g.M * KIMI_TOP_K;
-    c.M              = g.M;
-    cudaMemsetAsync(sc.ref_mark, 0, GROUP_MARK_WORDS * sizeof(uint32_t), stream);
-    cudaMemsetAsync(c.launch + 1, 0xFF, sizeof(uint32_t), stream);
-    moe_v7_group_check_kernel<<<GROUP_CHECK_CTAS, GROUP_CHECK_THREADS, 0, stream>>>(c);
-    moe_v7_group_check_fold_kernel<<<1, 1, 0, stream>>>(c.launch, g.M);
-#else
-    if (g_group_form == MOE_V7_GROUP_SERIAL) {
-        launch_group_serial(g, stream);
-    } else {
-        launch_group_parallel(g, sc.group_part, stream);
-    }
-#endif
-}
-#endif  // KIMI_PREFILL_GROUP_PARALLEL
 
 }  // namespace
 
@@ -4205,7 +2888,7 @@ bool launch_moe_v7_verify_signs(
 uint32_t moe_prefill_v7_query_down_ob_step(uint32_t M, int* out_scatter_mode, int postwht_override) {
     if (out_scatter_mode) *out_scatter_mode = 3;
     if (M == 0u || M > MOE_V7_MAX_M) return 0u;
-    return select_moe_down_ob_step(M, postwht_override != 0, true);
+    return select_moe_down_ob_step(M, postwht_override != 0);
 }
 
 // Copies a launch's (sign_in_ok, sign_out_ok) into `trace` (nullable) on the stream: once after the flags are set up
@@ -4218,56 +2901,9 @@ static bool trace_sign_flags(uint32_t* trace, const MoeV7SignMeta* sign_meta, cu
                            stream) == cudaSuccess;
 }
 
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-// Compare before a fused pack is allowed to discard its accumulator lines.
-__global__ void compare_down_slice(const float* actual, const float* reference, const MoeV7SignMeta* meta,
-                                   bool packed, uint32_t rows, uint32_t ob0, unsigned long long* mismatches) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    constexpr uint32_t vecs = 14u * 32u;
-    if (i >= rows * vecs) return;
-    if (i == 0u && meta->sign_out_ok != meta[1].sign_out_ok) atomicAdd(mismatches + 1u, 1ull);
-    uint32_t v = (i / vecs) * (KIMI_ROUTED_HIDDEN / 4u) + ob0 * 32u + i % vecs;
-    float4 f;
-    if (packed) {
-        f = kimi::finalize_down_q14(reinterpret_cast<const int4*>(actual)[v],
-                                    meta->sign_out_ok ? meta->sign_out_mask : nullptr, ob0 + (i % vecs) / 32u);
-    } else {
-        f = reinterpret_cast<const float4*>(actual)[v];
-    }
-    uint4 r = reinterpret_cast<const uint4*>(reference)[v];
-    unsigned bad = (__float_as_uint(f.x) != r.x) + (__float_as_uint(f.y) != r.y) +
-                   (__float_as_uint(f.z) != r.z) + (__float_as_uint(f.w) != r.w);
-    bad = __reduce_add_sync(0xffffffffu, bad);
-    if ((threadIdx.x & 31u) == 0u && bad) atomicAdd(mismatches, (unsigned long long)bad);
-}
-
-template <bool COMPACT>
-static bool reference_down(const uint8_t* blobs, uint32_t rows, MoeV7Scratch& sc, MoeV7SignMeta* meta,
-                           const MoeV7Tile* tiles, cudaStream_t stream) {
-    // Two metadata records fit in the reserved tail subtile. Counters 0..33 belong to FC1 and the split Down.
-    static_assert(2u * sizeof(*meta) <= 512u * sizeof(uint32_t));
-    auto* ref_meta = meta + 1;
-    auto* ctr = sc.d_work_ctrs + 34u;
-    float* ref = sc.down_reference;
-    if (cudaMemcpyAsync(ref_meta, meta, sizeof(*meta), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-        cudaMemsetAsync(ctr, 0, 2u * sizeof(*ctr), stream) != cudaSuccess) return false;
-    const uint32_t cvt = (rows * 28u * 32u + 255u) / 256u;
-    const uint32_t wht = (rows * 28u + 7u) / 8u;
-    moe_v7_zero_slice_kernel<<<cvt, 256, 0, stream>>>(ref, rows, 0u, 28u);
-    moe_v7_down_bm80_2ob_512_kernel<COMPACT><<<48, 512, sizeof(MoeDownPostWht512Smem), stream>>>(
-        sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, blobs, ref_meta, sc.sorted_tok, sc.sorted_gate, tiles,
-        sc.d_num_tiles, 0u, 28u, ref, ctr);
-    moe_v7_i32_to_f32_wht_kernel<<<wht, 256, 0, stream>>>(ref, ref_meta, rows, 0u, 28u, 0u);
-    moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true, COMPACT><<<48, 256, sizeof(MoeDownSmemBtab4), stream>>>(
-        sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, blobs, sc.sorted_tok, sc.sorted_gate, tiles, sc.d_num_tiles,
-        0u, 28u, ref, ctr + 1u, &ref_meta->sign_out_ok);
-    moe_v7_i32_to_f32_inplace_kernel<<<cvt, 256, 0, stream>>>(ref, rows, 0u, 28u, &ref_meta->sign_out_ok);
-    return cudaPeekAtLastError() == cudaSuccess;
-}
-#endif
 
 // Pre-WHT routed FC1 of moe_prefill_v7_run: the 128-point WHT of the inputs, the FC1 (FP8 with --turbo
-// KIMI_TURBO_PREFILL_FP8, alpha-on-weights with KIMI_PREFILL_ALPHA_ON_WEIGHTS and its scale accumulator, else exact)
+// KIMI_TURBO_PREFILL_FP8, else exact)
 // and the shx fallback that exits at once when the input signs verified.
 template <bool COMPACT>
 static bool launch_prewht_fc1(const __nv_bfloat16* x_latent, MoeV7SignMeta* sign_meta, const uint8_t* moe_blobs,
@@ -4276,11 +2912,6 @@ static bool launch_prewht_fc1(const __nv_bfloat16* x_latent, MoeV7SignMeta* sign
     constexpr size_t smem_pre = sizeof(MoeFc1PreWhtBm80Smem);
     constexpr size_t smem_fb  = sizeof(MoeFc1Bm80Smem);
     const void* pre_kernel = reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT>);
-#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
-    if (sc.scale_block_accum) {
-        pre_kernel = reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT, true>);
-    }
-#endif
     if (!ensure_moe_smem_optin(pre_kernel, smem_pre) ||
         !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT>), smem_fb)) {
         return false;
@@ -4310,13 +2941,6 @@ static bool launch_prewht_fc1(const __nv_bfloat16* x_latent, MoeV7SignMeta* sign
             sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
 #endif
     } else
-#if KIMI_PREFILL_ALPHA_ON_WEIGHTS
-    if (sc.scale_block_accum) {
-        moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT, true><<<fc1_blocks, 512, smem_pre, stream>>>(
-            x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
-            sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
-    } else
-#endif
     {
         moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT><<<fc1_blocks, 512, smem_pre, stream>>>(
             x_wht_f16, sign_meta, moe_blobs, sc.sorted_tok, sc.tiles_fc1, sc.d_num_tiles,
@@ -4355,7 +2979,8 @@ static bool can_prewht_fc1(const void* x_latent, size_t x_bytes, float* out_accu
 
 static uint32_t resolve_moe_down_step(uint32_t M, bool postwht, bool fused_pack, const MoeDownPassCallbacks* cb) {
     if (cb && cb->ob_step_override) return cb->ob_step_override;
-    return select_moe_down_ob_step(M, postwht, fused_pack);
+    (void)fused_pack;
+    return select_moe_down_ob_step(M, postwht);
 }
 
 template <bool COMPACT>
@@ -4392,12 +3017,6 @@ static bool moe_prefill_v7_run(
     const bool fused_pack = use_postwht_4pass && pass_cb && pass_cb->pack_postwht;
     const uint32_t fused_ob_step = resolve_moe_down_step(M, use_postwht_4pass, fused_pack, pass_cb);
 
-#if KIMI_PREFILL_DOWN_TWO_PASS
-    const bool preserve_whole_pass = use_postwht_4pass && moe_down_two_pass_rows(M) &&
-                                     !(pass_cb && pass_cb->legacy_per_pass_clipping);
-    if (preserve_whole_pass && fused_ob_step != 14u && fused_ob_step != 28u) return false;
-    const bool split = preserve_whole_pass && fused_ob_step == 14u;
-#endif
     MoeDownPassSchedule pass_sched{};
     const uint32_t down_plan = pass_cb ? pass_cb->down_plan : uint32_t(MOE_DOWN_PLAN_AUTO);
     if (!build_down_pass_schedule(fused_ob_step, use_postwht_4pass, down_plan, pass_sched)) {
@@ -4426,18 +3045,10 @@ static bool moe_prefill_v7_run(
     uint32_t*    pair_loc_p = use_postwht_4pass ? nullptr : sc.pair_loc;
     MoeV7SbDesc* sbs_p      = use_postwht_4pass ? nullptr : sc.sbs;
 
-#if KIMI_PREFILL_GROUP_PARALLEL
-    if (!sc.group_part) return false;
-    launch_group_stage({topk_ids, topk_gates, sc.sorted_tok, sc.sorted_gate, pair_loc_p,
-                        sc.tiles_fc1, tiles_down, sbs_p, sc.d_num_tiles,
-                        sb_cap_512, fc1_bm, down_bm, fc1_l2_share, sc.d_work_ctrs, work_ctrs_needed, M},
-                       sc, stream);
-#else
     moe_v7_group_hybrid_kernel<<<1, 256, 0, stream>>>(
         topk_ids, topk_gates, sc.sorted_tok, sc.sorted_gate, pair_loc_p,
         sc.tiles_fc1, tiles_down, sbs_p, sc.d_num_tiles,
         sb_cap_512, fc1_bm, down_bm, fc1_l2_share, sc.d_work_ctrs, work_ctrs_needed, M);
-#endif
     if (use_prewht_fc1 || use_postwht_4pass) {
         if (cached_sign_meta != nullptr) {
             if (cudaMemcpyAsync(sign_meta, cached_sign_meta, sizeof(MoeV7SignMeta),
@@ -4469,32 +3080,13 @@ static bool moe_prefill_v7_run(
             sc.d_work_ctrs, sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32);
     }
 
-#if KIMI_PREFILL_DOWN_TWO_PASS
-    // The upper half can receive early contributions from tiles without a finite no-clip bound.
-    // Zero both halves before the first pass. The second pass adds only the deferred tiles.
-    // One word per BM80 tile after the launch counters (at most 896 + floor(1170 * 16 / 80)).
-    static_assert(MOE_V7_DEFERRED_TILE_OFFSET + KIMI_EXPERTS + kDownSinglePassRows * KIMI_TOP_K / 80u <= MAX_WORK_CTRS);
-    uint32_t* deferred = sc.d_work_ctrs + MOE_V7_DEFERRED_TILE_OFFSET;
-    if (split && !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_2ob_512_kernel<COMPACT, true>),
-                                        sizeof(MoeDownPostWht512Smem))) return false;
-#endif
     const uint32_t dn_blocks_1cta = (M < 64u) ? 24u : 48u;
 
     if (use_postwht_4pass) {
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-        if (!sc.down_agg || !sc.down_agg_mask) return false;
-        if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_local_agg_kernel<COMPACT>),
-                                   sizeof(MoeDownLocalAggSmem))) {
-            return false;
-        }
-#endif
-#if !KIMI_PREFILL_DOWN_LOCAL_AGG || (KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK)
-        // The KIMI_PREFILL_DOWN_TWO_PASS_CHECK reference runs this kernel under KIMI_PREFILL_DOWN_LOCAL_AGG too.
         if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_2ob_512_kernel<COMPACT>),
                                    sizeof(MoeDownPostWht512Smem))) {
             return false;
         }
-#endif
     }
     constexpr size_t smem_b = sizeof(MoeDownSmemBtab4);
     if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3, true, true, COMPACT>), smem_b)) return false;
@@ -4511,71 +3103,24 @@ static bool moe_prefill_v7_run(
         pass_cb->on_fc1_done(pass_cb->user, stream);
     }
 
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-    if (split && !reference_down<COMPACT>(moe_blobs, M, sc, sign_meta, tiles_down, stream)) return false;
-#endif
     const uint32_t* const fb_guard = use_postwht_4pass ? &sign_meta->sign_out_ok : nullptr;
 
     for (uint32_t pass = 0u; pass < pass_sched.n_passes; pass++) {
         const uint32_t ob0    = pass_sched.ob0[pass];
         const uint32_t ob_cnt = pass_sched.ob_cnt[pass];
-#if KIMI_AST_ZPACK
         const auto zip_slot = fused_pack ? pass_cb->ast_zip_slot : nullptr;
         if (zip_slot) *zip_slot = nullptr;
-#endif
         uint32_t* wctr        = sc.d_work_ctrs + 1u + pass;
         uint32_t* wctr_fb     = use_postwht_4pass ? (sc.d_work_ctrs + 32u + pass) : wctr;
         const uint32_t cvt_blocks = (M * (ob_cnt << 5u) + 255u) / 256u;
 
         if (!whole_memset) {
-#if KIMI_PREFILL_DOWN_TWO_PASS
-            // A split pass pair zeroes all 28 blocks before its first pass (the deferred tiles add into the upper
-            // half in the second); KIMI_PREFILL_DOWN_LOCAL_AGG writes every other post-WHT slice whole.
-            uint32_t zero_cnt = split ? (pass == 0u ? 28u : 0u) : ob_cnt;
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-            if (use_postwht_4pass && !split) zero_cnt = 0u;
-#endif
-            if (zero_cnt != 0u) {
-                const uint32_t blocks = (M * (zero_cnt << 5u) + 255u) / 256u;
-                moe_v7_zero_slice_kernel<<<blocks, 256, 0, stream>>>(out_accum, M, ob0, zero_cnt);
-            }
-#else
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-            if (!use_postwht_4pass)
-#endif
             moe_v7_zero_slice_kernel<<<cvt_blocks, 256, 0, stream>>>(out_accum, M, ob0, ob_cnt);
-#endif
         }
         if (use_postwht_4pass) {
-            // KIMI_PREFILL_DOWN_TWO_PASS split passes (512..1170 rows) always run the dual-OB kernel with its deferred
-            // upper half, also under KIMI_PREFILL_DOWN_LOCAL_AGG; every other post-WHT pass uses the selected Down.
             constexpr size_t smem_pw = sizeof(MoeDownPostWht512Smem);
             const uint32_t wht_blocks = (M * ob_cnt + 7u) >> 3u;
-#if KIMI_PREFILL_DOWN_TWO_PASS
-            if (split) {
-                moe_v7_down_bm80_2ob_512_kernel<COMPACT, true><<<dn_blocks_1cta, 512, smem_pw, stream>>>(
-                    sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sign_meta, sc.sorted_tok, sc.sorted_gate,
-                    tiles_down, sc.d_num_tiles, ob0, ob_cnt, out_accum, wctr, deferred);
-                moe_v7_i32_to_f32_wht_kernel<<<wht_blocks, 256, 0, stream>>>(
-                    out_accum, sign_meta, M, ob0, ob_cnt, fused_pack ? 1u : 0u);
-            } else
-#endif
             {
-#if KIMI_PREFILL_DOWN_LOCAL_AGG
-                (void)smem_pw;
-                (void)wctr;
-                const uint32_t n_shards = (dn_blocks_1cta >= ob_cnt) ? (dn_blocks_1cta / ob_cnt) : 1u;
-                constexpr size_t smem_agg = sizeof(MoeDownLocalAggSmem);
-                dim3 g_agg(n_shards, ob_cnt);
-                moe_v7_down_bm80_local_agg_kernel<COMPACT><<<g_agg, 256, smem_agg, stream>>>(
-                    sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sign_meta,
-                    sc.sorted_tok, sc.sorted_gate, tiles_down, sc.d_num_tiles,
-                    ob0, M, sc.down_agg, sc.down_agg_mask);
-                moe_v7_reduce_shards_kernel<<<wht_blocks, 256, 0, stream>>>(
-                    sc.down_agg, sc.down_agg_mask, sign_meta, out_accum,
-                    M, ob0, ob_cnt, n_shards, fused_pack ? 1u : 0u);
-#else
-#if KIMI_AST_DOWN_ZIP
                 // The normal post-WHT Down does not use external tile_out here.
                 // Never borrow a tiny, unaligned, internal or aliased scratch.
                 const size_t words = size_t(M) * ob_cnt * 64u;
@@ -4592,30 +3137,16 @@ static bool moe_prefill_v7_run(
                     if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(
                             moe_v7_down_bm80_2ob_512_kernel<COMPACT, false, true>), smem_pw)) return false;
                     if (cudaMemsetAsync(sums, 0, bytes, stream) != cudaSuccess) return false;
-#if KIMI_AST_ZPACK
                     if (zip_slot) *zip_slot = sums;
-#endif
                     moe_v7_down_bm80_2ob_512_kernel<COMPACT, false, true><<<dn_blocks_1cta, 512, smem_pw, stream>>>(
                         sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sign_meta,
                         sc.sorted_tok, sc.sorted_gate, tiles_down, sc.d_num_tiles, ob0, ob_cnt, out_accum, wctr,
-#if KIMI_PREFILL_DOWN_TWO_PASS
-                        nullptr,
-#endif
-#if KIMI_PREFILL_SUPERCHUNK
-                        false,
-#endif
                         sums);
                     moe_v7_i32_to_f32_wht_kernel<<<wht_blocks, 256, 0, stream>>>(
                         out_accum, sign_meta, M, ob0, ob_cnt, fused_pack ? 1u : 0u,
-#if KIMI_PREFILL_SUPERCHUNK
-                        false,
-#endif
-#if KIMI_AST_ZPACK
                         zip_slot ? nullptr :
-#endif
                         sums);
                 } else
-#endif
                 {
                     moe_v7_down_bm80_2ob_512_kernel<COMPACT><<<dn_blocks_1cta, 512, smem_pw, stream>>>(
                         sc.down_pre_btab, MOE_V7_SUB_STRIDE_U32, moe_blobs, sign_meta,
@@ -4623,7 +3154,6 @@ static bool moe_prefill_v7_run(
                     moe_v7_i32_to_f32_wht_kernel<<<wht_blocks, 256, 0, stream>>>(
                         out_accum, sign_meta, M, ob0, ob_cnt, fused_pack ? 1u : 0u);
                 }
-#endif
             }
         }
 
@@ -4632,132 +3162,21 @@ static bool moe_prefill_v7_run(
             tiles_down, sc.d_num_tiles, ob0, ob_cnt, out_accum, wctr_fb, fb_guard);
 
         if (fused_pack) {
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-            if (split) compare_down_slice<<<cvt_blocks, 256, 0, stream>>>(
-                out_accum, sc.down_reference, sign_meta, true, M, ob0, sc.down_mismatches);
-#endif
             // The slice still holds Q14.17 (either path); the consumer finalizes it straight into staging.
             pass_cb->pack_postwht(pass_cb->user, pass, pass_sched.n_passes, ob0, ob_cnt, sign_meta, stream);
             continue;
         }
         moe_v7_i32_to_f32_inplace_kernel<<<cvt_blocks, 256, 0, stream>>>(
             out_accum, M, ob0, ob_cnt, fb_guard);
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-        if (split) compare_down_slice<<<cvt_blocks, 256, 0, stream>>>(
-            out_accum, sc.down_reference, sign_meta, false, M, ob0, sc.down_mismatches);
-#endif
         if (pass_cb && pass_cb->on_pass_done) {
             pass_cb->on_pass_done(pass_cb->user, pass, pass_sched.n_passes, ob0, ob_cnt, stream);
         }
     }
-#if KIMI_PREFILL_DOWN_TWO_PASS && KIMI_PREFILL_DOWN_TWO_PASS_CHECK
-    if (split) sc.down_values_checked += uint64_t(M) * KIMI_ROUTED_HIDDEN;
-#endif
     if (sign_meta && !trace_sign_flags(sign_trace ? sign_trace + 2u : nullptr, sign_meta, stream)) return false;
 
     return cudaGetLastError() == cudaSuccess;
 }
 
-#if KIMI_PREFILL_SUPERCHUNK
-namespace {
-__global__ void expand_slice_flags(MoeV7SignMeta* meta, uint32_t all) {
-    meta->sign_in_ok = meta->sign_in_ok ? all : 0u;
-    meta->sign_out_ok = meta->sign_out_ok ? all : 0u;
-}
-
-template <bool COMPACT>
-bool run_super(const __nv_bfloat16* x, const uint32_t* ids, const float* gates, const uint8_t* blobs,
-               float* out, uint32_t m, SuperStorage& w, cudaStream_t st, const MoeV7SignMeta* cached,
-               uint32_t* trace) {
-    constexpr auto layout = COMPACT ? kimi::MoeLayout::Compact : kimi::MoeLayout::Full;
-    if (cached) {
-        if (cudaMemcpyAsync(&w.meta, cached, sizeof(w.meta), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
-            return false;
-    } else if (!launch_moe_v7_verify_signs(blobs, &w.meta, true, true, st, layout)) return false;
-    const uint32_t all = (1u << (m / MOE_V7_MAX_M)) - 1u;
-    expand_slice_flags<<<1, 1, 0, st>>>(&w.meta, all);
-    if (!trace_sign_flags(trace, &w.meta, st)) return false;
-    auto* transformed = reinterpret_cast<__half*>(out);
-    moe_v7_pre_wht128_kernel<<<m * 28u / 8u, 256, 0, st>>>(x, &w.meta, transformed, m, true);
-
-    // Pack separately by input arithmetic. Both lists share the Down tiles, sorted
-    // pairs and btab, with the second group appending at the first group's ends.
-    for (uint32_t group = 0; group < 2; ++group) {
-        moe_v7_group_hybrid_kernel<<<1, 256, 0, st>>>(
-            ids, gates, w.sorted_tok, w.sorted_gate, nullptr, w.fc1 + group * kClassTiles, w.down,
-            nullptr, w.counts + group * 4, 0, 80, 80, 1, w.counters, group ? 0u : 36u, m,
-            &w.meta, group ? w.counts : nullptr);
-    }
-    const size_t fast = sizeof(MoeFc1PreWhtBm80Smem), fb = sizeof(MoeFc1Bm80Smem);
-    const size_t down = sizeof(MoeDownPostWht512Smem), down_fb = sizeof(MoeDownSmemBtab4);
-    if (!ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT>), fast) ||
-        !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT>), fb) ||
-        !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm80_2ob_512_kernel<COMPACT>), down) ||
-        !ensure_moe_smem_optin(reinterpret_cast<const void*>(moe_v7_down_bm128_fused_smem_btab_kernel<3,true,true,COMPACT>),
-                               down_fb)) return false;
-    moe_v7_fc1_2xc_prewht_bm80_kernel<COMPACT><<<48, 512, fast, st>>>(
-        transformed, &w.meta, blobs, w.sorted_tok, w.fc1, w.counts, w.counters, w.btab, kSuperSubStride);
-    moe_v7_fc1_2xc_shx_bm80_kernel<COMPACT><<<48, 512, fb, st>>>(
-        x, blobs, w.sorted_tok, w.fc1 + kClassTiles, w.counts + 4, w.counters + 1, w.btab, kSuperSubStride);
-    MoeDownPassSchedule plan{};
-    if (!build_down_pass_schedule(select_moe_down_ob_step(MOE_V7_MAX_M, true, false), true, MOE_DOWN_PLAN_AUTO, plan))
-        return false;
-    for (uint32_t pass = 0; pass < plan.n_passes; ++pass) {
-        const uint32_t ob = plan.ob0[pass], n = plan.ob_cnt[pass], blocks = m * n / 8u;
-        moe_v7_zero_slice_kernel<<<blocks, 256, 0, st>>>(out, m, ob, n);
-        moe_v7_down_bm80_2ob_512_kernel<COMPACT><<<48, 512, down, st>>>(
-            w.btab, kSuperSubStride, blobs, &w.meta, w.sorted_tok, w.sorted_gate, w.down, w.counts + 4,
-            ob, n, out, w.counters + 2 + pass,
-#if KIMI_PREFILL_DOWN_TWO_PASS
-            nullptr,
-#endif
-            true);
-        moe_v7_i32_to_f32_wht_kernel<<<blocks, 256, 0, st>>>(out, &w.meta, m, ob, n, 0u, true);
-        moe_v7_down_bm128_fused_smem_btab_kernel<3,true,true,COMPACT><<<48, 256, down_fb, st>>>(
-            w.btab, kSuperSubStride, blobs, w.sorted_tok, w.sorted_gate, w.down, w.counts + 4, ob, n,
-            out, w.counters + 32 + pass, &w.meta.sign_out_ok, all);
-        moe_v7_i32_to_f32_inplace_kernel<<<blocks, 256, 0, st>>>(out, m, ob, n, &w.meta.sign_out_ok, true);
-    }
-    return trace_sign_flags(trace ? trace + 2 : nullptr, &w.meta, st) && cudaGetLastError() == cudaSuccess;
-}
-
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-__global__ void compare_super_slice(const uint32_t* actual, const uint32_t* reference, uint32_t n,
-                                    const uint32_t* trace, const uint32_t* ref_trace,
-                                    uint32_t slice, unsigned long long* diffs) {
-    uint32_t bad = 0;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-        bad += actual[i] != reference[i];
-    if (blockIdx.x == 0 && threadIdx.x < 4)
-        bad += ((trace[threadIdx.x] >> slice) & 1u) != ref_trace[threadIdx.x];
-    bad = __reduce_add_sync(0xffffffffu, bad);
-    if ((threadIdx.x & 31u) == 0u && bad) atomicAdd(diffs, static_cast<unsigned long long>(bad));
-}
-
-static bool check_super(const __nv_bfloat16* x, const uint32_t* ids, const float* gates, const uint8_t* blobs,
-                        float* out, uint32_t m, MoeV7Scratch& sc, cudaStream_t st, float* ext, uint32_t cap,
-                        const MoeV7SignMeta* cached, kimi::MoeLayout layout, const uint32_t* trace) {
-    auto& w = *static_cast<SuperStorage*>(sc.super_storage);
-    if (cudaMemsetAsync(&w.mismatches, 0, sizeof(w.mismatches), st) != cudaSuccess) return false;
-    for (uint32_t r = 0; r < m; r += MOE_V7_MAX_M) {
-        const size_t off = size_t(r) * KIMI_ROUTED_HIDDEN;
-        if (!launch_moe_prefill_v7(x + off, ids + r * KIMI_TOP_K, gates + r * KIMI_TOP_K, blobs,
-                                   w.reference, MOE_V7_MAX_M, sc, st, ext, cap, nullptr, 1, 1, cached,
-                                   layout, w.reference_trace)) return false;
-        compare_super_slice<<<128, 256, 0, st>>>(reinterpret_cast<uint32_t*>(out + off),
-            reinterpret_cast<uint32_t*>(w.reference), MOE_V7_MAX_M * KIMI_ROUTED_HIDDEN,
-            trace, w.reference_trace, r / MOE_V7_MAX_M, &w.mismatches);
-    }
-    unsigned long long bad = 0;
-    if (cudaMemcpyAsync(&bad, &w.mismatches, sizeof(bad), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) return false;
-    sc.super_diffs += bad;
-    ++sc.super_checks;
-    return true;
-}
-#endif
-} // namespace
-#endif
 
 bool launch_moe_prefill_v7(
     const __nv_bfloat16* x_latent,
@@ -4779,29 +3198,6 @@ bool launch_moe_prefill_v7(
     uint32_t turbo_fp8)
 {
     if (turbo_fp8 != 0u && turbo_fp8 != uint32_t(KIMI_TURBO_PREFILL_FP8)) return false;  // not compiled in
-#if KIMI_PREFILL_SUPERCHUNK
-    if (M > MOE_V7_MAX_M) {
-        if (M > MOE_V7_SUPER_M || M % MOE_V7_MAX_M || !sc.super_storage || pass_cb || turbo_fp8 != 0u ||
-            !prewht_override || !postwht_override || !x_latent || !topk_ids || !topk_gates ||
-            !moe_blobs || !out_accum) return false;
-        const uintptr_t x = reinterpret_cast<uintptr_t>(x_latent), o = reinterpret_cast<uintptr_t>(out_accum);
-        if ((o & 15u) || (x < o + size_t(M) * KIMI_ROUTED_HIDDEN * sizeof(float) &&
-                           o < x + size_t(M) * KIMI_ROUTED_HIDDEN * sizeof(__nv_bfloat16))) return false;
-        auto& w = *static_cast<SuperStorage*>(sc.super_storage);
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-        if (!sign_trace) sign_trace = w.actual_trace;
-#endif
-        const auto run = layout == kimi::MoeLayout::Compact ? run_super<true> : run_super<false>;
-        if (!run(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, w, stream, cached_sign_meta,
-                 sign_trace)) return false;
-#if KIMI_PREFILL_SUPERCHUNK_CHECK
-        return check_super(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, sc, stream,
-                           ext_tile_out, ext_tile_out_cap_rows, cached_sign_meta, layout, sign_trace);
-#else
-        return true;
-#endif
-    }
-#endif
     if (layout == kimi::MoeLayout::Compact) {
         return moe_prefill_v7_run<true>(x_latent, topk_ids, topk_gates, moe_blobs, out_accum, M, sc, stream,
                                         ext_tile_out, ext_tile_out_cap_rows, pass_cb, prewht_override,
@@ -4818,83 +3214,6 @@ uint32_t moe_prefill_v7_turbo_fp8_variant() {
     return uint32_t(KIMI_TURBO_PREFILL_FP8);
 }
 
-#if KIMI_PREFILL_GROUP_PARALLEL
-void moe_v7_set_group_form(MoeV7GroupForm form) {
-    g_group_form = form;
-}
 
-bool launch_moe_v7_group_only(const uint32_t* topk_ids, const float* topk_gates, uint32_t M, MoeV7Scratch& sc,
-                              uint32_t ext_tile_out_cap_rows, int prewht_override, int postwht_override,
-                              MoeV7GroupForm form, cudaStream_t stream)
-{
-    if (M == 0u || M > MOE_V7_MAX_M || !topk_ids || !topk_gates || !sc.sorted_tok || !sc.sorted_gate ||
-        !sc.pair_loc || !sc.tiles || !sc.tiles_fc1 || !sc.sbs || !sc.d_num_tiles || !sc.d_work_ctrs ||
-        !sc.group_part) {
-        return false;
-    }
-    const bool use_ext = uint64_t(ext_tile_out_cap_rows) * 7ull >= uint64_t(MOE_V7_BM);
-    const uint64_t cap_rows_512 = use_ext ? uint64_t(ext_tile_out_cap_rows) * 7ull : uint64_t(sc.tile_out_rows);
-    if ((!use_ext && !sc.tile_out) || cap_rows_512 < uint64_t(MOE_V7_BM)) return false;
-    const bool use_postwht_4pass = postwht_override != 0;
-    MoeDownPassSchedule pass_sched{};
-    if (!build_down_pass_schedule(select_moe_down_ob_step(M, use_postwht_4pass, false), use_postwht_4pass,
-                                  MOE_DOWN_PLAN_AUTO, pass_sched)) {
-        return false;
-    }
-    const bool use_prewht_fc1 = prewht_override != 0;
-    GroupStageArgs g{};
-    g.topk_ids           = topk_ids;
-    g.topk_gates         = topk_gates;
-    g.sorted_tok         = sc.sorted_tok;
-    g.sorted_gate        = sc.sorted_gate;
-    g.pair_loc           = use_postwht_4pass ? nullptr : sc.pair_loc;
-    g.tiles32            = sc.tiles_fc1;
-    g.tiles_down         = use_postwht_4pass ? reinterpret_cast<MoeV7Tile*>(sc.pair_loc) : sc.tiles;
-    g.sbs                = use_postwht_4pass ? nullptr : sc.sbs;
-    g.counts             = sc.d_num_tiles;
-    g.sb_cap_rows        = static_cast<uint32_t>(cap_rows_512 < uint64_t(L2_SB_MAX_CAP) ? cap_rows_512
-                                                                                        : uint64_t(L2_SB_MAX_CAP));
-    g.fc1_bm             = use_prewht_fc1 ? 80u : select_moe_fc1_bm(M);
-    g.down_bm            = use_postwht_4pass ? 80u : MOE_V7_BM;
-    g.fc1_l2_share       = 1u;
-    g.work_ctrs          = sc.d_work_ctrs;
-    g.work_ctrs_to_clear = use_postwht_4pass ? 32u + pass_sched.n_passes : 1u + pass_sched.n_passes;
-    g.M                  = M;
-    if (form == MOE_V7_GROUP_SERIAL) {
-        launch_group_serial(g, stream);
-    } else {
-        launch_group_parallel(g, sc.group_part, stream);
-    }
-    return cudaPeekAtLastError() == cudaSuccess;
-}
-#endif
-
-#if KIMI_PREFILL_GROUP_PARALLEL_CHECK
-bool moe_v7_group_check_report(uint32_t rank, const char* why, bool force, cudaStream_t stream) {
-    static constexpr unsigned long long kReportEvery = 64ull;
-    static unsigned long long reports = 0ull, last_bad = ~0ull;
-    static const char* const kField[GROUP_FIELD_N] = {
-        "counts", "fc1_tiles", "down_tiles", "super_batches", "lists", "gates", "pair_loc"};
-    GroupCheckCounters h{};
-    if (cudaStreamSynchronize(stream) != cudaSuccess ||
-        cudaMemcpyFromSymbol(&h, g_group_check, sizeof(h)) != cudaSuccess) {
-        std::fprintf(stderr, "[group-check] r%u %s: counters unavailable\n", rank, why);
-        return false;
-    }
-    if (!force) reports++;
-    if (!force && reports != 1ull && h.bad_words == last_bad && (reports % kReportEvery) != 0ull) return true;
-    std::fprintf(stderr, "[group-check] r%u %s chunks=%llu calls=%llu words=%llu mismatch_words=%llu "
-                 "mismatch_calls=%llu order_only_words=%llu", rank, why, reports, h.calls, h.words, h.bad_words,
-                 h.bad_calls, h.order_words);
-    if (h.bad_calls != 0ull) {
-        const uint32_t f = h.first_field & 7u;
-        std::fprintf(stderr, " first: field=%s form=%s index=%u M=%u", f < GROUP_FIELD_N ? kField[f] : "?",
-                     (h.first_field >> 3u) ? "multi-CTA" : "single-CTA", h.first_index, h.first_m);
-    }
-    std::fprintf(stderr, "\n");
-    last_bad = h.bad_words;
-    return true;
-}
-#endif
 
 }  // namespace kimi_v7

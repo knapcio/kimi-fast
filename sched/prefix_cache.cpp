@@ -60,69 +60,6 @@ static PrefixNode* find_exact_child(
     return nullptr;
 }
 
-#if KIMI_PREFILL_SUPERCHUNK
-// Validate all storage before the finalize advances the sequence or reclaims an older checkpoint.
-bool prefix_can_finalize(const SchedEngine* eng, const SequenceState& seq, uint32_t end) {
-    const auto& c = eng->prefix_cache;
-    if (c.staged_seq == SCHED_INVALID_SEQ) return true;
-    if (!c.permits(seq.seq_id, seq.committed_pos, end)) return false;
-    const size_t blocks = end >> SCHED_PAGE_SHIFT;
-    if (end > seq.tokens.size() || blocks > seq.kv_pages.size()) return false;
-    uint64_t parent = seq.prefix_tip_node;
-    size_t b = seq.prefix_cached_blocks;
-    for (; b < blocks; ++b) {
-        const auto* node = find_exact_child(c, parent, seq.tokens.data() + b * SCHED_PAGE_TOKENS,
-                                            eng->cfg.model_precision_id, seq.images.get(), b);
-        if (!node) break;
-        parent = node->node_id;
-    }
-    const size_t missing = b < blocks ? blocks - b : 0;
-    const auto& r = c.reserve;
-    if (missing > r.nodes_free.size() || missing > r.buckets_free.size() || 2 * missing > r.links.size()) return false;
-    for (size_t i = 0; i < missing; ++i) {
-        const auto& node = r.nodes_free[r.nodes_free.size() - 1 - i];
-        if (!node || !node.mapped() || !r.buckets_free[r.buckets_free.size() - 1 - i]) return false;
-    }
-    return true;
-}
-
-// A published page consumes one node, at most one bucket and two links (bucket and parent).
-// Eviction returns them to the same pool, including when a collision bucket or fork survives.
-static void append_link(PrefixTreeCache& cache, PrefixLinks& dst, uint64_t id) {
-    auto& links = cache.reserve.links;
-    links.front() = id;
-    dst.splice(dst.end(), links, links.begin());
-}
-
-static void remove_link(PrefixTreeCache& cache, PrefixLinks& src, uint64_t id) {
-    auto it = std::find(src.begin(), src.end(), id);
-    if (it == src.end()) return;
-    if (cache.reserve.links.size() < 2 * cache.reserve.capacity)
-        cache.reserve.links.splice(cache.reserve.links.end(), src, it);
-    else src.erase(it);
-}
-
-static PrefixNode* take_reserved_node(PrefixTreeCache& c, const PrefixBlockKey& key) {
-    auto& pool = c.reserve;
-    const auto parent = c.nodes.find(key.parent_node_id);
-    auto bucket = c.index.find(key);
-    if (pool.nodes_free.empty() || !pool.nodes_free.back() || !pool.nodes_free.back().mapped() ||
-        pool.links.size() < 1u + (parent != c.nodes.end()) ||
-        (bucket == c.index.end() && (pool.buckets_free.empty() || !pool.buckets_free.back()))) return nullptr;
-    auto h = std::move(pool.nodes_free.back());
-    pool.nodes_free.pop_back();
-    h.key() = c.next_node_id;
-    if (parent != c.nodes.end()) append_link(c, parent->second->children, c.next_node_id);
-    if (bucket == c.index.end()) {
-        auto entry = std::move(pool.buckets_free.back());
-        pool.buckets_free.pop_back();
-        entry.key() = key;
-        bucket = c.index.insert(std::move(entry)).position;
-    }
-    append_link(c, bucket->second, c.next_node_id);
-    return c.nodes.insert(std::move(h)).position->second.get();
-}
-#endif
 
 #if KIMI_REPL_HEAD_DEMOTE
 static bool noncanonical_long_head(const SchedEngine* eng, uint32_t page, uint32_t block, uint32_t prompt_len) {
@@ -1174,13 +1111,6 @@ void detach_kda_ckpt(SchedEngine* eng, PrefixNode* u, bool thinned) {
     const uint64_t eff_use_ep = std::max(u->last_use_epoch, eng->kda_pool.last_gpu_use_epoch[old_slot]);
     eng->kv_pool.detach_bindings(old_slot,std::max(eff_use_ep,eng->current_epoch));
     u->kda_ckpt_slot = SCHED_INVALID_SLOT;
-#if KIMI_PREFILL_SUPERCHUNK
-    if (eng->prefix_cache.staged_seq != SCHED_INVALID_SEQ && eff_use_ep <= eng->completed_epoch && eng->kda_pool.retired.empty()) {
-        // The synchronized pass can return this slot in the same order as queue + immediate reclaim.
-        eng->kda_pool.last_gpu_use_epoch[old_slot] = eff_use_ep;
-        eng->kda_pool.release_immediate(old_slot, true);
-    } else
-#endif
     eng->kda_pool.release_safe(old_slot, eff_use_ep, true);
     eng->reclaim_all(eng->completed_epoch);
     if (thinned) {
@@ -1244,14 +1174,8 @@ bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id) {
         return false;
     }
 
-#if KIMI_PREFILL_SUPERCHUNK
-    auto& cache = eng->prefix_cache;
-    auto handle = cache.nodes.extract(it);
-    auto& victim = handle.mapped();
-#else
     auto victim = std::move(it->second);
     eng->prefix_cache.nodes.erase(it);
-#endif
     eng->prefix_cache.reclaim_scan.valid = false;
 
     // Detach from parent's children list
@@ -1259,11 +1183,7 @@ bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id) {
         auto pit = eng->prefix_cache.nodes.find(victim->parent_id);
         if (pit != eng->prefix_cache.nodes.end()) {
             auto& ch = pit->second->children;
-#if KIMI_PREFILL_SUPERCHUNK
-            remove_link(cache, ch, victim_id);
-#else
             ch.erase(std::remove(ch.begin(), ch.end(), victim_id), ch.end());
-#endif
         }
     }
 
@@ -1271,14 +1191,7 @@ bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id) {
     auto iit = eng->prefix_cache.index.find(victim->key);
     if (iit != eng->prefix_cache.index.end()) {
         auto& vec = iit->second;
-#if KIMI_PREFILL_SUPERCHUNK
-        remove_link(cache, vec, victim_id);
-        if (vec.empty() && cache.reserve.buckets_free.size() < cache.reserve.capacity)
-            cache.reserve.buckets_free.push_back(cache.index.extract(iit));
-        else
-#else
         vec.erase(std::remove(vec.begin(), vec.end(), victim_id), vec.end());
-#endif
         if (vec.empty()) eng->prefix_cache.index.erase(iit);
     }
 
@@ -1289,12 +1202,6 @@ bool prefix_cache_evict_leaf(SchedEngine* eng, uint64_t victim_id) {
         kv.detach_bindings(victim->kda_ckpt_slot,victim->last_use_epoch);
         kda.release_safe(victim->kda_ckpt_slot, victim->last_use_epoch, true, false);
     }
-#if KIMI_PREFILL_SUPERCHUNK
-    if (cache.reserve.nodes_free.size() < cache.reserve.capacity) {
-        victim->images.reset();
-        cache.reserve.nodes_free.push_back(std::move(handle));
-    }
-#endif
     return true;
 }
 
@@ -1572,12 +1479,6 @@ void prefix_cache_register_completed_blocks(
         const PrefixBlockKey key{seq.prefix_tip_node, hlo, hhi, eng->cfg.model_precision_id};
         std::unique_ptr<PrefixNode> owned;
         PrefixNode* node;
-#if KIMI_PREFILL_SUPERCHUNK
-        if (eng->prefix_cache.reserve.capacity) {
-            node = take_reserved_node(eng->prefix_cache, key);
-            if (!node) { eng->note_fault(SCHED_ERR_STATE); return; }
-        } else
-#endif
         {
             owned = std::make_unique<PrefixNode>();
             node = owned.get();
@@ -1600,9 +1501,6 @@ void prefix_cache_register_completed_blocks(
         eng->kv_pool.retain(node->kv_phys_page, true);
         if (node->kda_ckpt_slot != SCHED_INVALID_SLOT) eng->kda_pool.retain(node->kda_ckpt_slot, true);
         const uint64_t nid = node->node_id;
-#if KIMI_PREFILL_SUPERCHUNK
-        if (owned)
-#endif
         {
             if (node->parent_id != 0ull) {
                 auto pit = eng->prefix_cache.nodes.find(node->parent_id);
@@ -1706,67 +1604,6 @@ uint64_t sched_v7_prefix_reservation_bytes(uint32_t pages) {
     return uint64_t(pages) * (sizeof(kimi::sched::PrefixNode) + 384u);
 }
 
-#if KIMI_PREFILL_SUPERCHUNK
-SchedStatus sched_v7_reserve_prefill_prefix(SchedEngine* eng) {
-    if (!eng) return SCHED_ERR_INVALID_ARG;
-    auto& c = eng->prefix_cache;
-    if (c.reserve.capacity) return SCHED_OK;
-    const size_t n = eng->kv_pool.total_pages;
-    try {
-        decltype(c.reserve) pool;
-        pool.nodes_free.reserve(n);
-        pool.buckets_free.reserve(n);
-        pool.links.resize(2 * n);
-        decltype(c.nodes) nodes;
-        decltype(c.index) buckets;
-        for (size_t i = 0; i < n; ++i) {
-            auto h = nodes.emplace(0, std::make_unique<kimi::sched::PrefixNode>());
-            pool.nodes_free.push_back(nodes.extract(h.first));
-            auto b = buckets.try_emplace(kimi::sched::PrefixBlockKey{});
-            pool.buckets_free.push_back(buckets.extract(b.first));
-        }
-        c.nodes.reserve(n);
-        c.index.reserve(n);
-        pool.capacity = n;
-        c.reserve = std::move(pool);
-    } catch (const std::bad_alloc&) {
-        return SCHED_ERR_OOM;
-    }
-    return SCHED_OK;
-}
-
-void sched_v7_release_prefill_prefix(SchedEngine* eng) {
-    if (!eng) return;
-    sched_v7_discard_staged_prefix(eng);
-    eng->prefix_cache.reserve = {};
-    if (eng->prefix_cache.nodes.empty()) {
-        decltype(eng->prefix_cache.nodes){}.swap(eng->prefix_cache.nodes);
-        decltype(eng->prefix_cache.index){}.swap(eng->prefix_cache.index);
-    }
-}
-
-void sched_v7_discard_staged_prefix(SchedEngine* eng) {
-    if (eng) eng->prefix_cache.staged_seq = SCHED_INVALID_SEQ;
-}
-
-SchedStatus sched_v7_stage_prefill_prefix(SchedEngine* eng, uint32_t seq_id, uint32_t end) {
-    if (!eng || seq_id >= eng->seqs.size()) return SCHED_ERR_INVALID_ARG;
-    auto& c = eng->prefix_cache;
-    const auto& seq = eng->seqs[seq_id];
-    if (!c.reserve.capacity || c.staged_seq != SCHED_INVALID_SEQ || seq.state != SCHED_SEQ_PREFILL ||
-        seq.committed_pos != seq.prefill_done || end <= seq.committed_pos || end > seq.prompt_len ||
-        end > seq.tokens.size() || end % SCHED_PAGE_TOKENS || (end >> SCHED_PAGE_SHIFT) > seq.kv_pages.size())
-        return SCHED_ERR_INVALID_ARG;
-    c.staged_seq = seq_id;
-    c.staged_start = seq.committed_pos;
-    c.staged_end = end;
-    if (!kimi::sched::prefix_can_finalize(eng, seq, end)) {
-        sched_v7_discard_staged_prefix(eng);
-        return SCHED_ERR_STATE;
-    }
-    return SCHED_OK;
-}
-#endif
 
 #if KIMI_PARTIAL_TIP_CACHE
 uint32_t sched_v7_has_pending_tip(const SchedEngine* eng) {

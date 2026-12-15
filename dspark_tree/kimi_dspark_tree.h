@@ -11,15 +11,8 @@
 #include <stdint.h>
 #include "../include/kimi_fast.h"
 #include "dspark_step_variants.h"
-#include "../include/kimi_dspark_tip.h"
 
 // Reserve a one-pass C=1 verify row for the main depth-2 token's runner-up.
-#ifndef KIMI_TREE_D2_SIBLING
-#define KIMI_TREE_D2_SIBLING 0
-#endif
-#if KIMI_TREE_D2_SIBLING != 0 && KIMI_TREE_D2_SIBLING != 1
-#error "KIMI_TREE_D2_SIBLING must be 0 or 1"
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -110,43 +103,6 @@ extern "C" {
 #define DSPARK_WARM_HEAD_SLOPE       1.0f    // warm-start shared slope for logit(p) alone
 
 // C=1 greedy drafting can continue a high-confidence top-1 chain into a second block.
-#ifndef KIMI_TREE_DEEP_CHAIN
-#define KIMI_TREE_DEEP_CHAIN 0
-#endif
-#if KIMI_TREE_DEEP_CHAIN
-#ifndef KIMI_TREE_DEEP_CHAIN_MAX_ROWS
-#define KIMI_TREE_DEEP_CHAIN_MAX_ROWS 16
-#endif
-#ifndef KIMI_TREE_DEEP_CHAIN_MAX_DEPTH
-#define KIMI_TREE_DEEP_CHAIN_MAX_DEPTH 12
-#endif
-#ifndef KIMI_TREE_DEEP_CHAIN_CONT_Q
-#define KIMI_TREE_DEEP_CHAIN_CONT_Q 0.80f
-#endif
-// IRLS indexes the *parent*: surviving three edges buys a prediction for edge four.
-// b = logit(mean(short,long conditional acceptance)) - slope * median observed feature.
-// Parent depths 3,4,5 use (.794+.646)/2, (.745+.782)/2, (.942+.789)/2.
-// At 6+ extrapolate the last measured rate, with the observed depth-six feature median.
-#ifndef KIMI_TREE_DEEP_CHAIN_B3
-#define KIMI_TREE_DEEP_CHAIN_B3 (0.944462f - DSPARK_WARM_MARGIN_SLOPE * 2.65199f)
-#endif
-#ifndef KIMI_TREE_DEEP_CHAIN_B4
-#define KIMI_TREE_DEEP_CHAIN_B4 (1.171965f - DSPARK_WARM_MARGIN_SLOPE * 2.78669f)
-#endif
-#ifndef KIMI_TREE_DEEP_CHAIN_B5
-#define KIMI_TREE_DEEP_CHAIN_B5 (1.861743f - DSPARK_WARM_MARGIN_SLOPE * 3.79376f)
-#endif
-#ifndef KIMI_TREE_DEEP_CHAIN_B6
-#define KIMI_TREE_DEEP_CHAIN_B6 (1.861743f - DSPARK_WARM_MARGIN_SLOPE * 6.140395f)
-#endif
-#ifdef __cplusplus
-static_assert(KIMI_TREE_DEEP_CHAIN_MAX_ROWS >= 1 && KIMI_TREE_DEEP_CHAIN_MAX_ROWS <= KIMI_MAX_DECODE_M,
-              "deep verification must fit the short decode buffers");
-static_assert(KIMI_TREE_DEEP_CHAIN_MAX_DEPTH >= 1 && KIMI_TREE_DEEP_CHAIN_MAX_DEPTH <= 2 * DSPARK_BLOCK_SIZE,
-              "one initial block and at most one continuation");
-static_assert(KIMI_TREE_DEEP_CHAIN_CONT_Q >= 0 && KIMI_TREE_DEEP_CHAIN_CONT_Q <= 1, "invalid survival probability");
-#endif
-#endif
 
 // Lossless-mode short-prompt warm prior (compile time, `-DKIMI_IRLS_SHORT_PRIOR=0|1`, default 1). 1: a per-sequence estimator whose
 // prompt has at most DSPARK_WARM_SHORT_PROMPT_TOKENS tokens (the full prompt, including a prefix-cache hit) starts
@@ -287,11 +243,6 @@ typedef struct DSparkWeightsRef {
     // KIMI_FAST_ERR_INVALID_ARG otherwise); a projection that cannot run sharded then fails instead of reading the
     // missing rows. Bit-identical to the full tensor (the sharded path reads only these rows). 0 = all 7168 rows.
     uint32_t               fc_rows_sliced;
-#if KIMI_DSPARK_FC_W6A8
-    // 1 = w_fc / s_fc are draft-only W6 tiles [rows/8][local_fc_in/64][384 B] + UE8M0 [rows][local_fc_in/32]
-    // (launch_dspark_quant_w6 of the MXFP8 rows); requires fc_rows_sliced. 0 = L1 MXFP8.
-    uint32_t               fc_w6;
-#endif
 } DSparkWeightsRef;
 
 typedef struct DSparkAcceptanceEstimator DSparkAcceptanceEstimator;
@@ -397,18 +348,6 @@ void dspark_tree_reset(DSparkTreeCtx* ctx);
 // Sets the earliest valid KV position (inclusive) in DSpark's sliding-window ring buffer.
 // Allows lossless speculative drafting after a prefix-cache hit without reading stale KV below min_pos.
 void dspark_tree_set_kv_min_pos(DSparkTreeCtx* ctx, uint32_t min_pos);
-#if KIMI_DSPARK_CTX_WITH_TIP
-// Reserve once at boot. Save the resident suffix ending at the exact radix node;
-// previous starts at the matched ancestor and advances on publication. Protect
-// incoming if another sequence is about to restore that node.
-KimiFastStatus dspark_tree_reserve_tips(DSparkTreeCtx* ctx);
-KimiFastStatus dspark_tree_save_tip(DSparkTreeCtx* ctx, uint64_t* previous, uint64_t node,
-                                    uint32_t end, uint64_t incoming, cudaStream_t stream);
-// After reset and set_kv_min_pos(end), a miss leaves the suffix-only floor in place.
-KimiFastStatus dspark_tree_restore_tip(DSparkTreeCtx* ctx, uint64_t node, uint32_t end, cudaStream_t stream);
-uint32_t dspark_tree_has_tip(const DSparkTreeCtx* ctx, uint64_t node, uint32_t end);
-void dspark_tree_rewind_tip_range(DSparkTreeCtx* ctx, uint32_t pos);
-#endif
 
 // Frees all GPU & pinned host resources owned by ctx (does NOT free attached weights).
 void dspark_tree_free(DSparkTreeCtx* ctx);
@@ -509,21 +448,6 @@ void dspark_tree_fc_kslice_state(
     uint32_t tap_idx,
     cudaStream_t stream);
 
-#if KIMI_DSPARK_FC_W6A8
-// dspark_tree_fc_kslice_state on draft-only W6 w_fc rows (DSparkWeightsRef::fc_w6 layout, row stride 26880 B).
-void dspark_tree_fc_w6_kslice_state(
-    const uint8_t* xq,
-    const uint8_t* xs,
-    const uint8_t* w6_fc_slice,
-    const uint8_t* s_fc_slice,
-    float* acc_f32,
-    __nv_bfloat16* out_bf16,
-    const KimiStepState* d_state,
-    uint32_t max_m,
-    uint32_t N_rows,
-    uint32_t tap_idx,
-    cudaStream_t stream);
-#endif
 
 // Ingests pre-projected context states [num_taps, 7168] BF16 directly into DSpark's
 // 5-layer sliding-window KV cache (skipping taps5_quant, w_fc, and fc_allgather).

@@ -1178,18 +1178,12 @@ struct L2Trial {
     }
 
     void wait_ms(const L2Arm& arm) const {
-#if KIMI_MOE_DOWN_PIPELINED
-        const uint32_t cut = (rows + 1u) / 2u;
-        wait({}, rows == 1u ? 2u : ms_grid(cut), 55000u, arm.legacy);
-        wait(arm.targets.ms, rows == 1u ? 2u : ms_grid(rows - cut), 55000u, arm.legacy);
-#else
         const uint32_t pieces = (rows + COMM_V5_MS_ROUTED_SLOT_ROWS - 1u) / COMM_V5_MS_ROUTED_SLOT_ROWS;
         const uint32_t step = (rows + pieces - 1u) / pieces;
         for (uint32_t off = 0; off < rows; off += step) {
             const uint32_t m = std::min(step, rows - off);
             wait(off + m == rows ? arm.targets.ms : Range{}, ms_grid(m), 55000u, arm.legacy);
         }
-#endif
     }
 
     bool sample(const L2Arm& arm) const {
@@ -1224,17 +1218,6 @@ bool l2_shape(const Ctx& c, uint32_t index, uint32_t rank, uint32_t rows,
     const uint32_t cols = layer.is_mla ? kMlaInN : 8336u;
     auto* out = dalloc<__nv_bfloat16>(size_t(rows) * (cols + prev.up_count));
     auto segs = layer.is_mla ? mla_in_segs(layer, out, rows) : kda_segs(layer, out, rows);
-#if KIMI_MOE_DOWN_PIPELINED
-    if (layer.is_mla) {
-        const auto shard = kimi::MlaInputShard::for_rank(rank, false);
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint32_t off = i ? shard.kv_begin : rank * shard.qa_cols;
-            segs[i].N = i ? shard.kv_cols : shard.qa_cols;
-            segs[i].w += off * H;
-            segs[i].s += off * (H / 32u);
-        }
-    }
-#endif
     size_t input_bytes = 0;
     for (auto& seg : segs) {
         seg.out = out + input_bytes / sizeof(*out);
@@ -1242,7 +1225,7 @@ bool l2_shape(const Ctx& c, uint32_t index, uint32_t rank, uint32_t rows,
     }
     const size_t up_bytes = size_t(rows) * prev.up_count * sizeof(*out);
     auto* up_out = out + size_t(rows) * cols;
-    auto plan = kimi::decode_l2::attention_plan(layer, rank, KIMI_MOE_DOWN_PIPELINED != 0, false, KIMI_L2_PF_BYTES);
+    auto plan = kimi::decode_l2::attention_plan(layer, rank, false, false, KIMI_L2_PF_BYTES);
     auto* device_plan = dalloc<kimi::decode_l2::Plan>(1);
     const bool decode_gemv = rows <= KIMI_MAX_DECODE_M;
     const auto legacy_ms = decode_gemv ? resolved(prev.w_up_proj, std::min(4u << 20, prev.up_count * R)) : Range{};

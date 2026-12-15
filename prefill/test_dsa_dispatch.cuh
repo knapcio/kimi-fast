@@ -263,9 +263,6 @@ struct Rank {
         // The small tail uses the same lifetime aliases and staging space as a serving workspace.
         const unsigned capacity = std::max(rows, 512u);
         ws.cfg.max_chunk_m = ws.bank_rows_cap = capacity;
-#if KIMI_PREFILL_SUPERCHUNK
-        ws.arena_rows = capacity;
-#endif
         check_allocation(ws.layout_arena(capacity, capacity, true), "layout_arena");
         if (length != 12288 || rank + 1 != world)
             ws.dsa_topk_scores_alt = memory.device<float>(size_t(ws.cfg.dsa_slab_m) * KIMI_IDX_KEEP);

@@ -392,9 +392,7 @@ tile.
 - One exception to row-for-row equality with narrow steps: a step runs DSA when committed + rows > 2048. A row whose
   candidates all fit the 2048-key list (committed + row + 1 <= 2048) then reads its keys in score order in a DSA step
   and in position order in a step without DSA. Within about 64 tokens below 2048 such a row gets other bits in a
-  wide step than in narrow steps (and in narrow steps of 16 rows than of one row). `KIMI_WIDE_DECODE_ROWEXACT=1`
-  (default 0) puts those merged rows in position order in the sharded decode passes; `build/test_wide_rowexact`
-  compares the MLA layer ops of a wide step with 16-row and one-row steps, row by row.
+  wide step than in narrow steps (and in narrow steps of 16 rows than of one row).
 
 ### Who uses how many rows
 
@@ -569,9 +567,9 @@ The top-level Makefile combines two sets of build settings in `v1.8.0`.
 - The table below describes the switches from `kimi_switches.mk` and the IRLS setting.
   The final row covers `KIMI_PREFILL_COMM_OPT`, which is on since `v1.7.0`.
 - For a standard prefill build, a plain `make` passes `KIMI_180_DEFAULTS` from the top-level Makefile.
-  It holds 12 flags from `v1.7.0`, `KIMI_170_DEFAULTS`, and 14 flags added in `v1.8.0`.
-  The `v1.7.0` flags select the KDA and expert prefill kernels, the short verify kernels and the router memory plan.
-  The other 12 flags of the `v1.7.0` profile are no longer switches. Their code is always built.
+  It holds one flag from `v1.7.0`, `KIMI_AST_KDA_REUSE` (the KDA prefill scratch reuse), and 14 flags added in `v1.8.0`.
+  The other 23 flags of the `v1.7.0` profile are no longer switches. Their code is always built.
+  `KIMI_C1_SHORT_UNFUSED`, `KIMI_STATIC_ROW_FUSE` and `KIMI_PREFILL_DSA_THRESH` must stay on: the build stops at `0`.
   `KIMI_PREFILL_V7=0` omits the profile. Passing `EXTRA_CXXFLAGS=` also omits it.
   Source changes such as RAM page binding still apply. Reproducing an older release requires its own tree.
 
@@ -605,7 +603,6 @@ The [switch reference](v151-switches.md) covers the earlier startup and cache se
 | `KIMI_KDA_LINEAR_FAST` | a linear-chain verify tree gets its KDA op list from one warp vote (`include/kimi_kda_tree_dfs.cuh`) | yes | — |
 | `KIMI_KDA_DECODE_OPT` | `256`-thread split-chain decode KDA and commit log (`include/kimi_kda_tree_dfs_opt.cuh`) | yes | — |
 | `KIMI_PREFILL_KDA_SMEM_OPT` | prefill KDA intra-chunk kernel in `48 KiB`, two blocks per SM (`prefill/kda_wy_v7.cu`) | yes | — |
-| `KIMI_PREFILL_DOWN_TRANSPOSED` | prefill MoE Down writes fixed-point updates as `128 B` token-row segments (`prefill/moe_prefill_v7.cu`) | yes | — |
 | `KIMI_DSPARK_KV_ONE_CALL`, `KIMI_DSPARK_GQA_TILED`, `KIMI_DSPARK_EPILOGUE_FUSED` | drafter step: context K/V in the block's projection call, tiled window attention, fused residual add and norm (`dspark_tree/dspark_step_variants.h`) | yes | — |
 | `KIMI_C1_RESIDUAL_FUSED` | one-stream sharded pass fuses the attention and dense-FFN residual adds into the all-reduce epilogues (`src/c1_residual_fusion.h`) | yes | — |
 | `KIMI_C1_SHORT_UNFUSED` | short one-stream FP32 steps (up to `12` rows, `2,048` tokens) fold the top-16 experts before the all-reduce (`include/kimi_kernels.cuh`) | yes | — |
@@ -639,7 +636,7 @@ With `KIMI_MLA_MIRROR_COMPACT=0` the mirror window is `2,304` to `16,384` tokens
 context it cut the step by `3.4 ms`). Both bounds of the window are part of the startup agreement, and the ranks vote
 on the memory plan before they allocate the scheduler.
 
-Chain `1` of the fused decode kernels (`KIMI_STATIC_ROW_FUSE_FB`) stays at `0`: it is slower on steps of `8` or more
+Chain `1` of the fused decode kernels is not built: it was slower on steps of `8` or more
 rows. `KIMI_REPL_HEAD_DEMOTE`, `KIMI_PARTIAL_TIP_CACHE` and `KIMI_COALESCE_COLD_PREFIX` defaulted to `0` in `v1.5.2`
 ([running.md](running.md#release-build-settings)) and default to `1` since the `v1.6.0` prefix-cache fixes.
 `kimi-serve` accepts a prefix hit that ends inside a page, which only `KIMI_PARTIAL_TIP_CACHE` produces, and resumes

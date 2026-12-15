@@ -127,7 +127,7 @@ int main(){
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'b18'
     for mode in range(4):
-        flags = ['-DKIMI_AST_ALTO=2']
+        flags = []
         for bit, name in enumerate(('ALTO', 'FINCH')):
             if mode & (1 << bit):
                 flags.append(f'-DKIMI_B18_{name}=1')

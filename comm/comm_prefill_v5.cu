@@ -4882,9 +4882,7 @@ void prefill_postwht_scatter_send_split_kernel(
     const uint32_t* __restrict__ sign_ok, const uint32_t* __restrict__ sign_mask,
     uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
     uint32_t col_off, uint32_t slice_cols, uint32_t discard_accum, uint32_t pslot
-#if KIMI_AST_ZPACK
     , const uint32_t* __restrict__ zip_sums
-#endif
     )
 {
     if (mem.loopback_mode != 0u || !accum_q14 || !sign_ok || !sign_mask ||
@@ -4916,13 +4914,9 @@ void prefill_postwht_scatter_send_split_kernel(
     a.ranks       = mem.ranks;
     a.discard     = discard_accum;
     a.split_rows  = split_rows;
-#if KIMI_AST_ZPACK
     // On clip, wipe and the ordinary fallback have already produced complete plain Q14.
     kimi::postwht_pack_rows<4u>(a, blockIdx.x * 8u + (threadIdx.x >> 5u), gridDim.x * 8u,
                                 a.sign_mask ? zip_sums : nullptr);
-#else
-    kimi::postwht_pack_rows<4u>(a, blockIdx.x * 8u + (threadIdx.x >> 5u), gridDim.x * 8u);
-#endif
     __syncthreads();
     publish_split_col_scat_last_cta(mem, pslot, total_rows, split_rows, total_cols, col_off, slice_cols, target_gen);
 }
@@ -5064,29 +5058,18 @@ void kimi_comm_v5_prefill_row_col_scatter_send_f32_split(
     prefill_check_cuda_err(mem, pre);
 }
 
-#if KIMI_AST_ZPACK
 void kimi_ast_postwht_zip_send_split(
     const CommV5DevMem* mem, const float* accum_q14,
     const uint32_t* sign_ok, const uint32_t* sign_mask,
     uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
     uint32_t col_off, uint32_t slice_cols, uint32_t discard_accum,
     uint32_t prefill_slot, cudaStream_t stream, const uint32_t* zip_sums)
-#else
-void kimi_comm_v5_prefill_postwht_scatter_send_split(
-    const CommV5DevMem* mem, const float* accum_q14,
-    const uint32_t* sign_ok, const uint32_t* sign_mask,
-    uint32_t total_rows, uint32_t split_rows, uint32_t total_cols,
-    uint32_t col_off, uint32_t slice_cols, uint32_t discard_accum,
-    uint32_t prefill_slot, cudaStream_t stream)
-#endif
 {
     if (split_rows == 0u || split_rows >= total_rows) {
-#if KIMI_AST_ZPACK
         if (zip_sums) {
             if (mem && mem->ctl) kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
             return;
         }
-#endif
         kimi_comm_v5_prefill_postwht_scatter_send(mem, accum_q14, sign_ok, sign_mask, total_rows, total_cols,
                                                   col_off, slice_cols, discard_accum, prefill_slot, stream);
         return;
@@ -5110,14 +5093,11 @@ void kimi_comm_v5_prefill_postwht_scatter_send_split(
     kimi_comm_v5::prefill_postwht_scatter_send_split_kernel<<<prefill_grid(mem, tiles), 256, 0, stream>>>(
         *mem, reinterpret_cast<const int32_t*>(accum_q14), sign_ok, sign_mask,
         total_rows, split_rows, total_cols, col_off, slice_cols, discard_accum ? 1u : 0u, prefill_slot
-#if KIMI_AST_ZPACK
         , zip_sums
-#endif
         );
     prefill_check_cuda_err(mem, pre);
 }
 
-#if KIMI_AST_ZPACK
 void kimi_comm_v5_prefill_postwht_scatter_send_split(
     const CommV5DevMem* mem, const float* accum_q14,
     const uint32_t* sign_ok, const uint32_t* sign_mask,
@@ -5128,7 +5108,6 @@ void kimi_comm_v5_prefill_postwht_scatter_send_split(
     kimi_ast_postwht_zip_send_split(mem, accum_q14, sign_ok, sign_mask, total_rows, split_rows, total_cols,
                                    col_off, slice_cols, discard_accum, prefill_slot, stream, nullptr);
 }
-#endif
 
 void kimi_comm_v5_prefill_row_col_owner_reduce_f32_split(
     const CommV5DevMem* mem, float* owner_out_f32,

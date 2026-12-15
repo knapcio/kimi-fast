@@ -5,10 +5,6 @@
 #include "dspark_margin_math.cuh"
 #include "dspark_passes.h"
 #include "d2_sibling.h"
-#include "deep_chain.hpp"
-#if KIMI_DSPARK_CTX_WITH_TIP
-#include "tip_window_copy.hpp"
-#endif
 #include "../include/kimi_loader.h"
 
 #include <algorithm>
@@ -48,9 +44,6 @@ void fill_weights_from_loaded(
     // A compacted head holds only the TP6 rows [fc_row0, fc_row0 + fc_rows); the caller sets the matching
     // fc_out_offset / fc_out_count and the sharded fc_allgather_fn (dspark_tree_init validates them).
     out.fc_rows_sliced = loaded.fc_sliced() ? 1u : 0u;
-#if KIMI_DSPARK_FC_W6A8
-    out.fc_w6          = loaded.fc_w6 ? 1u : 0u;
-#endif
     out.hidden_norm    = loaded.hidden_norm;
     out.final_norm     = loaded.final_norm;
     out.conf_w         = loaded.conf_w;
@@ -146,19 +139,10 @@ static inline bool pass2_root_in_band(float root_top1) {
 // ============================================================================
 struct SingleDraftResult {
     DSparkDraftTree tree;
-#if KIMI_TREE_D2_SIBLING
-    uint32_t sibling_plus_one;
-#endif
 };
 
 struct DSparkTreeCtx {
-#if KIMI_TREE_D2_SIBLING
-    bool reserve_d2_sibling = true;
-#endif
     DSparkWeightsRef w{};
-#if KIMI_TREE_DEEP_CHAIN
-    bool continuation_taps = false;
-#endif
     uint32_t max_kv_len = DSPARK_SLIDING_WINDOW;
     uint32_t kv_committed = 0u;
     uint32_t kv_min_pos = 0u;
@@ -172,19 +156,9 @@ struct DSparkTreeCtx {
     __nv_bfloat16* d_k_cache[DSPARK_NUM_LAYERS] = {};
     __nv_bfloat16* d_v_cache[DSPARK_NUM_LAYERS] = {};
 
-#if KIMI_DSPARK_CTX_WITH_TIP
-    kimi::dspark::TipDirectory tip_directory;
-    kimi::dspark::TipRange resident;
-    __nv_bfloat16* tip_storage = nullptr;
-    size_t tip_elems() const { return size_t(2 * DSPARK_NUM_LAYERS) * DSPARK_SLIDING_WINDOW * kv_dim; }
-#endif
 
     void record_ingest(uint32_t start, uint32_t end) {
-#if KIMI_DSPARK_CTX_WITH_TIP
-        resident.wrote(start, end, max_kv_len);
-#else
         (void)start;
-#endif
         kv_committed = end;
     }
 
@@ -297,9 +271,6 @@ struct DSparkTreeCtx {
     };
     GraphCache single_graphs, batch_graphs;
     void release() {
-#if KIMI_DSPARK_CTX_WITH_TIP
-        if (tip_storage) cudaFree(tip_storage);
-#endif
         single_graphs.clear();
         batch_graphs.clear();
         for (uint32_t l = 0; l < DSPARK_NUM_LAYERS; l++) {
@@ -341,12 +312,10 @@ struct DSparkTreeCtx {
     }
 };
 
-#if KIMI_AST_STAGE_CREDIT
 #include "ast_resident_head.h"
 uint64_t kimi::dspark::resident_head_bytes(const DSparkTreeCtx* c,uint32_t expected) {
     return packed_head_payload(c,expected);
 }
-#endif
 
 // Rank-local health check: free on the happy path, fail-closed (peers wake) on any local error.
 static KimiFastStatus check_draft(const DSparkTreeCtx* ctx, KimiFastStatus status) {
@@ -476,10 +445,6 @@ static KimiFastStatus launch_draft_graph(DSparkTreeCtx* ctx, DSparkTreeCtx::Grap
     const bool callbacks = ctx->w.fc_allgather_fn || ctx->w.allreduce_fn || ctx->w.shortlist_merge_fn;
     uint8_t use_graph = allow_graph && stream && stream != cudaStreamLegacy && stream != cudaStreamPerThread &&
                         (!callbacks || (ctx->w.callbacks_graph_safe && ctx->w.agree_batch_launch && ctx->w.check_draft_status));
-#if KIMI_TREE_DEEP_CHAIN
-    const bool eager_on_miss = &cache == &ctx->single_graphs && ctx->continuation_taps;
-    if (&cache == &ctx->single_graphs) ctx->continuation_taps = false;
-#endif
     cudaGraphExec_t exec = use_graph ? find_draft_graph(cache, key) : nullptr;
     if (exec) {
         if (status != KIMI_FAST_OK) {
@@ -491,9 +456,6 @@ static KimiFastStatus launch_draft_graph(DSparkTreeCtx* ctx, DSparkTreeCtx::Grap
         if (status == KIMI_FAST_OK) ++cache.replays;
         return status;
     }
-#if KIMI_TREE_DEEP_CHAIN
-    if (eager_on_miss) use_graph = 0u;
-#endif
     cudaGraphExec_t cold = nullptr;
     if (status == KIMI_FAST_OK && use_graph) {
         try {
@@ -553,33 +515,19 @@ static KimiFastStatus run_dspark_backbone(
     bool record_events,
     cudaStream_t stream,
     const kimi::dspark::DSparkGraphState* state = nullptr
-#if KIMI_TREE_DEEP_CHAIN
-    , uint32_t first_output = 0u
-#endif
     )
 {
     using namespace kimi::dspark;
     uint32_t M_blk = num_branches * branch_len;
     if (M_blk == 0u || M_blk > MAX_BLK_ROWS) return KIMI_FAST_ERR_INVALID_ARG;
-#if KIMI_TREE_DEEP_CHAIN
-    if (first_output >= M_blk) return KIMI_FAST_ERR_INVALID_ARG;
-    const uint32_t out_rows = M_blk - first_output;
-#else
     const uint32_t out_rows = M_blk;
-#endif
 
     const auto* positions = state ? state->blk_pos : ctx->d_blk_pos;
     if (!state) {
         std::memcpy(ctx->h_blk_toks, blk_toks_host, M_blk * sizeof(uint32_t));
         std::memcpy(ctx->h_blk_pos,  blk_pos_host,  M_blk * sizeof(uint32_t));
-#if KIMI_TREE_DEEP_CHAIN
-        if (cudaMemcpyAsync(ctx->d_blk_toks, ctx->h_blk_toks, M_blk * sizeof(uint32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(ctx->d_blk_pos, ctx->h_blk_pos, M_blk * sizeof(uint32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess)
-            return KIMI_FAST_ERR_CUDA;
-#else
         cudaMemcpyAsync(ctx->d_blk_toks, ctx->h_blk_toks, M_blk * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(ctx->d_blk_pos,  ctx->h_blk_pos,  M_blk * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
-#endif
     }
 
     // Embed lookup for block tokens -> d_x [M_blk, 7168] BF16
@@ -688,12 +636,6 @@ static KimiFastStatus run_dspark_backbone(
     __nv_bfloat16* x_norm_dst      = ctx->d_x_norm;
     auto* head_q = ctx->d_x_q;
     auto* head_s = ctx->d_x_s;
-#if KIMI_TREE_DEEP_CHAIN
-    x_out_in += uint64_t(first_output) * DSPARK_HIDDEN;
-    x_norm_dst += uint64_t(first_output) * DSPARK_HIDDEN;
-    head_q += uint64_t(first_output) * DSPARK_HIDDEN;
-    head_s += uint64_t(first_output) * (DSPARK_HIDDEN / 32u);
-#endif
     uint32_t*      short_ids_dst   = ctx->d_short_ids;
     float*         short_vals_dst  = ctx->d_short_vals;
     float*         short_lse_dst   = ctx->d_short_lse;
@@ -792,11 +734,6 @@ static KimiFastStatus run_dspark_fc_project(
         const uint8_t* w_slice = ctx->w.w_fc + row0 * ctx->fc_in;
         const uint8_t* s_slice = ctx->w.s_fc + row0 * (ctx->fc_in >> 5u);
         Mxfp8Seg fc_seg = {w_slice, s_slice, ctx->d_tp_tmp, ctx->w.fc_out_count, 0u};
-#if KIMI_DSPARK_FC_W6A8
-        if (ctx->w.fc_w6) {  // sliced W6 rows (init requires fc_rows_sliced): row0 == 0
-            launch_dspark_w6a8_gemv(ctx->d_tap_q, ctx->d_tap_s, &fc_seg, 1u, rows, ctx->fc_in, stream, M_dev);
-        } else
-#endif
         launch_dspark_mxfp8_gemv(ctx->d_tap_q, ctx->d_tap_s, &fc_seg, 1u, rows, ctx->fc_in, stream, M_dev);
         int rc = ctx->w.fc_allgather_fn(ctx->w.fc_allgather_user, ctx->d_tp_tmp,
                                         ctx->w.fc_out_count, ctx->d_ctx_bf16, rows, stream);
@@ -861,92 +798,6 @@ static KimiFastStatus read_single_draft_tree(DSparkTreeCtx* ctx, cudaStream_t st
     return check_draft(ctx, err == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_CUDA);
 }
 
-#if KIMI_TREE_DEEP_CHAIN
-namespace kimi::dspark {
-void deep_builder_limits(uint32_t& rows, uint32_t& depth, float& survival) {
-    rows = KIMI_TREE_DEEP_CHAIN_MAX_ROWS;
-    depth = KIMI_TREE_DEEP_CHAIN_MAX_DEPTH;
-    survival = KIMI_TREE_DEEP_CHAIN_CONT_Q;
-}
-
-KimiFastStatus continue_chain(DSparkTreeCtx* ctx, const DeepFit& fit, uint32_t depth,
-                              DSparkDraftTree& prefix, cudaStream_t stream) {
-    const uint32_t block = ctx->w.block_size;
-    if (prefix.num_nodes != block + 1u || depth <= block || depth > 2u * block ||
-        depth >= MAX_BLK_ROWS) return KIMI_FAST_ERR_INVALID_ARG;
-    // Replay the actual top-1 prefix as ephemeral causal rows. Only the original committed
-    // positions exist in the ring: ingest zero taps and keep its end at the first anchor.
-    uint32_t tokens[MAX_BLK_ROWS], pos[MAX_BLK_ROWS];
-    for (uint32_t i = 0; i < depth; ++i) {
-        tokens[i] = i <= block ? prefix.tokens[i] : ctx->w.mask_token_id;
-        pos[i] = prefix.root_kv_len + i;
-    }
-    auto rc = run_dspark_backbone(ctx, 0u, prefix.root_kv_len, prefix.root_kv_len,
-                                  tokens, pos, 1u, depth, false, stream, nullptr, block);
-    if (rc != KIMI_FAST_OK) return check_draft(ctx, rc);
-    GpuTreeBuildParams gp{};
-    gp.root_token = tokens[block];
-    gp.root_kv_len = pos[block];
-    gp.block_size = gp.depth_D = depth - block;
-    gp.budget_B = gp.depth_D + 1u;
-    gp.width_W = 1;
-    gp.full_vocab = ctx->w.full_vocab;
-    gp.use_conf = gp.adaptive = gp.use_margin_irls = 1u;
-    gp.irls_slope = fit.slope;
-    for (unsigned i = 0; i < DSPARK_IRLS_NUM_BINS; ++i) gp.irls_intercepts[i] = deep_intercept(fit, block + i);
-    launch_dspark_build_spectree_gpu(gp, ctx->d_short_ids, ctx->d_short_vals,
-        ctx->w.markov_w1, ctx->w.markov_w2, ctx->w.conf_w, ctx->d_base_conf, &ctx->d_out_tree->tree, stream);
-    rc = read_single_draft_tree(ctx, stream, false);
-    if (rc != KIMI_FAST_OK) return rc;
-    const auto& tail = ctx->h_out_tree->tree;
-    if (tail.num_nodes <= 1u) return KIMI_FAST_OK;
-    // The local root is the original leaf. Its incoming edge belongs to the first block.
-    prefix.parent_top1_tok[block] = tail.parent_top1_tok[0];
-    prefix.parent_cal_prob[block] = tail.parent_cal_prob[0];
-    prefix.parent_margin[block] = tail.parent_margin[0];
-    prefix.parent_feature[block] = tail.parent_feature[0];
-    for (uint32_t j = 1; j < tail.num_nodes; ++j) copy_chain_node(prefix, block + j, tail, j, tail.draft_prob[j]);
-    prefix.num_nodes = block + tail.num_nodes;
-    return KIMI_FAST_OK;
-}
-
-void expect_continuation_taps(DSparkTreeCtx* ctx) {
-    ctx->continuation_taps = true;
-}
-
-// Independent full-head replay and scalar Markov queries for the single-GPU regression.
-bool check_suffix(DSparkTreeCtx* ctx, const DeepFit& fit, const DSparkDraftTree& chain, cudaStream_t stream) {
-    const unsigned block = ctx->w.block_size, depth = chain.num_nodes - 1u;
-    if (depth <= block || depth >= MAX_BLK_ROWS) return false;
-    uint32_t tokens[MAX_BLK_ROWS], positions[MAX_BLK_ROWS];
-    MarkovQuery queries[DSPARK_BLOCK_SIZE];
-    for (unsigned d = 0; d < depth; ++d) {
-        tokens[d] = d <= block ? chain.tokens[d] : ctx->w.mask_token_id;
-        positions[d] = chain.root_kv_len + d;
-        if (d >= block) queries[d - block] = {d, chain.tokens[d]};
-    }
-    if (run_dspark_backbone(ctx, 0, chain.root_kv_len, chain.root_kv_len, tokens, positions, 1, depth,
-                            false, stream) != KIMI_FAST_OK ||
-        eval_markov_queries(ctx, queries, depth - block, stream) != KIMI_FAST_OK) return false;
-    for (unsigned d = 0; d < depth; ++d) {
-        float feature = chain.parent_feature[d];
-        if (d >= block) {
-            const unsigned row = d - block, k = row * DSPARK_TOPK_PER_PARENT;
-            const float margin = dspark_extract_top2_margin(ctx->h_mk_logits[k], ctx->h_mk_logits[k + 1u]);
-            feature = dspark_margin_feature(ctx->h_mk_conf[row], margin);
-            if (ctx->h_mk_ids[k] != chain.tokens[d + 1u] ||
-                !(std::abs(feature - chain.parent_feature[d]) < 0.001f)) return false;
-        }
-        const float q = dspark_irls_predict_raw(feature, 0, fit.slope, &fit.intercepts[std::min(d, 6u)]);
-        const float edge = std::clamp(q, 1e-4f, 0.9999f);
-        if (chain.parent_top1_tok[d] != chain.tokens[d + 1u] ||
-            !(std::abs(q - chain.parent_cal_prob[d]) < 1e-5f) ||
-            !(std::abs(edge - chain.draft_prob[d + 1u]) < 1e-5f)) return false;
-    }
-    return true;
-}
-}  // namespace kimi::dspark
-#endif
 
 static void set_graph_tree(kimi::dspark::DSparkGraphState& h,
                            const kimi::dspark::GpuTreeBuildParams& gp,
@@ -1001,9 +852,6 @@ static KimiFastStatus draft_step_impl(
     gp.block_size  = active_M;
     gp.full_vocab  = ctx->w.full_vocab;
     gp.use_conf    = use_conf ? 1u : 0u;
-#if KIMI_TREE_D2_SIBLING
-    gp.reserve_d2_sibling = ctx->reserve_d2_sibling ? &ctx->d_out_tree->sibling_plus_one : nullptr;
-#endif
     gp.adaptive    = cfg.adaptive ? 1u : 0u;
     if (cfg.verify_mode != DSPARK_VERIFY_GREEDY && cfg.temperature > 0.0f && std::isfinite(cfg.temperature)) {
         gp.gumbel_temp    = cfg.temperature;
@@ -1274,15 +1122,6 @@ void kimi::dspark::enable_margin_irls(DSparkTreeCtx* ctx, uint32_t enable, uint3
 // ============================================================================
 extern "C" {
 
-#if KIMI_TREE_D2_SIBLING
-void dspark_tree_enable_d2_sibling(DSparkTreeCtx* ctx, bool enabled) {
-    ctx->reserve_d2_sibling = enabled;
-}
-
-uint32_t dspark_tree_reserved_d2_token(const DSparkTreeCtx* ctx) {
-    return ctx->reserve_d2_sibling ? ctx->h_out_tree->sibling_plus_one : 0u;
-}
-#endif
 
 DSparkDraftConfig dspark_tree_default_config(void) {
     DSparkDraftConfig c{};
@@ -1419,13 +1258,6 @@ KimiFastStatus dspark_tree_init(
         delete ctx;
         return KIMI_FAST_ERR_INVALID_ARG;
     }
-#if KIMI_DSPARK_FC_W6A8
-    // W6 w_fc tiles hold only the TP6 rows (the engine requantizes the compacted head).
-    if (ctx->w.fc_w6 && (!ctx->w.fc_rows_sliced || (ctx->w.local_fc_in & 63u) != 0u)) {
-        delete ctx;
-        return KIMI_FAST_ERR_INVALID_ARG;
-    }
-#endif
 
     ctx->max_kv_len  = max_kv_len ? max_kv_len : DSPARK_SLIDING_WINDOW;
     ctx->q_dim       = ctx->w.local_q_heads * DSPARK_HEAD_DIM;
@@ -1550,9 +1382,6 @@ KimiFastStatus dspark_tree_init(
 
 void dspark_tree_reset(DSparkTreeCtx* ctx) {
     if (!ctx) return;
-#if KIMI_DSPARK_CTX_WITH_TIP
-    ctx->resident = {};
-#endif
     ctx->kv_committed = 0u;
     ctx->kv_min_pos   = 0u;
 }
@@ -1562,59 +1391,6 @@ void dspark_tree_set_kv_min_pos(DSparkTreeCtx* ctx, uint32_t min_pos) {
     ctx->kv_min_pos = min_pos;
 }
 
-#if KIMI_DSPARK_CTX_WITH_TIP
-KimiFastStatus dspark_tree_reserve_tips(DSparkTreeCtx* ctx) {
-    if (!ctx || ctx->max_kv_len < DSPARK_SLIDING_WINDOW) return KIMI_FAST_ERR_INVALID_ARG;
-    if (ctx->tip_storage) return KIMI_FAST_OK;
-    size_t bytes = ctx->tip_directory.slots * ctx->tip_elems() * sizeof(*ctx->tip_storage);
-    return cudaMalloc(reinterpret_cast<void**>(&ctx->tip_storage), bytes) == cudaSuccess ? KIMI_FAST_OK : KIMI_FAST_ERR_OOM;
-}
-
-uint32_t dspark_tree_has_tip(const DSparkTreeCtx* ctx, uint64_t node, uint32_t end) {
-    return ctx && ctx->tip_directory.find(node, end) >= 0;
-}
-
-void dspark_tree_rewind_tip_range(DSparkTreeCtx* ctx, uint32_t pos) {
-    if (ctx) ctx->resident.wrote(pos, pos, ctx->max_kv_len);
-}
-
-KimiFastStatus dspark_tree_save_tip(DSparkTreeCtx* ctx, uint64_t* previous, uint64_t node,
-                                    uint32_t end, uint64_t incoming, cudaStream_t stream) {
-    if (!ctx || !ctx->tip_storage || !previous) return KIMI_FAST_ERR_INVALID_ARG;
-    auto rows = ctx->resident.at(end, DSPARK_SLIDING_WINDOW);
-    rows.first = std::max(rows.first, ctx->kv_min_pos);
-    const int slot = ctx->tip_directory.destination(node, rows, *previous, incoming);
-    if (slot >= 0) {
-        ctx->tip_directory.entries[slot] = {};
-        auto rc = kimi::dspark::copy_tip_planes(ctx->d_k_cache, ctx->d_v_cache, ctx->max_kv_len, ctx->kv_dim,
-            rows, ctx->tip_storage + size_t(slot) * ctx->tip_elems(), false, stream);
-        if (rc != cudaSuccess) return KIMI_FAST_ERR_CUDA;
-    }
-    // The stream also holds any final tap projections. Publish only after all
-    // writes to this snapshot have completed successfully.
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess)
-        return KIMI_FAST_ERR_CUDA;
-    if (slot >= 0) {
-        ctx->tip_directory.entries[slot] = {node, rows};
-        *previous = node;
-    }
-    return KIMI_FAST_OK;
-}
-
-KimiFastStatus dspark_tree_restore_tip(DSparkTreeCtx* ctx, uint64_t node, uint32_t end, cudaStream_t stream) {
-    if (!ctx) return KIMI_FAST_ERR_INVALID_ARG;
-    int slot = ctx->tip_directory.find(node, end);
-    if (slot < 0) return KIMI_FAST_OK;
-    auto rows = ctx->tip_directory.entries[slot].rows;
-    auto rc = kimi::dspark::copy_tip_planes(ctx->d_k_cache, ctx->d_v_cache, ctx->max_kv_len, ctx->kv_dim,
-        rows, ctx->tip_storage + size_t(slot) * ctx->tip_elems(), true, stream);
-    if (rc != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) return KIMI_FAST_ERR_CUDA;
-    ctx->resident = rows;
-    ctx->kv_min_pos = rows.first;
-    ctx->kv_committed = end;
-    return KIMI_FAST_OK;
-}
-#endif
 
 void dspark_tree_free(DSparkTreeCtx* ctx) {
     if (!ctx) return;
@@ -1719,32 +1495,6 @@ void dspark_tree_fc_kslice_state(
         DSPARK_HIDDEN, DSPARK_TAP_CONCAT, tap_idx * DSPARK_HIDDEN, mode, stream);
 }
 
-#if KIMI_DSPARK_FC_W6A8
-void dspark_tree_fc_w6_kslice_state(
-    const uint8_t* xq,
-    const uint8_t* xs,
-    const uint8_t* w6_fc_slice,
-    const uint8_t* s_fc_slice,
-    float* acc_f32,
-    __nv_bfloat16* out_bf16,
-    const KimiStepState* d_state,
-    uint32_t max_m,
-    uint32_t N_rows,
-    uint32_t tap_idx,
-    cudaStream_t stream)
-{
-    if (!xq || !xs || !w6_fc_slice || !s_fc_slice || !acc_f32 ||
-        max_m == 0u || N_rows == 0u || tap_idx >= DSPARK_NUM_TAPS) {
-        return;
-    }
-    const uint32_t mode = (tap_idx == 0u) ? 0u : ((tap_idx + 1u == DSPARK_NUM_TAPS) ? 2u : 1u);
-    if (mode == 2u && !out_bf16) return;
-    kimi::dspark::launch_dspark_w6a8_gemv_kslice(
-        xq, xs, w6_fc_slice, s_fc_slice, acc_f32, out_bf16,
-        d_state, max_m, N_rows,
-        DSPARK_HIDDEN, DSPARK_TAP_CONCAT, tap_idx * DSPARK_HIDDEN, mode, stream);
-}
-#endif
 
 KimiFastStatus dspark_tree_ingest_ctx_bf16(
     DSparkTreeCtx* ctx,
