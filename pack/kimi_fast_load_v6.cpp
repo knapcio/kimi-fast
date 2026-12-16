@@ -5,11 +5,13 @@
 //   Stage 3: Overlapped streaming XXH64 checksum verification (16+ GB/s/core > Gen5 NVMe!)
 // Strictly self-contained inside kimi-fast/pack/. Zero modifications outside pack/.
 #include "kimi_pack_v6.h"
+#include "kimi_routed_expert_shard.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -21,13 +23,263 @@
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <sys/stat.h>
 #include <thread>
+#include <unordered_map>
 #include <unistd.h>
 
 namespace kimi_v6 {
 
 namespace {
+
+bool validate_tp5_manifest(LoadedPackV6& pack, std::string& why) {
+    namespace shards = kimi::shards;
+    const auto& hdr = pack.header;
+    const bool compact = (hdr.flags & PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u;
+    const bool rotated = (hdr.flags & PACK_V6_FLAG_TP5_ROTATED_MOE) != 0u;
+    const bool with_moe = hdr.num_layers > 1u;
+    const bool with_draft = (hdr.flags & PACK_V6_FLAG_HAS_DSPARK) != 0u;
+    const uint32_t common_header[] = {hdr.version, hdr.precision_contract, hdr.world_size, hdr.start_layer,
+                                      hdr.num_layers, hdr.total_model_layers, hdr.flags};
+    Xxh64Stream common;
+    common.reset(0u);
+    common.update(common_header, sizeof(common_header));
+
+    const uint32_t units = shards::tp5_routed_units(hdr.rank).count;
+    const auto fixed = shards::full_expert_layout(units);
+    const size_t stride = compact ? shards::compact_expert_layout(units).record_bytes : fixed.record_bytes;
+    if (hdr.expert_stride_bytes != (rotated ? 0u : stride) ||
+        hdr.expert_scales_bytes != (rotated ? 0u : stride - 3u * fixed.code_bytes)) {
+        why = "invalid TP5 header expert stride";
+        return false;
+    }
+
+    std::array<uint32_t, SEC_MAX> sections;
+    sections.fill(UINT32_MAX);
+    for (uint32_t i = 0u; i < pack.sections.size(); ++i) {
+        const auto& s = pack.sections[i];
+        if (s.kind >= SEC_MAX || sections[s.kind] != UINT32_MAX || s.flags != 0u || s.logical_bytes == 0u ||
+            s.file_bytes - s.logical_bytes >= PACK_V6_DIRECT_ALIGN) {
+            why = "invalid or duplicate TP5 section";
+            return false;
+        }
+        sections[s.kind] = i;
+    }
+    const uint32_t dense_sec = sections[SEC_DENSE];
+    const uint32_t shared_sec = sections[SEC_SHARED_K2];
+    const uint32_t moe_sec = sections[SEC_MOE_K1P5];
+    const uint32_t vocab_sec = sections[SEC_VOCAB];
+    const uint32_t draft_sec = sections[SEC_DSPARK];
+    if (dense_sec == UINT32_MAX || vocab_sec == UINT32_MAX ||
+        (shared_sec != UINT32_MAX) != with_moe || (moe_sec != UINT32_MAX) != with_moe ||
+        (draft_sec != UINT32_MAX) != with_draft || sections[SEC_EMBED] != UINT32_MAX ||
+        sections[SEC_VISION] != UINT32_MAX) {
+        why = "TP5 sections do not match model flags";
+        return false;
+    }
+
+    std::unordered_map<std::string_view, const PackV6TensorDesc*> tensors;
+    std::vector<std::vector<const PackV6TensorDesc*>> by_section(pack.sections.size());
+    for (const auto& t : pack.tensors) {
+        if (t.name[0] == '\0' || !tensors.emplace(t.name, &t).second) {
+            why = std::string("empty or duplicate TP5 tensor name: ") + t.name;
+            return false;
+        }
+        by_section[t.section_idx].push_back(&t);
+    }
+    for (uint32_t i = 0u; i < by_section.size(); ++i) {
+        auto& ts = by_section[i];
+        std::sort(ts.begin(), ts.end(), [](const auto* a, const auto* b) {
+            return a->offset_in_section < b->offset_in_section;
+        });
+        const auto align = (i == moe_sec) ? PACK_V6_DIRECT_ALIGN : PACK_V6_TENSOR_ALIGN;
+        uint64_t end = 0u;
+        for (const auto* t : ts) {
+            const uint64_t next = (end + align - 1u) & ~(align - 1u);
+            if (t->offset_in_section != next || t->byte_len == 0u) {
+                why = std::string("unexpected TP5 tensor offset or overlap: ") + t->name;
+                return false;
+            }
+            end = t->offset_in_section + t->byte_len;
+        }
+        if (end != pack.sections[i].logical_bytes) {
+            why = "unclaimed bytes in a TP5 section";
+            return false;
+        }
+    }
+
+    uint32_t layer = PACK_V6_LAYER_VOCAB;
+    std::string prefix = "vocab.";
+    uint32_t sec = vocab_sec;
+    uint64_t offset = 0u;
+    uint64_t bytes = pack.sections[sec].logical_bytes;
+    auto expect = [&](const std::string& name, PackV6Dtype dtype, PackV6Layout layout, shards::Range owned,
+                      std::array<uint32_t, 4> shape, uint64_t len, bool replicated = false) {
+        const auto qualified = prefix + name;
+        auto it = tensors.find(qualified);
+        if (it != tensors.end()) {
+            const auto& t = *it->second;
+            if (t.section_idx == sec && t.layer_idx == layer && t.dtype == dtype && t.layout == layout &&
+                t.rank_row0 == owned.first && t.rank_rows == owned.count && t.byte_len == len &&
+                std::equal(shape.begin(), shape.end(), std::begin(t.dims)) && t.offset_in_section >= offset &&
+                t.offset_in_section - offset <= bytes && len <= bytes - (t.offset_in_section - offset)) {
+                if (replicated) {
+                    common.update(qualified.c_str(), qualified.size() + 1u);
+                    common.update(&t.xxh64, sizeof(t.xxh64));
+                }
+                tensors.erase(it);
+                return true;
+            }
+        }
+        why = "missing or invalid TP5 tensor " + qualified;
+        return false;
+    };
+    auto linear = [&](const char* name, uint32_t n, uint32_t k, shards::Range owned, bool replicated = false) {
+        return expect(std::string(name) + ".w", DTYPE_MXFP8_L1_W, LAYOUT_L1_TILE_8X64, owned,
+                      {n, k}, uint64_t(n) * k, replicated) &&
+               expect(std::string(name) + ".s", DTYPE_MXFP8_SCALE, LAYOUT_ROW_MAJOR, owned,
+                      {n, k / 32u}, uint64_t(n) * (k / 32u), replicated);
+    };
+    auto bf16 = [&](const char* name, uint32_t n, uint32_t k = 0u) {
+        return expect(name, DTYPE_BF16, LAYOUT_ROW_MAJOR, {0u, n}, {n, k}, uint64_t(n) * std::max(k, 1u) * 2u, true);
+    };
+    const auto vocab = shards::vocab_rows(5u, hdr.rank);
+    if (!expect("embed_tokens", DTYPE_BF16, LAYOUT_ROW_MAJOR, vocab, {vocab.count, KIMI_HIDDEN},
+                uint64_t(vocab.count) * KIMI_HIDDEN * 2u) ||
+        !linear("lm_head", vocab.count, KIMI_HIDDEN, vocab) || !bf16("norm", KIMI_HIDDEN) ||
+        !bf16("output_attn_res_norm", KIMI_HIDDEN) || !bf16("output_attn_res_proj", KIMI_HIDDEN)) return false;
+
+    const auto heads = shards::attention_heads(5u, hdr.rank);
+    const uint32_t packed = shards::packed_attention_heads(5u, hdr.rank);
+    const uint32_t width = packed * KIMI_HEAD_DIM;
+    const shards::Range attn{heads.first * KIMI_HEAD_DIM, heads.count * KIMI_HEAD_DIM};
+    const auto down = shards::routed_down_rows(5u, hdr.rank);
+    const auto up = shards::routed_up_rows(5u, hdr.rank);
+    const auto router = shards::router_rows(5u, hdr.rank);
+    const auto shared = shards::shared_channels(5u, hdr.rank);
+    const auto shared_bytes = shards::shared_k2_weight_bytes(shared.count);
+    constexpr uint64_t dense_align = PACK_V6_TENSOR_ALIGN;
+    uint64_t dense_end = 0u;
+    for (layer = 0u; layer < hdr.num_layers; ++layer) {
+        const auto& m = pack.layers[layer];
+        const bool mla = ((layer + 1u) % 4u == 0u || layer + 1u == KIMI_NUM_LAYERS);
+        const bool is_dense = layer == 0u;
+        if (m.layer_idx != layer || m.is_dense_ffn != uint32_t(is_dense) || m.is_mla != uint32_t(mla) ||
+            m.has_moe != uint32_t(!is_dense) || m.dense_sec != dense_sec ||
+            m.dense_off != ((dense_end + dense_align - 1u) & ~(dense_align - 1u)) ||
+            m.dense_off > pack.sections[dense_sec].logical_bytes ||
+            m.dense_bytes == 0u || m.dense_bytes > pack.sections[dense_sec].logical_bytes - m.dense_off) {
+            why = "invalid TP5 layer metadata at layer " + std::to_string(layer);
+            return false;
+        }
+        dense_end = m.dense_off + m.dense_bytes;
+        prefix = (layer < 10u ? "L0" : "L") + std::to_string(layer) + ".";
+        sec = dense_sec;
+        offset = m.dense_off;
+        bytes = m.dense_bytes;
+        for (const char* n : {"input_ln", "post_attn_ln", "attn_res_norm", "attn_res_proj", "mlp_res_norm", "mlp_res_proj"}) {
+            if (!bf16(n, KIMI_HIDDEN)) return false;
+        }
+        if (!linear("o_proj", KIMI_HIDDEN, width, {0u, KIMI_HIDDEN})) return false;
+        if (mla) {
+            if (!linear("q_a", 1536u, KIMI_HIDDEN, {0u, 1536u}, true) || !bf16("q_ln", 1536u) ||
+                !linear("q_b", packed * 192u, 1536u, {heads.first * 192u, heads.count * 192u}) ||
+                !linear("kv_a", 576u, KIMI_HIDDEN, {0u, 576u}, true) || !bf16("kv_ln", KIMI_KV_LATENT) ||
+                !linear("kv_b", packed * 256u, KIMI_KV_LATENT, {heads.first * 256u, heads.count * 256u}) ||
+                !expect("w_uk", DTYPE_BF16, LAYOUT_ROW_MAJOR, heads, {packed, 128u, 512u}, packed * 128ull * 512u * 2u) ||
+                !expect("w_uv", DTYPE_BF16, LAYOUT_WUV_COALESCED, heads, {packed, 256u, 128u, 2u}, packed * 256ull * 128u * 4u) ||
+                !linear("g_proj", width, KIMI_HIDDEN, attn) || !linear("idx_wq", 4096u, 1536u, {0u, 4096u}, true) ||
+                !linear("idx_wk", 128u, KIMI_HIDDEN, {0u, 128u}, true) || !linear("idx_w", 32u, KIMI_HIDDEN, {0u, 32u}, true) ||
+                !bf16("idx_kn_w", 128u) || !bf16("idx_kn_b", 128u)) return false;
+        } else {
+            if (!linear("qkvg", 4u * width, KIMI_HIDDEN, {attn.first, 4u * attn.count}) ||
+                !linear("f_a", 128u, KIMI_HIDDEN, {0u, 128u}, true) || !linear("f_b", width, 128u, attn) ||
+                !linear("b", packed, KIMI_HIDDEN, heads) || !bf16("o_norm", KIMI_HEAD_DIM) ||
+                !expect("dt_bias", DTYPE_F32, LAYOUT_ROW_MAJOR, attn, {width}, width * 4u) ||
+                !expect("a_log", DTYPE_F32, LAYOUT_ROW_MAJOR, heads, {packed}, packed * 4u)) return false;
+            for (const char* n : {"conv_q", "conv_k", "conv_v"}) {
+                if (!expect(n, DTYPE_BF16, LAYOUT_ROW_MAJOR, attn, {width, 4u}, width * 8u)) return false;
+            }
+        }
+        if (is_dense) {
+            const auto ff = shards::dense_channels(5u, hdr.rank);
+            const auto padded = shards::packed_dense_channels(5u, hdr.rank);
+            if (!linear("mlp_gate", padded, KIMI_HIDDEN, ff) || !linear("mlp_up", padded, KIMI_HIDDEN, ff) ||
+                !linear("mlp_down", KIMI_HIDDEN, padded, {0u, KIMI_HIDDEN})) return false;
+            continue;
+        }
+
+        if (m.router_row0 != router.first || m.router_rows != router.count || m.down_row0 != down.first ||
+            m.down_rows != down.count || m.up_row0 != up.first || m.up_rows != up.count ||
+            m.shared_sec != shared_sec || m.shared_bytes != shared_bytes || m.moe_sec != moe_sec) {
+            why = "invalid TP5 routed layer ownership at layer " + std::to_string(layer);
+            return false;
+        }
+        if (!expect("router_w", DTYPE_BF16, LAYOUT_ROW_MAJOR, router, {router.count, KIMI_HIDDEN},
+                    uint64_t(router.count) * KIMI_HIDDEN * 2u) ||
+            !expect("router_bias", DTYPE_F32, LAYOUT_ROW_MAJOR, router, {router.count}, router.count * 4u) ||
+            !bf16("routed_norm", 3584u) || !linear("down_proj", down.count, KIMI_HIDDEN, down) ||
+            !linear("up_proj", up.count, 3584u, up)) return false;
+
+        sec = shared_sec;
+        offset = m.shared_off;
+        bytes = m.shared_bytes;
+        if (!expect("shared_k2", DTYPE_TRELLIS_K2, LAYOUT_SHARED_K2_TP5_PROBE, shared,
+                    {uint32_t(shared_bytes)}, shared_bytes)) return false;
+
+        const uint32_t blocks = rotated ? shards::tp5_routed_units(hdr.rank, layer).count : units;
+        const auto record = uint32_t(compact ? shards::compact_expert_layout(blocks).record_bytes
+                                             : shards::full_expert_layout(blocks).record_bytes);
+        const uint32_t tail = compact ? kimi::moe_cs::kSignTailBytes : 0u;
+        const auto layout = compact ? LAYOUT_MOE_CS_TP5_PROBE : LAYOUT_MOE_FULL_TP5_PROBE;
+        sec = moe_sec;
+        offset = m.moe_off;
+        bytes = m.moe_bytes;
+        const uint64_t wanted = uint64_t(KIMI_EXPERTS) * record + tail;
+        if (bytes != wanted) {
+            why = "invalid TP5 expert layer length at layer " + std::to_string(layer);
+            return false;
+        }
+        if (!expect("moe_k1p5", DTYPE_TRELLIS_K1P5, layout, {0u, KIMI_EXPERTS},
+                    {KIMI_EXPERTS, record, tail}, wanted)) return false;
+    }
+
+    // The target boot may retain a draft section for a subsequent speculative decode run.
+    // Its tensor shapes must also match the five-rank geometry before use.
+    if (with_draft) {
+        sec = draft_sec;
+        offset = 0u;
+        bytes = pack.sections[sec].logical_bytes;
+        layer = PACK_V6_LAYER_DSPARK;
+        prefix = "dspark.";
+        if (!linear("fc", KIMI_HIDDEN, 35840u, {0u, KIMI_HIDDEN}, true) || !bf16("hidden_norm", KIMI_HIDDEN) ||
+            !bf16("final_norm", KIMI_HIDDEN) || !bf16("markov_w1", KIMI_VOCAB, 512u) ||
+            !bf16("markov_w2", KIMI_VOCAB, 512u)) return false;
+        if (tensors.count("dspark.conf_w") && !bf16("conf_w", 1u, 7680u)) return false;
+        if (tensors.count("dspark.conf_b") && !bf16("conf_b", 1u)) return false;
+        const auto q = shards::draft_q_heads(5u, hdr.rank);
+        const auto kv = shards::draft_kv_heads(5u, hdr.rank);
+        const auto ff = shards::draft_intermediate(5u, hdr.rank);
+        for (uint32_t d = 0u; d < 5u; ++d) {
+            prefix = "dspark.L" + std::to_string(d) + ".";
+            if (!bf16("input_ln", KIMI_HIDDEN) || !bf16("post_ln", KIMI_HIDDEN) ||
+                !bf16("q_norm", 64u) || !bf16("k_norm", 64u) ||
+                !linear("q_proj", q.count * 64u, KIMI_HIDDEN, {q.first * 64u, q.count * 64u}) ||
+                !linear("k_proj", kv.count * 64u, KIMI_HIDDEN, {kv.first * 64u, kv.count * 64u}) ||
+                !linear("v_proj", kv.count * 64u, KIMI_HIDDEN, {kv.first * 64u, kv.count * 64u}) ||
+                !linear("o_proj", KIMI_HIDDEN, q.count * 64u, {0u, KIMI_HIDDEN}) ||
+                !linear("gate", ff.count, KIMI_HIDDEN, ff) || !linear("up", ff.count, KIMI_HIDDEN, ff) ||
+                !linear("down", KIMI_HIDDEN, ff.count, {0u, KIMI_HIDDEN})) return false;
+        }
+    }
+    if (!tensors.empty() || dense_end != pack.sections[dense_sec].logical_bytes) {
+        why = "unexpected tensor or trailing dense bytes in TP5 manifest";
+        return false;
+    }
+    pack.tp5_common_xxh64 = common.digest();
+    return true;
+}
 
 void ensure_cuda_init() {
     static std::once_flag cu_once;
@@ -224,6 +476,7 @@ const void* LoadedPackV6::tensor_ptr(const char* name) const {
 }
 
 void LoadedPackV6::clear() {
+    tp5_common_xxh64 = 0u;
     section_bufs.clear();
     tensors.clear();
     layers.clear();
@@ -292,7 +545,7 @@ bool load_pack_v6(const std::string& path,
     };
 
     // 1. Open buffered fd for header/manifest & fstat
-    int fd_buf = ::open(path.c_str(), O_RDONLY);
+    int fd_buf = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd_buf < 0) {
         return fail("Failed to open " + path + ": " + std::strerror(errno));
     }
@@ -327,6 +580,29 @@ bool load_pack_v6(const std::string& path,
     if (hdr.precision_contract != PACK_V6_PRECISION_CONTRACT) return fail("Precision contract mismatch");
     if (xxh64(&hdr, offsetof(PackV6Header, header_xxh64), 0) != hdr.header_xxh64) {
         return fail("Header XXH64 checksum mismatch");
+    }
+    const bool tp5 = (hdr.flags & PACK_V6_FLAG_TP5_EXPERIMENT) != 0u;
+    if (opts.tp5_rank == UINT32_MAX && opts.tp5_layers != 0u) {
+        return fail("A TP5 layer count requires a valid TP5 rank");
+    }
+    if (tp5 != (opts.tp5_rank != UINT32_MAX)) {
+        return fail(tp5 ? "Experimental TP5 pack requires explicit loader rank and layer count"
+                        : "Expected an experimental TP5 pack");
+    }
+    if (tp5) {
+        const uint32_t required = PACK_V6_FLAG_TP5_EXPERIMENT | PACK_V6_FLAG_SHARDED_EMBED |
+            PACK_V6_FLAG_SHARDED_ROUTED | PACK_V6_FLAG_HAS_VOCAB | PACK_V6_FLAG_COALESCED_WUV |
+            (opts.tp5_layers > 1u ? PACK_V6_FLAG_HAS_MOE : 0u);
+        const uint32_t optional = PACK_V6_FLAG_HAS_DSPARK | (opts.tp5_layers > 1u
+            ? PACK_V6_FLAG_TP5_ROTATED_MOE | PACK_V6_FLAG_COMPACT_EXPERT_SCALES : 0u);
+        if (hdr.world_size != 5u || hdr.rank >= 5u || hdr.rank != opts.tp5_rank || hdr.start_layer != 0u ||
+            hdr.total_model_layers != KIMI_NUM_LAYERS || hdr.num_layers != opts.tp5_layers ||
+            opts.tp5_layers == 0u || opts.tp5_layers > KIMI_NUM_LAYERS ||
+            (hdr.flags & required) != required || (hdr.flags & ~(required | optional)) != 0u ||
+            hdr.manifest_bytes > PACK_V6_HUGEPAGE_ALIGN - PACK_V6_HEADER_BYTES ||
+            (!opts.metadata_only && !opts.verify_checksums)) {
+            return fail("TP5 pack rank, layer range, flags or checksum options do not match the requested layout");
+        }
     }
     if (hdr.total_file_bytes != actual_file_size ||
         (hdr.total_file_bytes % PACK_V6_DIRECT_ALIGN) != 0ull) {
@@ -376,7 +652,7 @@ bool load_pack_v6(const std::string& path,
             (sec.file_bytes % PACK_V6_DIRECT_ALIGN) != 0ull ||
             sec.logical_bytes > sec.file_bytes ||
             sec.file_off < prev_end ||
-            sec.file_off + sec.file_bytes > actual_file_size) {
+            sec.file_off > actual_file_size || sec.file_bytes > actual_file_size - sec.file_off) {
             return fail("Section alignment/bounds check failed");
         }
         prev_end = sec.file_off + sec.file_bytes;
@@ -384,11 +660,23 @@ bool load_pack_v6(const std::string& path,
         total_logical_bytes += sec.logical_bytes;
     }
     for (const auto& t : out.tensors) {
+        if (!std::memchr(t.name, '\0', sizeof(t.name))) return fail("Tensor name is not NUL-terminated");
         if (t.section_idx >= hdr.num_sections) return fail("Tensor section_idx out of bounds");
         const auto& sec = out.sections[t.section_idx];
         if (t.offset_in_section > sec.logical_bytes || t.byte_len > sec.logical_bytes - t.offset_in_section) {
             return fail("Tensor range exceeds section logical_bytes");
         }
+    }
+    if (tp5) {
+        std::string why;
+        if (!validate_tp5_manifest(out, why)) return fail(why);
+    }
+    if (opts.metadata_only) {
+        local_stats.logical_bytes = total_logical_bytes;
+        local_stats.total_sec = std::chrono::duration<double>(Clock::now() - t_total0).count();
+        if (stats) *stats = local_stats;
+        if (err_msg) err_msg->clear();
+        return true;
     }
 
     // Open O_DIRECT fd upfront
@@ -400,9 +688,14 @@ bool load_pack_v6(const std::string& path,
 
     if (opts.io_mode != LoadIoMode::BUFFERED_DONTNEED) {
 #ifdef O_DIRECT
-        fd_direct = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        fd_direct = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fd_direct < 0) {
             return fail("Failed to open O_DIRECT on " + path + ": " + std::strerror(errno));
+        }
+        struct stat direct_st{};
+        if (::fstat(fd_direct, &direct_st) != 0 || direct_st.st_dev != st.st_dev || direct_st.st_ino != st.st_ino ||
+            direct_st.st_size != st.st_size) {
+            return fail("Pack file changed between metadata validation and O_DIRECT open");
         }
 #else
         return fail("O_DIRECT not supported on this OS");
@@ -778,6 +1071,7 @@ bool load_pack_v6(const std::string& path,
     read_proc_meminfo_kb(local_stats.mem_avail_after_kb, local_stats.cached_after_kb);
 
     if (stats) *stats = local_stats;
+    if (err_msg) err_msg->clear();
     return true;
 }
 

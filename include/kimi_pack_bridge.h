@@ -11,6 +11,7 @@ namespace kimi {
 
 struct PackV6OwnedHandle;
 uint64_t pack_v6_manifest_hash(const PackV6OwnedHandle* handle);  // 0 for an unpacked rank
+uint64_t pack_v6_tp5_common_hash(const PackV6OwnedHandle* handle);  // TP5 profile + replicated weights
 
 // Attempts to locate and load a pre-packed rank{rank}.kimi shard via pack_v6 O_DIRECT-to-VMM.
 // The path is $KIMI_FAST_PACK_DIR/rank{rank}.kimi when KIMI_FAST_PACK_DIR is set and non-empty ("off", "none"
@@ -27,6 +28,8 @@ uint64_t pack_v6_manifest_hash(const PackV6OwnedHandle* handle);  // 0 for an un
 // reason; the caller must then fail rather than boot this rank from the safetensors.
 // On success, binds all LoadedLayer[0..num_layers-1], lm_head/norms, and optional DSpark pointers
 // directly into the VMM slabs owned by *out_handle, and *out_pack_path is the loaded file.
+// For world_size == 5, require the experimental layout with a matching prefix and embedded vocabulary shard.
+// out_embed_buf then borrows the rank's rows from *out_handle, and each MoE layer uses its own expert stride.
 bool try_load_pack_v6_bridge(
     const std::string& model_dir,
     uint32_t rank,

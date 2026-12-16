@@ -1,0 +1,43 @@
+# Standalone TP5 target-only engine for kimi-serve --lib.
+CUDA_HOME ?= /usr/local/cuda
+ARCH ?= 121a
+OUT ?= build/tp5
+CUDA_LIBS ?= -L$(CUDA_HOME)/lib64/stubs -lcuda
+RDMA_FLAGS ?=
+RDMA_LIBS ?= -libverbs
+
+NVCC := $(CUDA_HOME)/bin/nvcc
+INCLUDES := -Iinclude -Isrc -Icomm -Isched -Idspark_tree -Ispec_boost -Ikernels -Ictx -Invme_cache -Ipack
+CPPFLAGS += $(INCLUDES) -DKIMI_VISION=0 $(RDMA_FLAGS)
+HOST_FLAGS := -fPIC -ffunction-sections -fdata-sections
+CXXFLAGS += -O3 -std=c++17 $(HOST_FLAGS)
+GPU_FLAGS := -gencode arch=compute_$(ARCH),code=sm_$(ARCH)
+NVCCFLAGS += -O3 -std=c++17 $(GPU_FLAGS) --expt-relaxed-constexpr -Xcompiler "$(HOST_FLAGS)"
+
+ENGINE_CUDA := $(addprefix src/,tp5_root_decoder target_root_decode tp5_moe_decode kimi_comm_v5_ext \
+                kernels_dense_fp8 kernels_attnres_router kernels_kda_mla kernels_extra_dspark kernels_moe_trellis)
+ENGINE_CUDA += ctx/dsa_indexer ctx/tree_mla_paged comm/comm_decode_v5 comm/comm_prefill_v5
+PACK_HOST := $(addprefix pack/,kimi_fast_load_v6 kimi_packer_v6 kimi_pack_compact kimi_routed_expert_shard)
+ENGINE_HOST := src/tp5_serving src/kimi_loader src/kimi_pack_bridge comm/comm_proxy_v5 $(PACK_HOST)
+ENGINE_OBJECTS := $(addprefix $(OUT)/,$(addsuffix .o,$(ENGINE_CUDA) $(ENGINE_HOST)))
+PACK_OBJECTS := $(addprefix $(OUT)/,$(addsuffix .o,$(PACK_HOST) pack/kimi_pack_v6_main))
+
+.PHONY: all
+all: $(OUT)/libkimi_fast_tp5.so $(OUT)/kimi_pack_v6
+
+$(OUT)/%.o: %.cu
+	mkdir -p $(@D)
+	$(NVCC) $(CPPFLAGS) $(NVCCFLAGS) -MMD -MP -c $< -o $@
+
+$(OUT)/%.o: %.cpp
+	mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(CUDA_HOME)/include -MMD -MP -c $< -o $@
+
+$(OUT)/libkimi_fast_tp5.so: $(ENGINE_OBJECTS) src/tp5_serving.map
+	$(NVCC) $(GPU_FLAGS) -shared -Xlinker --gc-sections -Xlinker --no-undefined \
+	  -Xlinker --version-script=src/tp5_serving.map $(LDFLAGS) -o $@ $(ENGINE_OBJECTS) $(CUDA_LIBS) $(RDMA_LIBS) -lgomp
+
+$(OUT)/kimi_pack_v6: $(PACK_OBJECTS)
+	$(NVCC) $(GPU_FLAGS) -Xlinker --gc-sections $(LDFLAGS) -o $@ $^ $(CUDA_LIBS)
+
+-include $(ENGINE_OBJECTS:.o=.d) $(PACK_OBJECTS:.o=.d)

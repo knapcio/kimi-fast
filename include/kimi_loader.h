@@ -22,6 +22,7 @@ struct HostNumaBuf {
     size_t   alloc_bytes = 0;
     bool     is_vmm = false;
     uint64_t vmm_handle = 0;  // CUmemGenericAllocationHandle
+    bool     borrowed = false;  // Backed by a pack section owned by PackV6OwnedHandle
 
     bool alloc(size_t nbytes);
     cudaError_t alloc_cuda(size_t nbytes);
@@ -120,6 +121,7 @@ struct LoadedLayer {
     // Every MoE launcher takes moe_layout; both layouts give bit-identical results.
     HostNumaBuf moe_tp6_buf;
     MoeLayout   moe_layout = MoeLayout::Full;
+    bool        moe_rotated = false;  // TP5 expert blocks are placed by layer index
 
     // Shared trellis_k2 MLP (TP6: 1024 cols): 3 * 1,835,008 B + F16 scales
     HostNumaBuf shared_k2_buf;

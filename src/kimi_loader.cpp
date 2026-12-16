@@ -90,6 +90,10 @@ cudaError_t HostNumaBuf::alloc_cuda(size_t nbytes) {
 }
 
 bool HostNumaBuf::free() {
+    if (borrowed) {
+        *this = {};
+        return true;
+    }
     if (!ptr) return true;
     bool ok;
     if (is_vmm) {

@@ -4,6 +4,7 @@
 #include "comm_decode_v5.cuh"
 #include "comm_ptx_v5.cuh"
 #include "../include/kimi_ptx.cuh"
+#include "../pack/kimi_shard_geometry.h"
 #include <cuda_fp8.h>
 #include <math.h>
 
@@ -1193,7 +1194,7 @@ __device__ __forceinline__ bool fused_follower_wait_seq(
     return sm_fok != 0u;
 }
 
-template <bool AddResidual = false, bool AstEarly = false>
+template <bool AddResidual = false, bool AstEarly = false, bool GatherOwned = false>
 __global__ __launch_bounds__(256, 2)
 void ar_bf16_fused_kernel(
     CommV5DevMem mem,
@@ -1204,7 +1205,8 @@ void ar_bf16_fused_kernel(
     const uint8_t* __restrict__ prefetch_ptr,
     uint32_t prefetch_bytes,
     uint32_t row_stride = 0u,
-    const uint32_t* d_active_rows = nullptr)
+    const uint32_t* d_active_rows = nullptr,
+    const uint32_t* row_owners = nullptr)
 {
     const uint32_t tid = threadIdx.x;
     if (num_elems == 0u || slot >= COMM_V5_DECODE_SLOTS) {
@@ -1216,7 +1218,8 @@ void ar_bf16_fused_kernel(
         return;
     }
     const uint32_t bytes      = num_elems * 2u;
-    const uint64_t tag        = make_ar_layout_tag(COMM_V5_OP_ALLREDUCE, bytes, 2u);
+    const uint64_t tag        = make_ar_layout_tag(COMM_V5_OP_ALLREDUCE, bytes,
+        GatherOwned ? (0x80000000u | row_stride) : 2u);
     const bool direct_staged  = (local_in == nullptr);
     const bool single_stage   = direct_staged || (bytes <= 32768u);
     uint64_t wait_seq         = 0ull;
@@ -1370,8 +1373,20 @@ void ar_bf16_fused_kernel(
     }
 
     const uint8_t* self_p = dst;
-    reduce_ar_bf16_grid<AddResidual>(mem, slot, parity, self_p, out_bf16, num_elems, gid, stride,
-                                     row_stride, d_active_rows);
+    if constexpr (GatherOwned) {
+        const uint32_t vectors_per_row = row_stride / 8u;
+        auto* out = reinterpret_cast<uint4*>(out_bf16);
+        for (uint32_t i = gid; i < num_elems / 8u; i += stride) {
+            const uint32_t owner = row_owners[i / vectors_per_row];
+            if (owner < mem.ranks) {
+                const uint8_t* src = owner == mem.rank ? self_p : decode_recv_ptr(mem, slot, parity, owner);
+                out[i] = reinterpret_cast<const uint4*>(src)[i];
+            }
+        }
+    } else {
+        reduce_ar_bf16_grid<AddResidual>(mem, slot, parity, self_p, out_bf16, num_elems, gid, stride,
+                                         row_stride, d_active_rows);
+    }
 
     __syncthreads();
     if (__builtin_expect(mem.trace_enabled != 0u && blockIdx.x == 0u && tid == 0u, 0)) {
@@ -1467,16 +1482,16 @@ __device__ __forceinline__ void ms_owner_pack_send(uint8_t* dst, const float* lo
 
 // DECODE_MS_OWNER ragged descriptor for the proxy, banked by gslot like the parity send buffer.
 // Written by CTA 0 thread 0 after wait_slot_send_credit(gslot) and before the ring doorbell.
+template <uint32_t World = 6u>
 __device__ __forceinline__ void write_ms_owner_desc(const CommV5DevMem& mem, uint32_t gslot,
                                                     uint32_t rows, uint32_t routed_bytes)
 {
     mem.ctl->dec_ms_rows[gslot]         = rows;
     mem.ctl->dec_ms_routed_bytes[gslot] = routed_bytes;
-    for (uint32_t p = 0u; p < 6u; p++) {
-        uint32_t u_off = (p < 2u) ? (p * 1216u) : (2432u + (p - 2u) * 1184u);
-        uint32_t u_cnt = (p < 2u) ? 1216u : 1184u;
-        mem.ctl->dec_ms_peer_bytes[gslot][p]    = rows * u_cnt * 4u;
-        mem.ctl->dec_ms_peer_send_off[gslot][p] = rows * u_off * 4u;
+    for (uint32_t p = 0u; p < World; p++) {
+        const auto cols = kimi::shards::routed_up_rows(World, p);
+        mem.ctl->dec_ms_peer_bytes[gslot][p]    = rows * cols.count * 4u;
+        mem.ctl->dec_ms_peer_send_off[gslot][p] = rows * cols.first * 4u;
     }
 }
 
@@ -1766,7 +1781,8 @@ void ar_f32_fused_kernel(
     }
 }
 
-// Lever A2: Shared-only TP6 FP32 column-slice owner reduce via COMM_V5_OP_DECODE_MS_OWNER (routed_bytes = 0)
+// Shared-only FP32 column-slice owner reduce (routed_bytes = 0).
+template <uint32_t World>
 __global__ __launch_bounds__(256, 2)
 void shared_col_reduce_f32_kernel(
     CommV5DevMem mem,
@@ -1776,11 +1792,12 @@ void shared_col_reduce_f32_kernel(
     uint32_t slot)
 {
     const uint32_t tid = threadIdx.x;
-    if (rows == 0u || rows > COMM_V5_AUX_SHARED_SLOT_ROWS || mem.ranks != 6u || slot >= COMM_V5_DECODE_SLOTS) {
+    if (rows == 0u || rows > COMM_V5_AUX_SHARED_SLOT_ROWS || mem.ranks != World || slot >= COMM_V5_DECODE_SLOTS) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
-    const uint32_t ref_bytes  = rows * 1216u * 4u;  // Identical across all 6 ranks (>= peer_bytes for every rank)
+    constexpr uint32_t widest = kimi::shards::routed_up_rows(World, 0u).count;
+    const uint32_t ref_bytes  = rows * widest * 4u;
     const uint64_t tag        = make_ar_layout_tag(COMM_V5_OP_DECODE_MS_OWNER, ref_bytes, 4u);
     const bool single_stage   = (rows * 7168u * 4u <= 32768u);
     uint64_t wait_seq         = 0ull;
@@ -1856,7 +1873,7 @@ void shared_col_reduce_f32_kernel(
     const uint32_t stride = gridDim.x * 256u;
     uint8_t* dst          = decode_send_ptr(mem, slot, wait_seq);
 
-    // Pack [rows, 7168] into rank-contiguous shared slices: [p=0..5][rows, u_cnt[p]]
+    // Pack [rows, 7168] into rank-contiguous shared slices.
     const uint32_t st_gid    = single_stage ? tid : gid;
     const uint32_t st_stride = single_stage ? 256u : stride;
     if (!single_stage || blockIdx.x == 0u) {
@@ -1867,7 +1884,13 @@ void shared_col_reduce_f32_kernel(
             uint32_t row = i4 / 1792u;
             uint32_t sc4 = i4 - row * 1792u;
             uint32_t p_off4, p_cnt4, lc4;
-            if (sc4 < 608u) {
+            if constexpr (World == 5u) {
+                constexpr uint32_t widest4 = widest / 4u;
+                const auto cols = kimi::shards::routed_up_rows(World, sc4 / widest4);
+                p_off4 = cols.first / 4u;
+                p_cnt4 = cols.count / 4u;
+                lc4 = sc4 - p_off4;
+            } else if (sc4 < 608u) {
                 uint32_t p = (sc4 >= 304u) ? 1u : 0u;
                 p_off4 = p * 304u;
                 p_cnt4 = 304u;
@@ -1891,7 +1914,7 @@ void shared_col_reduce_f32_kernel(
     const uint32_t ar_rails = active_rails_for(mem, ref_bytes);
     if (blockIdx.x == 0u) {
         if (tid == 0u) {
-            write_ms_owner_desc(mem, gslot, rows, 0u);  // Shared-only! Zero routed bytes!
+            write_ms_owner_desc<World>(mem, gslot, rows, 0u);
             CommV5WorkItem* wi = &mem.ctl->ring[sm_ring_idx % COMM_V5_RING_CAP];
             if (mem.credit_fast != 0u) {
                 wi->epoch      = mem.epoch;
@@ -1953,26 +1976,27 @@ void shared_col_reduce_f32_kernel(
     }
 
     const uint32_t me        = mem.rank;
-    const uint32_t my_uoff   = (me < 2u) ? (me * 1216u) : (2432u + (me - 2u) * 1184u);
-    const uint32_t my_ucnt   = (me < 2u) ? 1216u : 1184u;
-    const uint32_t self_soff = rows * my_uoff * 4u;
-    const uint32_t tot_u4    = rows * (my_ucnt >> 2u);
+    const auto cols          = kimi::shards::routed_up_rows(World, me);
+    const uint32_t self_soff = rows * cols.first * 4u;
+    const uint32_t tot_u4    = rows * (cols.count >> 2u);
 
-    const float4* sp4[6];
+    const float4* sp4[World];
 #pragma unroll
-    for (uint32_t r = 0u; r < 6u; r++) {
+    for (uint32_t r = 0u; r < World; r++) {
         sp4[r] = reinterpret_cast<const float4*>(
             (r == me) ? (dst + self_soff) : decode_recv_ptr(mem, slot, parity, r));
     }
     float4* out4 = reinterpret_cast<float4*>(owner_out_f32);
     for (uint32_t i = gid; i < tot_u4; i += stride) {
-        float4 v0 = sp4[0][i], v1 = sp4[1][i], v2 = sp4[2][i];
-        float4 v3 = sp4[3][i], v4 = sp4[4][i], v5 = sp4[5][i];
-        float4 acc;
-        acc.x = (((((0.f + v0.x) + v1.x) + v2.x) + v3.x) + v4.x) + v5.x;
-        acc.y = (((((0.f + v0.y) + v1.y) + v2.y) + v3.y) + v4.y) + v5.y;
-        acc.z = (((((0.f + v0.z) + v1.z) + v2.z) + v3.z) + v4.z) + v5.z;
-        acc.w = (((((0.f + v0.w) + v1.w) + v2.w) + v3.w) + v4.w) + v5.w;
+        float4 acc{};
+#pragma unroll
+        for (uint32_t r = 0u; r < World; r++) {
+            const float4 v = sp4[r][i];
+            acc.x += v.x;
+            acc.y += v.y;
+            acc.z += v.z;
+            acc.w += v.w;
+        }
         out4[i] = acc;
     }
 
@@ -3286,6 +3310,26 @@ void kimi_comm_v5_ar_bf16_fused(
     check_launch_cuda_err(mem, pre);
 }
 
+void kimi_comm_v5_gather_owned_bf16(
+    const CommV5DevMem* mem, const comm_v5_bf16_t* local_in, comm_v5_bf16_t* out_bf16,
+    uint32_t rows, uint32_t row_width, const uint32_t* row_owners, uint32_t slot, cudaStream_t stream)
+{
+    if (!mem || !mem->ctl) return;
+    const uint64_t elements = uint64_t(rows) * row_width;
+    if (!local_in || !out_bf16 || !row_owners || elements == 0u ||
+        (row_width & 7u) != 0u || (reinterpret_cast<uintptr_t>(out_bf16) & 15u) != 0u ||
+        elements > COMM_V5_DECODE_SLOT_BYTES / sizeof(comm_v5_bf16_t) || slot >= COMM_V5_DECODE_SLOTS) {
+        kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
+        return;
+    }
+    const uint32_t grid = ar_bf16_fused_grid(mem, static_cast<uint32_t>(elements));
+    const cudaError_t pre = cudaPeekAtLastError();
+    kimi_comm_v5::ar_bf16_fused_kernel<false, false, true><<<grid, 256, 0, stream>>>(
+        *mem, local_in, out_bf16, static_cast<uint32_t>(elements), slot, nullptr, 0u, row_width, nullptr,
+        row_owners);
+    check_launch_cuda_err(mem, pre);
+}
+
 void kimi_comm_v5_ar_bf16_fused_add_residual(
     const CommV5DevMem* mem,
     const comm_v5_bf16_t* local_in,
@@ -3521,15 +3565,20 @@ void kimi_comm_v5_shared_col_reduce_f32(
 {
     if (!mem || !mem->ctl) return;
     if (!local_shared_f32 || !owner_out_f32 || rows == 0u || rows > COMM_V5_AUX_SHARED_SLOT_ROWS ||
-        mem->ranks != 6u || slot >= COMM_V5_DECODE_SLOTS) {
+        (mem->ranks != 5u && mem->ranks != 6u) || slot >= COMM_V5_DECODE_SLOTS) {
         kimi_comm_v5::host_record_err(mem, COMM_V5_ERR_INVALID_ARG);
         return;
     }
     // Cap at 2 CTAs (4% of 48 GB10 SMs) so overlap behind MoE causes near-zero SM contention
     uint32_t grid = (mem->max_wait_ctas >= 2u || mem->max_wait_ctas == 0u) ? 2u : 1u;
     cudaError_t pre = cudaPeekAtLastError();
-    kimi_comm_v5::shared_col_reduce_f32_kernel<<<grid, 256, 0, stream>>>(
-        *mem, local_shared_f32, owner_out_f32, rows, slot);
+    if (mem->ranks == 5u) {
+        kimi_comm_v5::shared_col_reduce_f32_kernel<5u><<<grid, 256, 0, stream>>>(
+            *mem, local_shared_f32, owner_out_f32, rows, slot);
+    } else {
+        kimi_comm_v5::shared_col_reduce_f32_kernel<6u><<<grid, 256, 0, stream>>>(
+            *mem, local_shared_f32, owner_out_f32, rows, slot);
+    }
     check_launch_cuda_err(mem, pre);
 }
 

@@ -496,6 +496,12 @@ void kimi_comm_v5_ar_bf16_fused(
     uint32_t l2_prefetch_bytes,
     cudaStream_t stream);
 
+// Copy each BF16 row bit-for-bit from its owner. All ranks supply the same device row_owners.
+// Rows whose owner is outside the communicator keep their output. Out must be 16-byte aligned.
+void kimi_comm_v5_gather_owned_bf16(
+    const CommV5DevMem* mem, const comm_v5_bf16_t* local_in, comm_v5_bf16_t* out_bf16,
+    uint32_t rows, uint32_t row_width, const uint32_t* row_owners, uint32_t slot, cudaStream_t stream);
+
 // Generic full FP32 AllReduce (writes all num_elems values to out_f32)
 void kimi_comm_v5_ar_f32_fused(
     const CommV5DevMem* mem,
@@ -554,9 +560,9 @@ void kimi_comm_v5_ar_f32_plain_fused(
     uint32_t l2_prefetch_bytes,
     cudaStream_t stream);
 
-// Shared-only TP6 FP32 column-slice owner reduce via COMM_V5_OP_DECODE_MS_OWNER (routed_bytes = 0):
+// Shared-only TP5/TP6 FP32 column-slice owner reduce via COMM_V5_OP_DECODE_MS_OWNER (routed_bytes = 0):
 // Stages local_shared_f32 [rows, 7168] -> sends [rows, u_cnt[p]] to owner p -> writes exact
-// rank 0..5 FP32 sum into contiguous owner_out_f32 [rows, my_ucnt] (1216 for r<2, 1184 for r>=2).
+// rank-ordered FP32 sum into contiguous owner_out_f32 [rows, my_ucnt].
 // rows is 1..COMM_V5_AUX_SHARED_SLOT_ROWS (25): the staged [rows, 7168] FP32 must fit one decode slot.
 void kimi_comm_v5_shared_col_reduce_f32(
     const CommV5DevMem* mem,

@@ -307,9 +307,10 @@ inline void expand_expert_scales(const uint8_t* rec, const uint8_t* tail, uint8_
 // verifier (verify_block / moe_v7_extract_verify_signs_kernel) finds no reference expert and its relative sign
 // pattern for b is all zero, so compact_layer always writes 0 there. A nonzero mask word for such a block would
 // expand to signed zeros the full layout never had; it is rejected.
-inline bool validate_compact_layer(const uint8_t* compact_layer, std::string* err) {
+inline bool validate_compact_layer(const uint8_t* compact_layer, std::string* err,
+                                   size_t stride = kCompactStride, size_t codes = kScalesOff) {
     auto fail = [&](const char* m) { if (err) *err = m; return false; };
-    const uint8_t* tail = compact_layer + kSignTailOff;
+    const uint8_t* tail = compact_layer + size_t(kExperts) * stride;
     uint64_t magic = 0u;
     std::memcpy(&magic, tail + kTailMagicOff, 8u);
     if (magic != kTailMagic) return fail("compact sign tail magic mismatch");
@@ -322,7 +323,7 @@ inline bool validate_compact_layer(const uint8_t* compact_layer, std::string* er
     }
     uint32_t nz_in = 0u, nz_out = 0u;  // bit b: some expert has a nonzero block value on that side of block b
     for (uint32_t e = 0u; e < kExperts; e++) {
-        const uint8_t* rec = compact_layer + uint64_t(e) * kCompactStride + kScalesOff;
+        const uint8_t* rec = compact_layer + size_t(e) * stride + codes;
         for (uint32_t i = 0u; i < kMagHalves; i++) {
             const uint32_t mag = detail::ld16(rec + i * 2u) & 0x7FFFu;
             if (mag >= 0x7C00u) return fail("compact block value is not finite");
@@ -355,7 +356,8 @@ constexpr uint64_t kBlobAlign = 256u;
 
 // Binding check of one compact MoE tensor (bridge, kimi_pack_compact --verify): 256 B aligned section offset and
 // base address, then validate_compact_layer. Nothing is read from a misaligned blob.
-inline bool check_compact_blob(const uint8_t* compact_layer, uint64_t offset_in_section, std::string* err) {
+inline bool check_compact_blob(const uint8_t* compact_layer, uint64_t offset_in_section, std::string* err,
+                               size_t stride = kCompactStride, size_t codes = kScalesOff) {
     if ((offset_in_section % kBlobAlign) != 0u) {
         if (err) *err = "compact MoE tensor section offset is not 256 B aligned";
         return false;
@@ -364,7 +366,7 @@ inline bool check_compact_blob(const uint8_t* compact_layer, uint64_t offset_in_
         if (err) *err = "compact MoE tensor base address is not 256 B aligned";
         return false;
     }
-    return validate_compact_layer(compact_layer, err);
+    return validate_compact_layer(compact_layer, err, stride, codes);
 }
 
 // Compacts one full layer (kFullLayerBytes) into `out` (kCompactLayerBytes, must not alias). Fails closed,

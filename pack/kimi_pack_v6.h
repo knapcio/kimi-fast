@@ -65,6 +65,8 @@ static constexpr uint32_t PACK_V6_FLAG_HAS_MOE         = 1u << 7;
 // Lossless: every kernel gives bit-identical results to the full layout. Packs without it load unchanged.
 static constexpr uint32_t PACK_V6_FLAG_COMPACT_EXPERT_SCALES = 1u << 8;
 static constexpr uint32_t PACK_V6_FLAG_HAS_VISION            = 1u << 9;  // Contains SEC_VISION (MoonViT-3D + patchmergerv2)
+static constexpr uint32_t PACK_V6_FLAG_TP5_EXPERIMENT         = 1u << 10; // Requires explicit TP5 loader geometry
+static constexpr uint32_t PACK_V6_FLAG_TP5_ROTATED_MOE        = 1u << 11; // MoE stride is in each tensor descriptor
 
 // Special PackV6TensorDesc::layer_idx sentinels
 static constexpr uint32_t PACK_V6_LAYER_VISION = 0xFFFFFFFDu;
@@ -110,6 +112,9 @@ enum PackV6Layout : uint32_t {
     LAYOUT_MOE_COMPACT_TP6  = 4u,  // [E=896][gate|up|down_T|compact_4k_scales]
     LAYOUT_SHARED_K2_TP6    = 5u,  // [gate|up|down_T|f16_scales]
     LAYOUT_MOE_CS_TP6       = 6u,  // [E=896][gate|up|down_T|3,328 B CompactExpertScales record] + 4 KiB sign tail
+    LAYOUT_MOE_FULL_TP5_PROBE = 7u,  // [E=896][gate|up|down_T|variable-width full F16 scales]
+    LAYOUT_SHARED_K2_TP5_PROBE = 8u, // [gate|up|down_T|variable-width full F16 scales]
+    LAYOUT_MOE_CS_TP5_PROBE = 9u,   // [E=896][gate|up|down_T|compact scales] + 4 KiB layer sign tail
 };
 
 // ============================================================================
@@ -357,6 +362,8 @@ struct PackV6Options {
     // Legacy v0 4 KiB compact scales (PACK_V6_FLAG_COMPACT_SCALES, not servable; test_pack_v6 only). The servable
     // CompactExpertScales layout comes from compact_pack_v6() (kimi_pack_v6 --compact-scales, build/kimi_pack_compact).
     bool        compact_scales = false;
+    bool        tp5_compact_expert_scales = false;
+    bool        tp5_rotate_moe_shards = false;
     bool        sharded_embed  = false;  // Default false (full self-contained embed_tokens in SEC_EMBED)!
     bool        verbose        = true;
 };
@@ -423,6 +430,9 @@ struct LoadV6Options {
     bool       verify_checksums        = true;
     bool       verify_tensor_hashes    = false;          // Section hashes always verified when verify_checksums=true
     bool       allow_managed_fallback  = false;          // Strict HOST_NUMA VMM by default
+    uint32_t   tp5_rank                = UINT32_MAX;     // Require a TP5 pack for this rank when specified
+    uint32_t   tp5_layers              = 0u;             // Exact requested prefix starting at layer zero
+    bool       metadata_only          = false;          // Validate metadata without mapping or hashing payloads
 };
 
 struct LoadV6Stats {
@@ -447,6 +457,7 @@ struct LoadedPackV6 {
     std::vector<PackV6LayerMeta>   layers;
     std::vector<PackV6TensorDesc>  tensors;
     std::vector<VmmBuf>            section_bufs;
+    uint64_t                       tp5_common_xxh64 = 0u;  // Pack contract and replicated tensor descriptors
 
     const PackV6TensorDesc* find_tensor(const char* name) const;
     const void* tensor_ptr(const PackV6TensorDesc& t) const;
@@ -538,5 +549,27 @@ bool compact_pack_v6(const std::string& src_path, const std::string& dst_path,
                      CompactPackStats* stats = nullptr, std::string* err_msg = nullptr, bool verbose = true);
 bool compact_pack_v6(const std::string& src_path, const std::string& dst_path, CompactPackStats* stats,
                      std::string* err_msg, bool verbose, CompactVerifyFn verify, void* verify_ctx);
+
+// Read one routed layer of an experimental TP5 pack into host memory for a layer test.
+// The header, manifest and selected layer payload must pass XXH64. A failed read leaves output untouched.
+bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
+                        std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales = kimi::MoeLayout::Full,
+                        bool rotated = false);
+
+struct PackedDenseLayer {
+    PackV6LayerMeta meta{};
+    std::vector<PackV6TensorDesc> tensors;
+    std::vector<uint8_t> bytes;
+};
+
+// Bound an individual dense section to its layer descriptor for isolated forward tests.
+// Tensor offsets returned in output are relative to the beginning of output.bytes.
+bool read_pack_v6_dense_layer(const std::string& path, uint32_t world, uint32_t rank, uint32_t layer,
+                              size_t max_bytes, PackedDenseLayer& output, std::string& why);
+
+// Read the exact TP5 token-row slice into preallocated memory. Discard its contents
+// on failure. Both the manifest and the complete embedding tensor are checksummed.
+bool read_tp5_embedding_shard(const std::string& path, uint32_t rank,
+                             void* output, size_t output_bytes, std::string& why);
 
 }  // namespace kimi_v6

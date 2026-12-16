@@ -1,5 +1,5 @@
 // kimi_comm_v5_ext.h — Kimi-specific Collectives built on comm_v5's Exact Parity/Epoch/Slot Protocol
-//   1. Output-row TP6 up_proj AllGather + Fused (prefix + up + shared_f32) Residual Add (M <= 256!)
+//   1. Output-row TP5/TP6 up_proj AllGather + fused (prefix + up + shared_f32) residual add.
 //   2. Uneven Vocab (163,840) Distributed Argmax AllGather (active rows only, 0-spill!)
 //   3. TP6 DSpark Top-256 Vocab Shortlist AllGather + Exact Global Top-256 + Global LSE Merge!
 #pragma once
@@ -9,17 +9,17 @@
 #include <stdint.h>
 #include "kimi_fast.h"
 #include "kimi_dspark_shortlist.h"
-#include "../comm/kimi_comm_v5.h"
+#include "../comm/kimi_router_geometry.h"
 
 namespace kimi {
 
-// Output-row TP6 up_proj AllGather ([1216x2, 1184x4] = 7168) + fused residual add:
+// Output-row up_proj AllGather (TP5: 1440x4 + 1408, TP6: 1216x2 + 1184x4).
 //   dst_prefix[r, gc] = bf16(dst_prefix[r, gc] + up_rk[r, c] + ms_full_f32[r, 3584 + gc])
-// Supports decode (d_state != nullptr, M <= 16) AND prefill slices (d_state == nullptr, M <= 256)!
+// For up to 256 rows. For a wide TP5 call, explicit_m must bound d_state->active_rows.
 void launch_comm_v5_up_allgather_add_residual_f32(
     const CommV5DevMem& mem,
     const __nv_bfloat16* local_up_bf16,  // [M, up_count]
-    uint32_t up_count,                   // 1216 (r<2) or 1184 (r>=2)
+    uint32_t up_count,                   // local output shard width
     const float* ms_full_f32,            // [M, 10752] (shared_f32 starts at +3584)
     __nv_bfloat16* dst_prefix,           // [M, 7168]
     const KimiStepState* d_state,
@@ -130,21 +130,5 @@ void launch_comm_v5_kv_select_allgather_row(
 // Zero-cost conversion of kimi::RouterCand / kimi_v5::RouterCand <-> CommV5RouterCand (12 B):
 // Both kimi::RouterCand and CommV5RouterCand have identical layout {float biased, float sig, uint32_t id}!
 static_assert(sizeof(CommV5RouterCand) == 12u, "CommV5RouterCand size mismatch");
-
-// Build the exact Kimi TP6 down_proj + router descriptor ([608x4, 576x2] = 3584, route_scale = 1.0f!)
-inline CommV5DownRouterDesc make_kimi_tp6_down_router_desc(uint32_t world_size) {
-    CommV5DownRouterDesc d{};
-    uint32_t off = 0u;
-    for (uint32_t r = 0u; r < world_size && r < COMM_V5_MAX_RANKS; r++) {
-        uint32_t c = (world_size == 6u) ? ((r < 4u) ? 608u : 576u) : (KIMI_ROUTED_HIDDEN / world_size);
-        d.down_offs[r] = off;
-        d.down_cols[r] = c;
-        off += c;
-    }
-    d.total_down_cols = off;
-    d.top_k           = KIMI_TOP_K;
-    d.route_scale     = KIMI_ROUTE_SCALE;  // 1.0f exact Kimi-K3.1-Pro!
-    return d;
-}
 
 }  // namespace kimi

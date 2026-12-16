@@ -262,12 +262,15 @@ __device__ __forceinline__ void ext_end_slot(const CommV5DevMem& mem, uint32_t s
 }
 
 // ============================================================================
-// 1. Multi-CTA Output-Row TP6 up_proj AllGather + Fused (prefix + up + shared_f32) Residual Add
-//    Row payload = 1216 * 2 B = 2,432 B (fixed across ranks; M <= 256 -> <= 622 KiB <= 704 KiB!)
+// 1. Multi-CTA output-row up_proj AllGather + fused (prefix + up + shared_f32) residual.
+//    Each rank uses the widest shard as its wire stride. A wide TP5 call uses two slots in sequence.
 //    With owner_fuse_mode=1 (Breakthrough A): owner computes exact BF16(prefix + up + shared_owned)
 //    BEFORE AllGather so all ranks just uint4-copy reduced BF16 into dst_prefix!
 // ============================================================================
-static constexpr uint32_t EXT_UP_ROW_BYTES = 2432u;
+static constexpr uint32_t EXT_UP_TP5_COLS = shards::routed_up_rows(5u, 0u).count;
+static constexpr uint32_t EXT_UP_TP6_COLS = shards::routed_up_rows(6u, 0u).count;
+static constexpr uint32_t EXT_UP_MAX_ROWS = 256u;
+static constexpr uint32_t EXT_UP_TP5_SLOT_ROWS = COMM_V5_DECODE_SLOT_BYTES / (EXT_UP_TP5_COLS * 2u);
 
 __device__ __forceinline__ uint32_t fuse_up_pair(uint32_t pb, uint32_t ub, float s0, float s1) {
     __nv_bfloat162 p2, u2;
@@ -279,6 +282,7 @@ __device__ __forceinline__ uint32_t fuse_up_pair(uint32_t pb, uint32_t ub, float
 }
 
 
+template <bool TP5>
 __global__ __launch_bounds__(256, 2)
 void kimi_comm_v5_up_ag_residual_kernel(
     CommV5DevMem mem,
@@ -288,23 +292,36 @@ void kimi_comm_v5_up_ag_residual_kernel(
     __nv_bfloat16* __restrict__ dst_prefix,
     const KimiStepState* __restrict__ d_state,
     uint32_t explicit_m,
+    uint32_t row_first,
     uint32_t slot,
     uint32_t owner_fuse_mode,
     const uint8_t* __restrict__ prefetch_ptr,
     uint32_t prefetch_bytes)
 {
-    uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    if (M == 0u) return;
-    uint32_t tid = threadIdx.x;
-    uint32_t bytes = M * EXT_UP_ROW_BYTES;
-    if (M > 256u || bytes > COMM_V5_DECODE_SLOT_BYTES || up_count > 1216u) {
+    const uint32_t rows = d_state ? d_state->active_rows : explicit_m;
+    if (rows <= row_first) return;
+    const uint32_t tid = threadIdx.x;
+    constexpr uint32_t geometry_world = TP5 ? 5u : 6u;
+    constexpr uint32_t row_bytes = (TP5 ? EXT_UP_TP5_COLS : EXT_UP_TP6_COLS) * 2u;
+    const uint32_t M = TP5 ? min(rows - row_first, EXT_UP_TP5_SLOT_ROWS) : rows;
+    const uint32_t bytes = M * row_bytes;
+    if (rows > EXT_UP_MAX_ROWS || bytes > COMM_V5_DECODE_SLOT_BYTES ||
+        (TP5 ? (up_count != shards::routed_up_rows(5u, mem.rank).count ||
+                (rows > EXT_UP_TP5_SLOT_ROWS && rows > explicit_m)) : up_count > EXT_UP_TP6_COLS)) {
         if (blockIdx.x == 0u && tid == 0u) set_gpu_err(mem, COMM_V5_ERR_GPU_OVERFLOW);
         return;
     }
 
-    const bool pure_gather      = (owner_fuse_mode == 3u && mem.ranks == 6u);
-    const bool owner_fuse_dense = (owner_fuse_mode == 2u && mem.ranks == 6u && ms_full_f32 != nullptr);
-    const bool owner_fuse       = (!pure_gather && owner_fuse_mode != 0u && mem.ranks == 6u && ms_full_f32 != nullptr);
+    const bool pure_gather      = owner_fuse_mode == 3u;
+    const bool owner_fuse_dense = owner_fuse_mode == 2u;
+    const bool owner_fuse       = owner_fuse_mode == 1u || owner_fuse_dense;
+    if constexpr (TP5) {
+        local_up += uint64_t(row_first) * up_count;
+        dst_prefix += uint64_t(row_first) * KIMI_HIDDEN;
+        if (ms_full_f32) {
+            ms_full_f32 += uint64_t(row_first) * (owner_fuse_dense ? up_count : KIMI_MOE_SHARED_COLS);
+        }
+    }
     const uint64_t tag          = ext_layout_tag(pure_gather ? 12u : (owner_fuse ? 11u : 1u), bytes);
     const bool single_stage     = (bytes <= 32768u);
     uint64_t wait_seq           = 0ull;
@@ -342,7 +359,7 @@ void kimi_comm_v5_up_ag_residual_kernel(
     const uint32_t st_stride = single_stage ? 256u : stride;
     if (!single_stage || blockIdx.x == 0u) {
         if (owner_fuse) {
-            const uint32_t my_uoff = (mem.rank < 2u) ? (mem.rank * 1216u) : (2432u + (mem.rank - 2u) * 1184u);
+            const uint32_t my_uoff = shards::routed_up_rows(geometry_world, mem.rank).first;
             const bool fuse_vec8   = (mem.credit_fast != 0u) &&
                 ((up_count & 7u) == 0u) &&
                 (((reinterpret_cast<uintptr_t>(dst_prefix) |
@@ -370,7 +387,7 @@ void kimi_comm_v5_up_ag_residual_kernel(
                         out4.y = fuse_up_pair(pv.y, uv.y, s01.z, s01.w);
                         out4.z = fuse_up_pair(pv.z, uv.z, s23.x, s23.y);
                         out4.w = fuse_up_pair(pv.w, uv.w, s23.z, s23.w);
-                        *reinterpret_cast<uint4*>(send_dst + uint64_t(r) * EXT_UP_ROW_BYTES + uint64_t(c) * 2u) = out4;
+                        *reinterpret_cast<uint4*>(send_dst + uint64_t(r) * row_bytes + uint64_t(c) * 2u) = out4;
                     }
                 }
             } else {
@@ -388,7 +405,7 @@ void kimi_comm_v5_up_ag_residual_kernel(
                     float2 s2 = *reinterpret_cast<const float2*>(s_ptr);
                     float y0 = __bfloat162float(p2.x) + __bfloat162float(u2.x) + s2.x;
                     float y1 = __bfloat162float(p2.y) + __bfloat162float(u2.y) + s2.y;
-                    *reinterpret_cast<uint32_t*>(send_dst + uint64_t(r) * EXT_UP_ROW_BYTES + uint64_t(c) * 2u) =
+                    *reinterpret_cast<uint32_t*>(send_dst + uint64_t(r) * row_bytes + uint64_t(c) * 2u) =
                         f32x2_to_bf16x2_bits(y0, y1);
                 }
                 if ((up_count & 1u) != 0u) {
@@ -401,7 +418,7 @@ void kimi_comm_v5_up_ag_residual_kernel(
                         float y = __bfloat162float(dst_prefix[uint64_t(r) * KIMI_HIDDEN + gc]) +
                                   __bfloat162float(local_up[uint64_t(r) * up_count + c]) +
                                   s_val;
-                        reinterpret_cast<__nv_bfloat16*>(send_dst + uint64_t(r) * EXT_UP_ROW_BYTES)[c] =
+                        reinterpret_cast<__nv_bfloat16*>(send_dst + uint64_t(r) * row_bytes)[c] =
                             __float2bfloat16_rn(y);
                     }
                 }
@@ -415,7 +432,7 @@ void kimi_comm_v5_up_ag_residual_kernel(
                 for (uint32_t i = st_gid; i < tot_v4; i += st_stride) {
                     uint32_t r  = i / u_v4;
                     uint32_t c4 = i - r * u_v4;
-                    reinterpret_cast<uint4*>(send_dst + uint64_t(r) * EXT_UP_ROW_BYTES)[c4] =
+                    reinterpret_cast<uint4*>(send_dst + uint64_t(r) * row_bytes)[c4] =
                         reinterpret_cast<const uint4*>(local_up + uint64_t(r) * up_count)[c4];
                 }
             } else {
@@ -423,7 +440,7 @@ void kimi_comm_v5_up_ag_residual_kernel(
                 for (uint32_t i = st_gid; i < tot; i += st_stride) {
                     uint32_t r = i / up_count;
                     uint32_t c = i - r * up_count;
-                    reinterpret_cast<__nv_bfloat16*>(send_dst + uint64_t(r) * EXT_UP_ROW_BYTES)[c] =
+                    reinterpret_cast<__nv_bfloat16*>(send_dst + uint64_t(r) * row_bytes)[c] =
                         local_up[uint64_t(r) * up_count + c];
                 }
             }
@@ -511,7 +528,11 @@ void kimi_comm_v5_up_ag_residual_kernel(
                 uint32_t r  = i4 / 896u;
                 uint32_t c4 = i4 - r * 896u;
                 uint32_t rk, lc4;
-                if (c4 < 304u) {
+                if constexpr (TP5) {
+                    constexpr uint32_t vectors_per_shard = EXT_UP_TP5_COLS / 8u;
+                    rk = c4 / vectors_per_shard;
+                    lc4 = c4 - rk * vectors_per_shard;
+                } else if (c4 < 304u) {
                     rk  = (c4 >= 152u) ? 1u : 0u;
                     lc4 = c4 - rk * 152u;
                 } else {
@@ -520,19 +541,20 @@ void kimi_comm_v5_up_ag_residual_kernel(
                     rk  = 2u + rhi;
                     lc4 = shi - rhi * 148u;
                 }
-                dst4[i4] = sm_src4[rk][uint64_t(r) * (EXT_UP_ROW_BYTES >> 4u) + lc4];
+                dst4[i4] = sm_src4[rk][uint64_t(r) * (row_bytes >> 4u) + lc4];
             }
         } else {
             for (uint32_t rk = 0u; rk < mem.ranks; rk++) {
-                const uint32_t u_off   = (rk < 2u) ? (rk * 1216u) : (2432u + (rk - 2u) * 1184u);
-                const uint32_t u_cnt   = (rk < 2u) ? 1216u : 1184u;
+                const auto shard = shards::routed_up_rows(geometry_world, rk);
+                const uint32_t u_off = shard.first;
+                const uint32_t u_cnt = shard.count;
                 const uint8_t* base_rk = (rk == mem.rank) ? send_dst : ext_recv_ptr(mem, slot, parity, rk);
                 const uint32_t tot = M * u_cnt;
                 for (uint32_t i = gid; i < tot; i += stride) {
                     uint32_t r = i / u_cnt;
                     uint32_t c = i - r * u_cnt;
                     dst_prefix[uint64_t(r) * KIMI_HIDDEN + u_off + c] =
-                        reinterpret_cast<const __nv_bfloat16*>(base_rk + uint64_t(r) * EXT_UP_ROW_BYTES)[c];
+                        reinterpret_cast<const __nv_bfloat16*>(base_rk + uint64_t(r) * row_bytes)[c];
                 }
             }
         }
@@ -542,10 +564,11 @@ void kimi_comm_v5_up_ag_residual_kernel(
             const float*   s_row = ms_full_f32
                 ? (ms_full_f32 + uint64_t(r) * KIMI_MOE_SHARED_COLS + KIMI_ROUTED_HIDDEN) : nullptr;
             for (uint32_t rk = 0u; rk < mem.ranks; rk++) {
-                uint32_t u_off = (rk < 2u) ? (rk * 1216u) : (2432u + (rk - 2u) * 1184u);
-                uint32_t u_cnt = (rk < 2u) ? 1216u : 1184u;
+                const auto shard = shards::routed_up_rows(geometry_world, rk);
+                const uint32_t u_off = shard.first;
+                const uint32_t u_cnt = shard.count;
                 const uint8_t* base_rk = (rk == mem.rank) ? send_dst : ext_recv_ptr(mem, slot, parity, rk);
-                const __nv_bfloat16* u_src = reinterpret_cast<const __nv_bfloat16*>(base_rk + uint64_t(r) * EXT_UP_ROW_BYTES);
+                const __nv_bfloat16* u_src = reinterpret_cast<const __nv_bfloat16*>(base_rk + uint64_t(r) * row_bytes);
                 for (uint32_t c = tid * 2u; c < u_cnt; c += 512u) {
                     uint32_t gc = u_off + c;
                     __nv_bfloat162 p2 = *reinterpret_cast<const __nv_bfloat162*>(p_row + gc);
@@ -1463,15 +1486,31 @@ void launch_comm_v5_up_allgather_add_residual_f32_pf(
     if (mem.max_wait_ctas > 0u && cap > mem.max_wait_ctas) cap = mem.max_wait_ctas;
     uint32_t grid = (explicit_m == 0u) ? 1u : ((explicit_m > cap) ? cap : explicit_m);
     int split_sh = (split_shared >= 0) ? split_shared : 1;
-    bool pure_gather = (split_shared == 3) && (mem.ranks == 6u) && (mem.loopback_mode == 0u);
-    bool dense_owner = (split_shared == 4) && (slot == COMM_V5_SLOT_UP_AG) && (mem.ranks == 6u) &&
+    const bool tp5 = mem.ranks == 5u;
+    const bool sharded = tp5 || mem.ranks == 6u;
+    bool pure_gather = (split_shared == 3) && sharded && (mem.loopback_mode == 0u);
+    bool dense_owner = (split_shared == 4) && (slot == COMM_V5_SLOT_UP_AG) && sharded &&
                        (mem.loopback_mode == 0u) && (ms_full_f32 != nullptr);
-    bool owner_fuse  = !pure_gather && !dense_owner && (slot == COMM_V5_SLOT_UP_AG) && (mem.ranks == 6u) &&
+    bool owner_fuse  = !pure_gather && !dense_owner && (slot == COMM_V5_SLOT_UP_AG) && sharded &&
                        (ms_full_f32 != nullptr) && ((mem.loopback_mode == 0u && split_sh != 0) || split_sh == 2);
     uint32_t mode    = pure_gather ? 3u : (dense_owner ? 2u : (owner_fuse ? 1u : 0u));
-    kimi_comm_v5_up_ag_residual_kernel<<<grid, 256, 0, stream>>>(
-        mem, local_up_bf16, up_count, ms_full_f32, dst_prefix, d_state, explicit_m, slot, mode,
-        static_cast<const uint8_t*>(l2_prefetch_ptr), l2_prefetch_bytes);
+    const auto* prefetch = static_cast<const uint8_t*>(l2_prefetch_ptr);
+    if (tp5) {
+        kimi_comm_v5_up_ag_residual_kernel<true><<<grid, 256, 0, stream>>>(
+            mem, local_up_bf16, up_count, ms_full_f32, dst_prefix, d_state, explicit_m, 0u, slot, mode,
+            prefetch, l2_prefetch_bytes);
+        if (explicit_m > EXT_UP_TP5_SLOT_ROWS && explicit_m <= EXT_UP_MAX_ROWS) {
+            const uint32_t tail_rows = explicit_m - EXT_UP_TP5_SLOT_ROWS;
+            const uint32_t tail_grid = tail_rows < cap ? tail_rows : cap;
+            kimi_comm_v5_up_ag_residual_kernel<true><<<tail_grid, 256, 0, stream>>>(
+                mem, local_up_bf16, up_count, ms_full_f32, dst_prefix, d_state, explicit_m,
+                EXT_UP_TP5_SLOT_ROWS, slot, mode, nullptr, 0u);
+        }
+    } else {
+        kimi_comm_v5_up_ag_residual_kernel<false><<<grid, 256, 0, stream>>>(
+            mem, local_up_bf16, up_count, ms_full_f32, dst_prefix, d_state, explicit_m, 0u, slot, mode,
+            prefetch, l2_prefetch_bytes);
+    }
 }
 
 void launch_comm_v5_up_allgather_add_residual_f32(

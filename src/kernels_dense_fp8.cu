@@ -10,6 +10,7 @@
 #include "../comm/comm_ptx_v5.cuh"
 #include <algorithm>
 #include <cstdio>
+#include <type_traits>
 #ifdef KIMI_HAS_PREFILL_V7
 #include "../prefill/dense_mxfp8_v7.cuh"
 #endif
@@ -82,8 +83,16 @@ void launch_act_quant_bf16_to_mxfp8(
 //    - Multi-segment dispatch (Q+K+V+G in 1 launch!)
 //    - Optional K_p=4 Column-Quarter Epilogue-Direct RDMA staging + sys-scope doorbell!
 // ============================================================================
+struct Fp8SegF32 {
+    const uint8_t* w;
+    const uint8_t* s;
+    float* out;
+    uint32_t N;
+};
+
+template <typename Segment = Fp8Seg>
 struct SegPack {
-    Fp8Seg s[8];
+    Segment s[8];
     uint32_t row0[9];
     uint32_t num;
 };
@@ -92,12 +101,13 @@ struct SegPack {
 // applies each one to all TILES 16-row activation tiles, so B=64 reads the weights once
 // instead of four times. Per row the MMA sequence, K order and split-K reduction are the
 // same as at TILES = 1, so every output is bit-identical to the 16-row path.
-template <int MT, int WN, int WK, int KU, int OCC, bool V7_LAYOUT = false, int TILES = 1>
+template <int MT, int WN, int WK, int KU, int OCC, bool V7_LAYOUT = false, int TILES = 1,
+          typename Segment = Fp8Seg>
 __global__ __launch_bounds__(WN * WK * 32, (TILES > 1 && OCC > 2) ? 2 : OCC)
 void kimi_mxfp8_gemv_q4_kernel(
     const uint8_t* __restrict__ xq,
     const uint8_t* __restrict__ xs,
-    SegPack segs,
+    SegPack<Segment> segs,
     uint32_t K,
     const KimiStepState* __restrict__ d_state,
     uint32_t explicit_m,
@@ -127,7 +137,10 @@ void kimi_mxfp8_gemv_q4_kernel(
 
     const uint8_t* W = segs.s[si].w;
     const uint8_t* S = segs.s[si].s;
-    __nv_bfloat16* Y = segs.s[si].out;
+    auto* dst = segs.s[si].out;
+    if constexpr (std::is_same_v<Segment, Fp8Seg>) {
+        if (rdma.stage_buf != nullptr && segs.num == 1u) dst = rdma.stage_buf;
+    }
     uint32_t N = segs.s[si].N;
     uint32_t n_cta = r_cta - segs.row0[si];
     if (n_cta >= N) return;
@@ -322,7 +335,6 @@ void kimi_mxfp8_gemv_q4_kernel(
 
     // Reduce across WK warps and write to Y (and optional direct RDMA quarter slot!)
     uint32_t total_out = M * ROWS_CTA;
-    __nv_bfloat16* dst = (rdma.stage_buf != nullptr && segs.num == 1u) ? rdma.stage_buf : Y;
     for (uint32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
         uint32_t r = idx / ROWS_CTA;
         uint32_t lc = idx - r * ROWS_CTA;
@@ -331,12 +343,16 @@ void kimi_mxfp8_gemv_q4_kernel(
             float sum = sm_red[0][r][lc];
 #pragma unroll
             for (int k = 1; k < WK; k++) sum += sm_red[k][r][lc];
-            dst[uint64_t(r) * N + col] = __float2bfloat16_rn(sum);
+            if constexpr (std::is_same_v<Segment, Fp8Seg>) {
+                dst[uint64_t(r) * N + col] = __float2bfloat16_rn(sum);
+            } else {
+                dst[uint64_t(r) * N + col] = sum;
+            }
         }
     }
 
     // Column-Quarter (K_p = 4) Epilogue-Direct RDMA Doorbell Hook!
-    if (rdma.stage_buf != nullptr && segs.num == 1u) {
+    if (std::is_same_v<Segment, Fp8Seg> && rdma.stage_buf != nullptr && segs.num == 1u) {
         __syncthreads();
         if (threadIdx.x == 0u) {
             uint32_t q_cols = N / KIMI_RDMA_QUARTERS;
@@ -366,7 +382,7 @@ static inline void launch_mxfp8_gemv_chunk(
     const RdmaQuarterHook& rh, cudaStream_t stream)
 {
     constexpr uint32_t ROWS_CTA = WN * 8 * MT;
-    SegPack sp{};
+    SegPack<> sp{};
     sp.num = num_segs;
     sp.row0[0] = 0u;
     for (uint32_t i = 0u; i < num_segs; i++) {
@@ -496,6 +512,26 @@ bool launch_mxfp8_gemv_multi(
         }
     }
     return true;
+}
+
+cudaError_t launch_mxfp8_gemv_root_fp32(
+    const uint8_t* xq, const uint8_t* xs, const uint8_t* weight, const uint8_t* scales,
+    uint32_t n, uint32_t k, float* out, cudaStream_t stream, uint32_t rows)
+{
+    if (!xq || !xs || !weight || !scales || !out || n == 0u || (n & 7u) ||
+        k < 64u || (k & 63u) || rows == 0u || rows > KIMI_MAX_DECODE_M ||
+        (reinterpret_cast<uintptr_t>(weight) & 15u) ||
+        (reinterpret_cast<uintptr_t>(scales) & 1u)) {
+        return cudaErrorInvalidValue;
+    }
+    SegPack<Fp8SegF32> segment{};
+    segment.s[0] = {weight, scales, out, n};
+    segment.row0[1] = n;
+    segment.num = 1u;
+    constexpr uint32_t cols_per_cta = 16u;
+    return launch_pdl(dim3(1u + (n - 1u) / cols_per_cta), dim3(256u), 0u, stream,
+        kimi_mxfp8_gemv_q4_kernel<1, 2, 4, 4, 2, false, 1, Fp8SegF32>,
+        xq, xs, segment, k, nullptr, rows, RdmaQuarterHook{});
 }
 
 // ============================================================================

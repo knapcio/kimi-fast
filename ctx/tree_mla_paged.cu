@@ -7,6 +7,7 @@
 #include "../include/kimi_mla_smem.cuh"
 #include "../include/kimi_mla_key_tiles.cuh"
 #include "../include/kimi_mla_tc.cuh"
+#include "../pack/kimi_shard_geometry.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,6 +16,8 @@
 #include <cstring>
 
 namespace {
+
+constexpr uint32_t kTp5Heads = kimi::shards::packed_attention_heads(5u, 0u);
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
 #pragma unroll
@@ -497,6 +500,7 @@ void mla_gathered_splitk_kernel(
 // ============================================================================
 // 5. Exact FlashDecoding Split-K LogSumExp Merge Kernel (0 spills!)
 // ============================================================================
+template <uint32_t Heads = KIMI_HEADS_TP6>
 __global__ __launch_bounds__(256, 4)
 void mla_splitk_merge_kernel(
     const float* __restrict__ partial_acc,
@@ -508,29 +512,29 @@ void mla_splitk_merge_kernel(
     uint32_t row = blockIdx.y;
     uint32_t h   = blockIdx.x;
     uint32_t tid = threadIdx.x;  // 0..255 (2 dims/thread = 512!)
-    if (row >= M || h >= KIMI_HEADS_TP6) return;
+    if (row >= M || h >= Heads) return;
 
     float g_m = -FLT_MAX;
     for (uint32_t s = 0u; s < splits; s++) {
-        uint64_t ml_i = ((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * 2u;
+        uint64_t ml_i = ((uint64_t(row) * splits + s) * Heads + h) * 2u;
         float ls = partial_ml[ml_i + 1u];
         if (ls > 0.0f) g_m = fmaxf(g_m, partial_ml[ml_i]);
     }
     float g_l = 0.0f, v0 = 0.0f, v1 = 0.0f;
     for (uint32_t s = 0u; s < splits; s++) {
-        uint64_t ml_i = ((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * 2u;
+        uint64_t ml_i = ((uint64_t(row) * splits + s) * Heads + h) * 2u;
         float ms = partial_ml[ml_i];
         float ls = partial_ml[ml_i + 1u];
         if (ls > 0.0f) {
             float w = expf(ms - g_m);
             g_l = fmaf(ls, w, g_l);
-            const float* pa = partial_acc + (((uint64_t(row) * splits + s) * KIMI_HEADS_TP6 + h) * KIMI_KV_LATENT);
+            const float* pa = partial_acc + (((uint64_t(row) * splits + s) * Heads + h) * KIMI_KV_LATENT);
             v0 = fmaf(pa[tid * 2u],      w, v0);
             v1 = fmaf(pa[tid * 2u + 1u], w, v1);
         }
     }
     float inv = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-    __nv_bfloat16* dst = out_latent + (uint64_t(row) * KIMI_HEADS_TP6 + h) * KIMI_KV_LATENT + tid * 2u;
+    __nv_bfloat16* dst = out_latent + (uint64_t(row) * Heads + h) * KIMI_KV_LATENT + tid * 2u;
     *reinterpret_cast<uint32_t*>(dst) = f32x2_to_bf16x2(v0 * inv, v1 * inv);
 }
 
@@ -1442,18 +1446,19 @@ void mla_tree_paged_batched_splitk_kernel(
     }
 }
 
-template <bool PadLatent, bool Tiled>
-__global__ __launch_bounds__(256, 2)
+template <bool PadLatent, bool Tiled, uint32_t Heads = KIMI_HEADS_TP6>
+__global__ __launch_bounds__(Heads * 16u, 2)
 void mla_gathered_batched_splitk_kernel(
-    const __nv_bfloat16* __restrict__ q_abs,        // [total_rows, 16, 512]
-    const __nv_bfloat16* __restrict__ q_pe,         // [total_rows, 16, 64]
+    const __nv_bfloat16* __restrict__ q_abs,        // [total_rows, Heads, 512]
+    const __nv_bfloat16* __restrict__ q_pe,         // [total_rows, Heads, 64]
     const CtxV6BatchGatheredSeqDesc* __restrict__ seq_descs,
     const uint32_t* __restrict__ row_seq_map,
     uint32_t num_seqs,
     uint32_t total_rows,
-    __nv_bfloat16* __restrict__ out_latent,         // [total_rows, 16, 512]
+    __nv_bfloat16* __restrict__ out_latent,         // [total_rows, Heads, 512]
     float* __restrict__ partial_acc,
-    float* __restrict__ partial_ml)
+    float* __restrict__ partial_ml,
+    uint32_t live_heads = Heads)
 {
     uint32_t row    = blockIdx.y;
     uint32_t sp     = blockIdx.x;
@@ -1508,12 +1513,16 @@ void mla_gathered_batched_splitk_kernel(
 
     uint32_t h0 = warp * 2u;
     uint32_t h1 = h0 + 1u;
+    const bool live0 = Heads == KIMI_HEADS_TP6 || h0 < live_heads;
+    const bool live1 = Heads == KIMI_HEADS_TP6 || h1 < live_heads;
     float q0_lat[16], q1_lat[16];
     float q0_pe[2],   q1_pe[2];
-    const __nv_bfloat16* qn0 = q_abs + (uint64_t(row) * KIMI_HEADS_TP6 + h0) * KIMI_KV_LATENT + lane * 16u;
-    const __nv_bfloat16* qn1 = q_abs + (uint64_t(row) * KIMI_HEADS_TP6 + h1) * KIMI_KV_LATENT + lane * 16u;
-    const __nv_bfloat16* qr0 = q_pe  + (uint64_t(row) * KIMI_HEADS_TP6 + h0) * KIMI_ROPE_DIM  + lane * 2u;
-    const __nv_bfloat16* qr1 = q_pe  + (uint64_t(row) * KIMI_HEADS_TP6 + h1) * KIMI_ROPE_DIM  + lane * 2u;
+    const uint64_t head0 = uint64_t(row) * Heads + (live0 ? h0 : 0u);
+    const uint64_t head1 = uint64_t(row) * Heads + (live1 ? h1 : 0u);
+    const __nv_bfloat16* qn0 = q_abs + head0 * KIMI_KV_LATENT + lane * 16u;
+    const __nv_bfloat16* qn1 = q_abs + head1 * KIMI_KV_LATENT + lane * 16u;
+    const __nv_bfloat16* qr0 = q_pe  + head0 * KIMI_ROPE_DIM  + lane * 2u;
+    const __nv_bfloat16* qr1 = q_pe  + head1 * KIMI_ROPE_DIM  + lane * 2u;
 
 #pragma unroll
     for (int i = 0; i < 8; i++) {
@@ -1581,8 +1590,8 @@ void mla_gathered_batched_splitk_kernel(
             return kv;
         };
         __shared__ mla_key_tiles::Smem sm_tiles;
-        mla_key_tiles::attend<true>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_pe, q1_pe,
-                                    acc0, acc1, m0, l0, m1, l1);
+        mla_key_tiles::attend<true, Heads * 16u>(sm_tiles, k0, k1, resolve, SCALE, q0_lat, q1_lat, q0_pe, q1_pe,
+                                                acc0, acc1, m0, l0, m1, l1);
     }
     for (uint32_t ki = k0; !Tiled && ki < k1; ki++) {
         const __nv_bfloat16* kv = nullptr;
@@ -1612,9 +1621,11 @@ void mla_gathered_batched_splitk_kernel(
             }
         }
 
-        __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
-        sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
-        sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
+        if (Heads == KIMI_HEADS_TP6 || tid < KIMI_KV_LATENT / 2u) {
+            __nv_bfloat162 lv = *reinterpret_cast<const __nv_bfloat162*>(kv + tid * 2u);
+            sm_k_lat[Lat::store_idx(tid)]      = __bfloat162float(lv.x);
+            sm_k_lat[Lat::store_idx(tid) + 1u] = __bfloat162float(lv.y);
+        }
         if (tid < 32u) {
             __nv_bfloat162 rv = *reinterpret_cast<const __nv_bfloat162*>(kv + KIMI_KV_LATENT + tid * 2u);
             sm_k_pe[tid * 2u]      = __bfloat162float(rv.x);
@@ -1655,24 +1666,26 @@ void mla_gathered_batched_splitk_kernel(
         if (sp == 0u) {
             float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
             float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-            __nv_bfloat16* dst0 = out_latent + (uint64_t(row) * KIMI_HEADS_TP6 + h0) * KIMI_KV_LATENT + lane * 16u;
-            __nv_bfloat16* dst1 = out_latent + (uint64_t(row) * KIMI_HEADS_TP6 + h1) * KIMI_KV_LATENT + lane * 16u;
+            __nv_bfloat16* dst0 = out_latent + (uint64_t(row) * Heads + h0) * KIMI_KV_LATENT + lane * 16u;
+            __nv_bfloat16* dst1 = out_latent + (uint64_t(row) * Heads + h1) * KIMI_KV_LATENT + lane * 16u;
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-                *reinterpret_cast<uint32_t*>(dst0 + i * 2) = f32x2_to_bf16x2(acc0[2 * i] * inv0, acc0[2 * i + 1] * inv0);
-                *reinterpret_cast<uint32_t*>(dst1 + i * 2) = f32x2_to_bf16x2(acc1[2 * i] * inv1, acc1[2 * i + 1] * inv1);
+                *reinterpret_cast<uint32_t*>(dst0 + i * 2) = live0
+                    ? f32x2_to_bf16x2(acc0[2 * i] * inv0, acc0[2 * i + 1] * inv0) : 0u;
+                *reinterpret_cast<uint32_t*>(dst1 + i * 2) = live1
+                    ? f32x2_to_bf16x2(acc1[2 * i] * inv1, acc1[2 * i + 1] * inv1) : 0u;
             }
         }
     } else {
-        float* pa0 = partial_acc + (((uint64_t(row) * splits + sp) * KIMI_HEADS_TP6 + h0) * KIMI_KV_LATENT) + lane * 16u;
-        float* pa1 = partial_acc + (((uint64_t(row) * splits + sp) * KIMI_HEADS_TP6 + h1) * KIMI_KV_LATENT) + lane * 16u;
+        float* pa0 = partial_acc + (((uint64_t(row) * splits + sp) * Heads + h0) * KIMI_KV_LATENT) + lane * 16u;
+        float* pa1 = partial_acc + (((uint64_t(row) * splits + sp) * Heads + h1) * KIMI_KV_LATENT) + lane * 16u;
 #pragma unroll
-        for (int i = 0; i < 16; i++) { pa0[i] = acc0[i]; pa1[i] = acc1[i]; }
+        for (int i = 0; i < 16; i++) { pa0[i] = live0 ? acc0[i] : 0.0f; pa1[i] = live1 ? acc1[i] : 0.0f; }
         if (lane == 0u) {
-            uint64_t ml0 = ((uint64_t(row) * splits + sp) * KIMI_HEADS_TP6 + h0) * 2u;
-            uint64_t ml1 = ((uint64_t(row) * splits + sp) * KIMI_HEADS_TP6 + h1) * 2u;
-            partial_ml[ml0] = m0; partial_ml[ml0 + 1u] = l0;
-            partial_ml[ml1] = m1; partial_ml[ml1 + 1u] = l1;
+            uint64_t ml0 = ((uint64_t(row) * splits + sp) * Heads + h0) * 2u;
+            uint64_t ml1 = ((uint64_t(row) * splits + sp) * Heads + h1) * 2u;
+            partial_ml[ml0] = live0 ? m0 : -INFINITY; partial_ml[ml0 + 1u] = live0 ? l0 : 0.0f;
+            partial_ml[ml1] = live1 ? m1 : -INFINITY; partial_ml[ml1 + 1u] = live1 ? l1 : 0.0f;
         }
     }
 }
@@ -2205,6 +2218,50 @@ void mla_gathered_batched_splitk_tc_kernel(
 }
 #endif  // KIMI_TURBO_MLA_TC || KIMI_MLA_TC_AB_TEST
 
+template <uint32_t Heads>
+KimiFastStatus attend_gathered_batched(
+    CtxV6DescKeyAlignment alignment, const CtxV6BatchGatheredSeqDesc* d_seq_descs,
+    const uint32_t* d_row_seq_map, uint32_t num_seqs, uint32_t total_rows, uint32_t live_heads,
+    CtxV6MlaScratch* scratch, const __nv_bfloat16* d_q_abs, const __nv_bfloat16* d_q_pe,
+    __nv_bfloat16* d_out_latent, cudaStream_t stream)
+{
+    if (!d_seq_descs || !d_row_seq_map || !d_q_abs || !d_q_pe || !d_out_latent ||
+        num_seqs == 0u || total_rows == 0u || live_heads == 0u || live_heads > Heads) {
+        return KIMI_FAST_ERR_INVALID_ARG;
+    }
+    const uint32_t splits = (scratch && scratch->max_m >= total_rows) ? 8u : 1u;
+    const dim3 grid(splits, total_rows);
+    const auto kernel = KIMI_MLA_TILED && alignment == CTX_V6_DESC_KEYS_ALIGNED16
+        ? mla_gathered_batched_splitk_kernel<KIMI_MLA_LAT_PAD, KIMI_MLA_TILED, Heads>
+        : mla_gathered_batched_splitk_kernel<KIMI_MLA_LAT_PAD, false, Heads>;
+    kernel<<<grid, Heads * 16u, 0, stream>>>(
+        d_q_abs, d_q_pe, d_seq_descs, d_row_seq_map, num_seqs, total_rows, d_out_latent,
+        scratch ? scratch->d_partial_acc : nullptr, scratch ? scratch->d_partial_ml : nullptr,
+        live_heads);
+    if (cudaGetLastError() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+
+    if (splits > 1u) {
+        mla_splitk_merge_kernel<Heads><<<dim3(Heads, total_rows), 256, 0, stream>>>(
+            scratch->d_partial_acc, scratch->d_partial_ml, splits, total_rows, d_out_latent);
+        if (cudaGetLastError() != cudaSuccess) return KIMI_FAST_ERR_CUDA;
+    }
+    return KIMI_FAST_OK;
+}
+
+KimiFastStatus init_mla_scratch(uint32_t max_m, uint32_t heads, CtxV6MlaScratch* out_s) {
+    if (!out_s || max_m == 0u || max_m > CTX_V6_MAX_M) return KIMI_FAST_ERR_INVALID_ARG;
+    std::memset(out_s, 0, sizeof(*out_s));
+    out_s->max_m = max_m;
+    const size_t acc_n = size_t(max_m) * CTX_V6_MAX_SPLITS * heads * KIMI_KV_LATENT;
+    const size_t ml_n  = size_t(max_m) * CTX_V6_MAX_SPLITS * heads * 2u;
+    if (cudaMalloc(&out_s->d_partial_acc, acc_n * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&out_s->d_partial_ml, ml_n * sizeof(float)) != cudaSuccess) {
+        ctx_v6_mla_scratch_free(out_s);
+        return KIMI_FAST_ERR_OOM;
+    }
+    return KIMI_FAST_OK;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2213,23 +2270,23 @@ void mla_gathered_batched_splitk_tc_kernel(
 extern "C" {
 
 KimiFastStatus ctx_v6_mla_scratch_init(uint32_t max_m, CtxV6MlaScratch* out_s) {
-    if (!out_s || max_m == 0u || max_m > CTX_V6_MAX_M) return KIMI_FAST_ERR_INVALID_ARG;
-    std::memset(out_s, 0, sizeof(*out_s));
-    out_s->max_m = max_m;
-    size_t acc_n = size_t(max_m) * CTX_V6_MAX_SPLITS * KIMI_HEADS_TP6 * KIMI_KV_LATENT;
-    size_t ml_n  = size_t(max_m) * CTX_V6_MAX_SPLITS * KIMI_HEADS_TP6 * 2u;
-    if (cudaMalloc(&out_s->d_partial_acc, acc_n * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&out_s->d_partial_ml,  ml_n  * sizeof(float)) != cudaSuccess) {
-        ctx_v6_mla_scratch_free(out_s);
-        return KIMI_FAST_ERR_OOM;
-    }
-    return KIMI_FAST_OK;
+    return init_mla_scratch(max_m, KIMI_HEADS_TP6, out_s);
 }
 
 void ctx_v6_mla_scratch_free(CtxV6MlaScratch* s) {
     if (!s) return;
     if (s->d_partial_acc) { cudaFree(s->d_partial_acc); s->d_partial_acc = nullptr; }
     if (s->d_partial_ml)  { cudaFree(s->d_partial_ml);  s->d_partial_ml  = nullptr; }
+}
+
+KimiFastStatus ctx_v6_mla_scratch_init_tp5(uint32_t max_m, CtxV6MlaScratchTp5* scratch) {
+    return init_mla_scratch(max_m, kTp5Heads, scratch ? &scratch->storage : nullptr);
+}
+
+void ctx_v6_mla_scratch_free_tp5(CtxV6MlaScratchTp5* scratch) {
+    if (!scratch) return;
+    ctx_v6_mla_scratch_free(&scratch->storage);
+    scratch->storage.max_m = 0u;
 }
 
 KimiFastStatus ctx_v6_mla_stage_kv(
@@ -2824,42 +2881,25 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched_with_layout(
     const uint32_t* d_row_seq_map,
     uint32_t num_seqs,
     uint32_t total_rows,
-    uint32_t max_eff_keys,
+    uint32_t /*max_eff_keys*/,
     CtxV6MlaScratch* scratch,
     const __nv_bfloat16* d_q_abs,
     const __nv_bfloat16* d_q_pe,
     __nv_bfloat16* d_out_latent,
     cudaStream_t stream)
 {
-    if (!d_seq_descs || !d_row_seq_map || !d_q_abs || !d_q_pe || !d_out_latent ||
-        num_seqs == 0u || total_rows == 0u) {
-        return KIMI_FAST_ERR_INVALID_ARG;
-    }
-    uint32_t splits = (scratch && scratch->max_m >= total_rows)
-                          ? (d_out_latent ? 8u : choose_dynamic_splits(max_eff_keys, total_rows))
-                          : 1u;
+    return attend_gathered_batched<KIMI_HEADS_TP6>(alignment, d_seq_descs, d_row_seq_map, num_seqs,
+        total_rows, KIMI_HEADS_TP6, scratch, d_q_abs, d_q_pe, d_out_latent, stream);
+}
 
-    dim3 g(splits, total_rows);
-    auto kernel = KIMI_MLA_KEY_KERNEL(mla_gathered_batched_splitk_kernel,
-        alignment == CTX_V6_DESC_KEYS_ALIGNED16);
-    kernel<<<g, 256, 0, stream>>>(
-        d_q_abs, d_q_pe, d_seq_descs, d_row_seq_map, num_seqs, total_rows,
-        d_out_latent,
-        scratch ? scratch->d_partial_acc : nullptr,
-        scratch ? scratch->d_partial_ml  : nullptr);
-    if (cudaGetLastError() != cudaSuccess) {
-        return KIMI_FAST_ERR_CUDA;
-    }
-
-    if (splits > 1u) {
-        dim3 mg(KIMI_HEADS_TP6, total_rows);
-        mla_splitk_merge_kernel<<<mg, 256, 0, stream>>>(
-            scratch->d_partial_acc, scratch->d_partial_ml, splits, total_rows, d_out_latent);
-        if (cudaGetLastError() != cudaSuccess) {
-            return KIMI_FAST_ERR_CUDA;
-        }
-    }
-    return KIMI_FAST_OK;
+KimiFastStatus ctx_v6_mla_attend_gathered_batched_tp5(
+    CtxV6DescKeyAlignment alignment, const CtxV6BatchGatheredSeqDesc* d_seq_descs, const uint32_t* d_row_seq_map,
+    uint32_t num_seqs, uint32_t total_rows, uint32_t rank, CtxV6MlaScratchTp5* scratch,
+    const __nv_bfloat16* d_q_abs, const __nv_bfloat16* d_q_pe, __nv_bfloat16* d_out_latent, cudaStream_t stream)
+{
+    const auto heads = kimi::shards::attention_heads(5u, rank).count;
+    return attend_gathered_batched<kTp5Heads>(alignment, d_seq_descs, d_row_seq_map, num_seqs, total_rows,
+        heads, scratch ? &scratch->storage : nullptr, d_q_abs, d_q_pe, d_out_latent, stream);
 }
 
 uint32_t ctx_v6_mla_tc_compiled(void) {

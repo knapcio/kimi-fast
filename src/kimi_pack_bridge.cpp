@@ -1,5 +1,6 @@
 // kimi_pack_bridge.cpp — Strictly Isolated Translation Unit Bridging pack_v6::LoadedPackV6 -> kimi::LoadedLayer
 #include "../pack/kimi_pack_v6.h"
+#include "../pack/kimi_routed_expert_shard.h"
 // Carefully isolate kimi_v6 helpers before including kimi_fast.h macros!
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -100,6 +101,8 @@ bool path_present(const std::string& p) {
 
 bool load_v6_raw(const std::string& path, uint32_t rank, uint32_t world_size, uint32_t num_layers,
                  PackV6Box*& out_box) {
+    const bool tp5 = world_size == 5u;
+    if (tp5 && rank >= world_size) return false;
     out_box = new (std::nothrow) PackV6Box();
     if (!out_box) {
         std::fprintf(stderr, "[pack_v6 bridge] %s: out of host memory\n", path.c_str());
@@ -113,6 +116,10 @@ bool load_v6_raw(const std::string& path, uint32_t rank, uint32_t world_size, ui
     opts.pipeline_alloc_and_hash = true;
     opts.verify_checksums = true;
     opts.allow_managed_fallback = false;
+    if (tp5) {
+        opts.tp5_rank = rank;
+        opts.tp5_layers = num_layers;
+    }
     kimi_v6::LoadV6Stats stats{};
     std::string err;
     if (!kimi_v6::load_pack_v6(path, opts, out_box->pack, &stats, &err)) {
@@ -127,9 +134,9 @@ bool load_v6_raw(const std::string& path, uint32_t rank, uint32_t world_size, ui
     // its exact stride (never the legacy v0 4 KiB compact scales).
     const bool need_moe = (num_layers > 1u);
     const bool cs = (hdr.flags & kimi_v6::PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u;
-    const bool stride_ok = cs ? (hdr.expert_stride_bytes == kimi_v6::KIMI_EXPERT_STRIDE_CS &&
-                                 hdr.expert_scales_bytes == kimi_v6::KIMI_EXPERT_SCALES_CS)
-                              : hdr.expert_stride_bytes == kimi_v6::KIMI_EXPERT_STRIDE_FULL;
+    const bool stride_ok = tp5 || (cs ? (hdr.expert_stride_bytes == kimi_v6::KIMI_EXPERT_STRIDE_CS &&
+                                       hdr.expert_scales_bytes == kimi_v6::KIMI_EXPERT_SCALES_CS)
+                                    : hdr.expert_stride_bytes == kimi_v6::KIMI_EXPERT_STRIDE_FULL);
     if (hdr.rank != rank || hdr.world_size != world_size || hdr.start_layer != 0u ||
         hdr.num_layers < num_layers ||
         (hdr.flags & kimi_v6::PACK_V6_FLAG_HAS_VOCAB) == 0u ||
@@ -218,14 +225,17 @@ uint32_t box_flags(const PackV6Box* box) { return box->pack.header.flags; }
 // top of the loader's section XXH64 (kimi::moe_cs::check_compact_blob). Anything else fails closed with `why` set.
 const uint8_t* box_moe_blob(const PackV6Box* box, const std::string& name, bool& compact, size_t& bytes,
                             std::string& why) {
-    compact = (box->pack.header.flags & kimi_v6::PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u;
+    const auto& hdr = box->pack.header;
+    compact = (hdr.flags & kimi_v6::PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u;
     const auto* td = box->pack.find_tensor(name.c_str());
-    const bool desc_ok = td && (compact ? (td->dtype == kimi_v6::DTYPE_TRELLIS_K1P5 &&
+    // The TP5 metadata path has already checked the complete tensor shape against the rank and layer.
+    const bool tp5 = hdr.world_size == 5u;
+    const bool desc_ok = td && (tp5 || (compact ? (td->dtype == kimi_v6::DTYPE_TRELLIS_K1P5 &&
                                            td->layout == kimi_v6::LAYOUT_MOE_CS_TP6 &&
                                            td->dims[0] == kimi_v6::KIMI_EXPERTS &&
                                            td->dims[1] == kimi_v6::KIMI_EXPERT_STRIDE_CS &&
                                            td->byte_len == kimi_v6::KIMI_MOE_LAYER_BYTES_CS)
-                                        : td->byte_len >= kimi_v6::KIMI_MOE_LAYER_BYTES_FULL);
+                                        : td->byte_len >= kimi_v6::KIMI_MOE_LAYER_BYTES_FULL));
     if (!desc_ok) {
         why = "missing MoE/shared/router tensor";
         if (td) why = "MoE expert tensor does not match the pack's expert layout";
@@ -236,7 +246,12 @@ const uint8_t* box_moe_blob(const PackV6Box* box, const std::string& name, bool&
         why = "MoE expert tensor is not mapped";
         return nullptr;
     }
-    if (compact && !kimi::moe_cs::check_compact_blob(p, td->offset_in_section, &why)) return nullptr;
+    if (compact) {
+        const uint32_t layer = (hdr.flags & kimi_v6::PACK_V6_FLAG_TP5_ROTATED_MOE) ? td->layer_idx : 0u;
+        const size_t codes = tp5 ? 3u * kimi::shards::compact_expert_layout(
+            kimi::shards::tp5_routed_units(hdr.rank, layer).count).code_bytes : kimi::moe_cs::kScalesOff;
+        if (!kimi::moe_cs::check_compact_blob(p, td->offset_in_section, &why, td->dims[1], codes)) return nullptr;
+    }
     bytes = td->byte_len;
     return p;
 }
@@ -260,6 +275,10 @@ struct PackV6OwnedHandle {
 
 uint64_t pack_v6_manifest_hash(const PackV6OwnedHandle* handle) {
     return handle && handle->box ? handle->box->pack.header.manifest_xxh64 : 0;
+}
+
+uint64_t pack_v6_tp5_common_hash(const PackV6OwnedHandle* handle) {
+    return handle && handle->box ? handle->box->pack.tp5_common_xxh64 : 0u;
 }
 
 void free_pack_v6_bridge(PackV6OwnedHandle* handle) {
@@ -445,6 +464,7 @@ bool try_load_pack_v6_bridge(
 
     PackV6Box* box = nullptr;
     if (!load_v6_raw(pack_path, rank, world_size, num_layers, box)) return false;
+    const bool tp5 = world_size == 5u;
 
     auto get_u8  = [&](const std::string& n) -> uint8_t*       { return const_cast<uint8_t*>(static_cast<const uint8_t*>(find_ptr(box, n))); };
     auto get_bf  = [&](const std::string& n) -> __nv_bfloat16* { return const_cast<__nv_bfloat16*>(static_cast<const __nv_bfloat16*>(find_ptr(box, n))); };
@@ -452,12 +472,12 @@ bool try_load_pack_v6_bridge(
     auto get_f32 = [&](const std::string& n) -> float*         { return const_cast<float*>(static_cast<const float*>(find_ptr(box, n))); };
 
     // Bind vocab (lm_head + final norms)
-    *out_lm_w       = get_u8("vocab.lm_head.w");
-    *out_lm_s       = get_u8("vocab.lm_head.s");
-    *out_final_norm = get_bf("vocab.norm");
-    *out_res_norm   = get_bf("vocab.output_attn_res_norm");
-    *out_res_proj   = get_bf("vocab.output_attn_res_proj");
-    if (!*out_lm_w || !*out_lm_s || !*out_final_norm || !*out_res_norm || !*out_res_proj) {
+    auto* lm_w       = get_u8("vocab.lm_head.w");
+    auto* lm_s       = get_u8("vocab.lm_head.s");
+    auto* final_norm = get_bf("vocab.norm");
+    auto* res_norm   = get_bf("vocab.output_attn_res_norm");
+    auto* res_proj   = get_bf("vocab.output_attn_res_proj");
+    if (!lm_w || !lm_s || !final_norm || !res_norm || !res_proj) {
         std::fprintf(stderr, "[pack_v6 bridge] %s: missing vocab lm_head / norm tensors\n", pack_path.c_str());
         delete box;
         return false;
@@ -473,7 +493,18 @@ bool try_load_pack_v6_bridge(
     uint64_t emb_handle = 0;
     const auto* etd = find_desc(box, "vocab.embed_tokens");
     const bool pack_has_sharded_embed = (box_flags(box) & box_sharded_embed_flag()) != 0u;
-    if (steal_monolithic_embed_vmm(box, emb_ptr, emb_bytes, emb_alloc, emb_handle)) {
+    if (tp5) {
+        // The rank-local rows live inside SEC_VOCAB and share its lifetime with lm_head.
+        const void* src = etd ? box->pack.tensor_ptr(*etd) : nullptr;
+        if (!src) {
+            std::fprintf(stderr, "[pack_v6 bridge] %s: missing mapped TP5 embedding shard\n", pack_path.c_str());
+            delete box;
+            return false;
+        }
+        out_embed_buf.ptr = const_cast<void*>(src);
+        out_embed_buf.bytes = etd->byte_len;
+        out_embed_buf.borrowed = true;
+    } else if (steal_monolithic_embed_vmm(box, emb_ptr, emb_bytes, emb_alloc, emb_handle)) {
         out_embed_buf.ptr         = emb_ptr;
         out_embed_buf.bytes       = emb_bytes;
         out_embed_buf.alloc_bytes = emb_alloc;
@@ -540,6 +571,10 @@ bool try_load_pack_v6_bridge(
         return false;
     };
     const bool has_moe = (box_flags(box) & box_has_moe_flag()) != 0u;
+    const bool moe_rotated = (box_flags(box) & kimi_v6::PACK_V6_FLAG_TP5_ROTATED_MOE) != 0u;
+    const uint32_t shared_cols = tp5 ? shards::shared_channels(world_size, rank).count : 1024u;
+    const size_t shared_codes = shards::shared_k2_code_bytes(shared_cols);
+    const size_t shared_bytes = shards::shared_k2_weight_bytes(shared_cols);
     for (uint32_t l = 0; l < num_layers; l++) {
         const auto* lm = box_layer_meta(box, l);
         if (!lm) return fail_close("missing layer meta", l);
@@ -625,8 +660,7 @@ bool try_load_pack_v6_bridge(
             L.w_down_proj   = get_u8(sp + "down_proj.w"); L.s_down_proj = get_u8(sp + "down_proj.s");
             L.w_up_proj     = get_u8(sp + "up_proj.w");   L.s_up_proj   = get_u8(sp + "up_proj.s");
             if (!has_moe) return fail_close("PACK_V6_FLAG_HAS_MOE not set", l);
-            constexpr size_t sh_bytes = 3ull * kimi_v6::KIMI_SHARED_CODES_BYTES + kimi_v6::KIMI_SHARED_SCALES_BYTES;
-            auto* sh = static_cast<uint8_t*>(gather_source(box, sp + "shared_k2", sh_bytes, L.shared_k2_bytes));
+            auto* sh = static_cast<uint8_t*>(gather_source(box, sp + "shared_k2", shared_bytes, L.shared_k2_bytes));
             size_t moe_bytes = 0u;
             bool moe_compact = false;
             std::string moe_why;
@@ -636,23 +670,23 @@ bool try_load_pack_v6_bridge(
                 !L.w_down_proj || !L.s_down_proj || !L.w_up_proj || !L.s_up_proj || !sh) {
                 return fail_close("missing MoE/shared/router tensor", l);
             }
-            constexpr size_t SH_CODES = kimi_v6::KIMI_SHARED_CODES_BYTES;
             L.shared_gate_k2 = sh;
-            L.shared_up_k2   = sh + SH_CODES;
-            L.shared_down_k2 = sh + 2ull * SH_CODES;
-            L.shared_scales  = reinterpret_cast<__half*>(sh + 3ull * SH_CODES);
-            // Non-owning pointer alias (is_vmm=false, ptr owned by PackV6OwnedHandle -> cleared before free!)
+            L.shared_up_k2   = sh + shared_codes;
+            L.shared_down_k2 = sh + 2u * shared_codes;
+            L.shared_scales  = reinterpret_cast<__half*>(sh + 3u * shared_codes);
             L.moe_tp6_buf.ptr   = moe_p;
             L.moe_tp6_buf.bytes = moe_bytes;
+            L.moe_tp6_buf.borrowed = true;
             L.moe_layout        = moe_compact ? kimi::MoeLayout::Compact : kimi::MoeLayout::Full;
+            L.moe_rotated       = moe_rotated;
         }
     }
 
-    // Bind optional TP6 DSpark zero-copy (exact [2432x4, 2304x2] MLP inter matching kimi_loader.cpp!)
+    // Bind the optional draft using the same head groups and FFN slices as the packer.
     if (want_dspark && (box_flags(box) & box_has_dspark_flag()) != 0u) {
-        out_dspark.local_kv_heads = (rank < 4u) ? 3u : 2u;
-        out_dspark.local_q_heads  = out_dspark.local_kv_heads * 6u;
-        out_dspark.local_inter    = (rank < 4u) ? 2432u : 2304u;
+        out_dspark.local_kv_heads = tp5 ? shards::draft_kv_heads(world_size, rank).count : (rank < 4u ? 3u : 2u);
+        out_dspark.local_q_heads = out_dspark.local_kv_heads * 6u;
+        out_dspark.local_inter = tp5 ? shards::draft_intermediate(world_size, rank).count : (rank < 4u ? 2432u : 2304u);
         out_dspark.w_fc           = get_u8("dspark.fc.w");
         out_dspark.s_fc           = get_u8("dspark.fc.s");
         out_dspark.hidden_norm    = get_bf("dspark.hidden_norm");
@@ -686,7 +720,13 @@ bool try_load_pack_v6_bridge(
         out_dspark.loaded = true;
     }
 
-    *out_handle = new PackV6OwnedHandle{box};
+    *out_handle = new (std::nothrow) PackV6OwnedHandle{box};
+    if (!*out_handle) return fail_close("out of host memory for pack handle", 0u);
+    *out_lm_w = lm_w;
+    *out_lm_s = lm_s;
+    *out_final_norm = final_norm;
+    *out_res_norm = res_norm;
+    *out_res_proj = res_proj;
     return true;
 }
 

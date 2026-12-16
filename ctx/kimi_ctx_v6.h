@@ -152,6 +152,11 @@ typedef struct CtxV6MlaScratch {
     float*   d_partial_ml;       // [max_m, CTX_V6_MAX_SPLITS, 16, 2]
 } CtxV6MlaScratch;
 
+// Scratch reserved for the 24 packed heads of the five-rank target attention.
+typedef struct CtxV6MlaScratchTp5 {
+    CtxV6MlaScratch storage;
+} CtxV6MlaScratchTp5;
+
 // A BF16 output batch uses eight splits when it fits the scratch or has enough keys to
 // justify chunking. Gathered waves inherit this choice from the full paged batch.
 static inline CtxV6MlaScratch* ctx_v6_batched_latent_scratch(
@@ -183,6 +188,8 @@ void           ctx_v6_dsa_scratch_free(CtxV6DsaScratch* scratch);
 
 KimiFastStatus ctx_v6_mla_scratch_init(uint32_t max_m, CtxV6MlaScratch* out_scratch);
 void           ctx_v6_mla_scratch_free(CtxV6MlaScratch* scratch);
+KimiFastStatus ctx_v6_mla_scratch_init_tp5(uint32_t max_m, CtxV6MlaScratchTp5* out_scratch);
+void           ctx_v6_mla_scratch_free_tp5(CtxV6MlaScratchTp5* scratch);
 
 // Explicit capacity admission check — returns KIMI_FAST_ERR_OOM if new_len > max_context.
 static inline KimiFastStatus ctx_v6_check_capacity(const CtxV6LayerPool* pool, uint32_t add_tokens) {
@@ -522,6 +529,13 @@ KimiFastStatus ctx_v6_mla_attend_gathered_batched(
 KimiFastStatus ctx_v6_mla_attend_gathered_batched_with_layout(
     CtxV6DescKeyAlignment alignment, const CtxV6BatchGatheredSeqDesc* d_seq_descs, const uint32_t* d_row_seq_map,
     uint32_t num_seqs, uint32_t total_rows, uint32_t max_eff_keys, CtxV6MlaScratch* scratch,
+    const __nv_bfloat16* d_q_abs, const __nv_bfloat16* d_q_pe, __nv_bfloat16* d_out_latent, cudaStream_t stream);
+
+// The same selected-key descriptors with 24 packed query and output heads per row.
+// rank is 0..4 and selects which 19 or 20 head slots are active.
+KimiFastStatus ctx_v6_mla_attend_gathered_batched_tp5(
+    CtxV6DescKeyAlignment alignment, const CtxV6BatchGatheredSeqDesc* d_seq_descs, const uint32_t* d_row_seq_map,
+    uint32_t num_seqs, uint32_t total_rows, uint32_t rank, CtxV6MlaScratchTp5* scratch,
     const __nv_bfloat16* d_q_abs, const __nv_bfloat16* d_q_pe, __nv_bfloat16* d_out_latent, cudaStream_t stream);
 
 // Returns 1 if libkimi_ctx_v6.a was compiled with KIMI_TURBO_MLA_TC=1, else 0.

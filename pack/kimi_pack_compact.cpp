@@ -12,6 +12,7 @@
 // is opened read-only. Bulk data moves with O_DIRECT (4 KiB aligned buffers / offsets / lengths), switched on with
 // F_SETFL on the same descriptors, when the filesystem allows it.
 #include "kimi_pack_v6.h"
+#include "kimi_routed_expert_shard.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -23,6 +24,7 @@
 #include <exception>
 #include <fcntl.h>
 #include <future>
+#include <set>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -351,8 +353,8 @@ bool read_src_manifest(int fd, SrcPack& sp, std::string& why) {
 // The MoE section's tensors in file order, each one full layer bound to exactly one layer meta
 // (meta index = layer_idx - start_layer). They must tile [0, logical_bytes) of the section, so streaming them in
 // order also covers the whole section hash.
-bool plan_moe_tensors(const SrcPack& sp, uint32_t ms, std::vector<uint32_t>& order, std::vector<uint32_t>& meta_idx,
-                      std::string& why) {
+bool plan_moe_tensors(const SrcPack& sp, uint32_t ms, PackV6Layout layout,
+                      std::vector<uint32_t>& order, std::vector<uint32_t>& meta_idx, std::string& why) {
     for (uint32_t i = 0; i < sp.tensors.size(); i++) {
         if (sp.tensors[i].section_idx == ms) order.push_back(i);
     }
@@ -363,6 +365,8 @@ bool plan_moe_tensors(const SrcPack& sp, uint32_t ms, std::vector<uint32_t>& ord
     for (const auto& lm : sp.layers) n_moe_layers += (lm.has_moe != 0u) ? 1u : 0u;
     if (order.empty() || order.size() != n_moe_layers) { why = "MoE tensor count does not match the layer metas"; return false; }
     const uint32_t start = sp.hdr.start_layer;
+    const uint32_t tail_bytes = layout == LAYOUT_MOE_CS_TP5_PROBE ? kimi::moe_cs::kSignTailBytes : 0u;
+    const bool rotated = (sp.hdr.flags & PACK_V6_FLAG_TP5_ROTATED_MOE) != 0u;
     std::vector<uint8_t> bound(sp.layers.size(), 0u);
     uint64_t next_off = 0u;
     for (uint32_t i : order) {
@@ -378,9 +382,15 @@ bool plan_moe_tensors(const SrcPack& sp, uint32_t ms, std::vector<uint32_t>& ord
         bound[li] = 1u;
         char want_name[64];
         std::snprintf(want_name, sizeof(want_name), "L%02u.moe_k1p5", t.layer_idx);
+        size_t stride = sp.hdr.expert_stride_bytes;
+        if (rotated) {
+            const uint32_t units = kimi::shards::tp5_routed_units(sp.hdr.rank, t.layer_idx).count;
+            stride = layout == LAYOUT_MOE_CS_TP5_PROBE ? kimi::shards::compact_expert_layout(units).record_bytes
+                                                       : kimi::shards::full_expert_layout(units).record_bytes;
+        }
         if (std::strncmp(t.name, want_name, sizeof(t.name)) != 0 || t.dtype != DTYPE_TRELLIS_K1P5 ||
-            t.layout != LAYOUT_MOE_COMPACT_TP6 || t.byte_len != KIMI_MOE_LAYER_BYTES_FULL ||
-            t.dims[0] != KIMI_EXPERTS || t.dims[1] != KIMI_EXPERT_STRIDE_FULL ||
+            t.layout != layout || t.byte_len != uint64_t(KIMI_EXPERTS) * stride + tail_bytes ||
+            t.dims[0] != KIMI_EXPERTS || t.dims[1] != stride ||
             (t.offset_in_section % PACK_V6_DIRECT_ALIGN) != 0u || !lm_ok) {
             why = std::string("unexpected MoE tensor ") + t.name;
             return false;
@@ -580,12 +590,14 @@ bool convert_moe_section(const MoeJob& job, std::vector<PackV6TensorDesc>& tenso
     return true;
 }
 
-uint32_t find_moe_section(const SrcPack& sp, std::string& why) {
+uint32_t find_moe_section(const SrcPack& sp, size_t stride, size_t scales, std::string& why, bool compact = false) {
     const PackV6Header& h = sp.hdr;
     if ((h.flags & PACK_V6_FLAG_HAS_MOE) == 0u ||
-        (h.flags & (PACK_V6_FLAG_COMPACT_SCALES | PACK_V6_FLAG_COMPACT_EXPERT_SCALES)) != 0u ||
-        h.expert_stride_bytes != KIMI_EXPERT_STRIDE_FULL || h.expert_scales_bytes != KIMI_EXPERT_SCALES_FULL) {
-        why = "source is not a full-layout MoE pack (flags / expert stride)";
+        (h.flags & PACK_V6_FLAG_COMPACT_SCALES) != 0u ||
+        ((h.flags & PACK_V6_FLAG_COMPACT_EXPERT_SCALES) != 0u) != compact ||
+        h.expert_stride_bytes != stride || h.expert_scales_bytes != scales) {
+        why = compact ? "source is not a compact-layout MoE pack (flags / expert stride)"
+                      : "source is not a full-layout MoE pack (flags / expert stride)";
         return UINT32_MAX;
     }
     uint32_t ms = UINT32_MAX;
@@ -636,10 +648,10 @@ bool compact_impl(const std::string& src_path, const std::string& dst_path, Comp
     if (sfd.get() < 0) { why = "cannot open " + src_path + ": " + errno_str(); return false; }
     SrcPack sp;
     if (!read_src_manifest(sfd.get(), sp, why)) return false;
-    const uint32_t ms = find_moe_section(sp, why);
+    const uint32_t ms = find_moe_section(sp, KIMI_EXPERT_STRIDE_FULL, KIMI_EXPERT_SCALES_FULL, why);
     if (ms == UINT32_MAX) return false;
     std::vector<uint32_t> order, meta_idx;
-    if (!plan_moe_tensors(sp, ms, order, meta_idx, why)) return false;
+    if (!plan_moe_tensors(sp, ms, LAYOUT_MOE_COMPACT_TP6, order, meta_idx, why)) return false;
     std::vector<PackV6SectionDesc> secs;
     uint64_t total = 0u;
     if (!plan_output(sp, ms, uint64_t(order.size()) * KIMI_MOE_LAYER_BYTES_CS, secs, total, why)) return false;
@@ -686,6 +698,187 @@ bool compact_impl(const std::string& src_path, const std::string& dst_path, Comp
 }
 
 }  // namespace
+
+bool read_tp5_embedding_shard(const std::string& path, uint32_t rank,
+                            void* output, size_t output_bytes, std::string& why) {
+    const auto vocab = kimi::shards::vocab_rows(5u, rank);
+    const uint64_t expected_bytes = uint64_t(vocab.count) * KIMI_HIDDEN * sizeof(uint16_t);
+    if (vocab.count == 0u || !output || output_bytes != expected_bytes) {
+        why = "invalid rank or buffer size for TP5 embeddings";
+        return false;
+    }
+
+    UniqueFd input(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (input.get() < 0) { why = "cannot open " + path + ": " + errno_str(); return false; }
+    SrcPack pack;
+    if (!read_src_manifest(input.get(), pack, why)) return false;
+    constexpr uint32_t required = PACK_V6_FLAG_TP5_EXPERIMENT | PACK_V6_FLAG_SHARDED_EMBED;
+    if (pack.hdr.world_size != 5u || pack.hdr.rank != rank || (pack.hdr.flags & required) != required) {
+        why = "pack identity or embedding flags mismatch";
+        return false;
+    }
+
+    const PackV6TensorDesc* embed = nullptr;
+    for (const auto& t : pack.tensors) {
+        if (std::strcmp(t.name, "vocab.embed_tokens") != 0) continue;
+        if (embed) { why = "duplicate embedding tensor"; return false; }
+        embed = &t;
+    }
+    if (!embed || pack.secs[embed->section_idx].kind != SEC_VOCAB || embed->layer_idx != 0xFFFFFFFEu ||
+        embed->dtype != DTYPE_BF16 || embed->layout != LAYOUT_ROW_MAJOR ||
+        embed->rank_row0 != vocab.first || embed->rank_rows != vocab.count ||
+        embed->dims[0] != vocab.count || embed->dims[1] != KIMI_HIDDEN ||
+        embed->dims[2] != 0u || embed->dims[3] != 0u || embed->byte_len != expected_bytes ||
+        embed->offset_in_section % PACK_V6_TENSOR_ALIGN != 0u) {
+        why = "invalid TP5 embedding descriptor";
+        return false;
+    }
+
+    const uint64_t file_offset = pack.secs[embed->section_idx].file_off + embed->offset_in_section;
+    if (!pread_full(input.get(), output, output_bytes, file_offset) ||
+        xxh64(output, output_bytes, 0) != embed->xxh64) {
+        why = "embedding read or XXH64 check failed";
+        return false;
+    }
+    drop_cache(input.get(), file_offset, output_bytes, false);
+    why.clear();
+    return true;
+}
+
+bool read_pack_v6_dense_layer(const std::string& path, uint32_t world, uint32_t rank, uint32_t layer,
+                              size_t max_bytes, PackedDenseLayer& output, std::string& why) {
+    UniqueFd input(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (input.get() < 0) { why = "cannot open " + path + ": " + errno_str(); return false; }
+    SrcPack pack;
+    if (!read_src_manifest(input.get(), pack, why)) return false;
+    const auto& header = pack.hdr;
+    if ((world != 5u && world != 6u) || rank >= world || header.rank != rank || header.world_size != world ||
+        ((header.flags & PACK_V6_FLAG_TP5_EXPERIMENT) != 0u) != (world == 5u) ||
+        (header.flags & PACK_V6_FLAG_EC_MXFP8) != 0u ||
+        header.total_model_layers != KIMI_NUM_LAYERS || header.start_layer >= KIMI_NUM_LAYERS ||
+        header.num_layers > KIMI_NUM_LAYERS - header.start_layer ||
+        layer < header.start_layer || layer - header.start_layer >= header.num_layers) {
+        why = "pack identity or dense layer range mismatch";
+        return false;
+    }
+
+    const auto& meta = pack.layers[layer - header.start_layer];
+    if (meta.layer_idx != layer || meta.dense_sec >= pack.secs.size()) {
+        why = "dense layer metadata mismatch";
+        return false;
+    }
+    const auto& section = pack.secs[meta.dense_sec];
+    if (section.kind != SEC_DENSE || meta.dense_bytes == 0u || meta.dense_bytes > max_bytes ||
+        !range_ok(meta.dense_off, meta.dense_bytes, section.logical_bytes)) {
+        why = "dense layer extent or allocation limit mismatch";
+        return false;
+    }
+
+    PackedDenseLayer candidate;
+    candidate.meta = meta;
+    std::set<std::string> names;
+    for (const auto& tensor : pack.tensors) {
+        if (tensor.section_idx != meta.dense_sec || tensor.layer_idx != layer) continue;
+        if (tensor.offset_in_section < meta.dense_off ||
+            tensor.offset_in_section % PACK_V6_TENSOR_ALIGN != 0u ||
+            !range_ok(tensor.offset_in_section - meta.dense_off, tensor.byte_len, meta.dense_bytes) ||
+            tensor.byte_len == 0u || !names.insert(tensor.name).second) {
+            why = std::string("invalid or duplicate dense tensor ") + tensor.name;
+            return false;
+        }
+        auto& relative = candidate.tensors.emplace_back(tensor);
+        relative.offset_in_section -= meta.dense_off;
+    }
+    if (candidate.tensors.empty()) { why = "no tensors in dense layer"; return false; }
+
+    const uint64_t file_offset = section.file_off + meta.dense_off;
+    candidate.bytes.resize(meta.dense_bytes);
+    if (!pread_full(input.get(), candidate.bytes.data(), candidate.bytes.size(), file_offset)) {
+        why = "cannot read dense layer";
+        return false;
+    }
+    uint64_t previous_end = 0u;
+    std::sort(candidate.tensors.begin(), candidate.tensors.end(),
+              [](const auto& a, const auto& b) { return a.offset_in_section < b.offset_in_section; });
+    for (const auto& tensor : candidate.tensors) {
+        if (tensor.offset_in_section < previous_end ||
+            xxh64(candidate.bytes.data() + tensor.offset_in_section, tensor.byte_len, 0) != tensor.xxh64) {
+            why = std::string("dense tensor overlap or XXH64 mismatch: ") + tensor.name;
+            return false;
+        }
+        previous_end = tensor.offset_in_section + tensor.byte_len;
+    }
+    drop_cache(input.get(), file_offset, meta.dense_bytes, false);
+    output = std::move(candidate);
+    why.clear();
+    return true;
+}
+
+bool read_tp5_moe_layer(const std::string& path, uint32_t rank, uint32_t layer,
+                       std::vector<uint8_t>& output, std::string& why, kimi::MoeLayout scales, bool rotated) {
+    const auto geometry = kimi::shards::tp5_routed_units(rank, rotated ? layer : 0u);
+    if (geometry.count == 0u || layer == 0u || layer >= KIMI_NUM_LAYERS) {
+        why = "invalid rank or routed layer for TP5";
+        return false;
+    }
+
+    UniqueFd input(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (input.get() < 0) { why = "cannot open " + path + ": " + errno_str(); return false; }
+    SrcPack pack;
+    if (!read_src_manifest(input.get(), pack, why)) return false;
+    const auto& header = pack.hdr;
+    if (header.world_size != 5u || header.rank != rank ||
+        (header.flags & PACK_V6_FLAG_TP5_EXPERIMENT) == 0u ||
+        ((header.flags & PACK_V6_FLAG_TP5_ROTATED_MOE) != 0u) != rotated ||
+        header.total_model_layers != KIMI_NUM_LAYERS || header.start_layer >= KIMI_NUM_LAYERS ||
+        header.num_layers > KIMI_NUM_LAYERS - header.start_layer ||
+        layer < header.start_layer || layer - header.start_layer >= header.num_layers) {
+        why = "TP5 pack identity or layer range mismatch";
+        return false;
+    }
+    if (scales != kimi::MoeLayout::Full && scales != kimi::MoeLayout::Compact) {
+        why = "unknown MoE scale format";
+        return false;
+    }
+    const bool compact = scales == kimi::MoeLayout::Compact;
+    const auto layout = kimi::shards::full_expert_layout(geometry.count);
+    const size_t stride = compact ? kimi::shards::compact_expert_layout(geometry.count).record_bytes
+                                  : layout.record_bytes;
+    const size_t codes = 3u * layout.code_bytes;
+    const uint32_t section = find_moe_section(pack, rotated ? 0u : stride, rotated ? 0u : stride - codes, why, compact);
+    if (section == UINT32_MAX) return false;
+    std::vector<uint32_t> order, meta_indices;
+    const auto tensor_layout = compact ? LAYOUT_MOE_CS_TP5_PROBE : LAYOUT_MOE_FULL_TP5_PROBE;
+    if (!plan_moe_tensors(pack, section, tensor_layout, order, meta_indices, why)) return false;
+    const auto layer_it = std::find(meta_indices.begin(), meta_indices.end(), layer - header.start_layer);
+    if (layer_it == meta_indices.end()) { why = "missing routed layer"; return false; }
+    const auto& tensor = pack.tensors[order[layer_it - meta_indices.begin()]];
+    if (tensor.rank_row0 != 0u || tensor.rank_rows != KIMI_EXPERTS ||
+        tensor.dims[2] != (compact ? kimi::moe_cs::kSignTailBytes : 0u) || tensor.dims[3] != 0u) {
+        why = "TP5 MoE layer tensor dimensions mismatch";
+        return false;
+    }
+
+    const uint64_t offset = pack.secs[section].file_off + tensor.offset_in_section;
+    std::vector<uint8_t> bytes(tensor.byte_len);
+    Xxh64Stream hash;
+    hash.reset(0u);
+    for (size_t rel = 0u; rel < bytes.size(); rel += kCopyChunk) {
+        const size_t count = std::min(kCopyChunk, bytes.size() - rel);
+        auto* destination = bytes.data() + rel;
+        if (!pread_full(input.get(), destination, count, offset + rel)) {
+            why = "cannot read TP5 MoE layer";
+            return false;
+        }
+        hash.update(destination, count);
+        drop_cache(input.get(), offset + rel, count, false);
+    }
+    if (hash.digest() != tensor.xxh64) { why = "TP5 MoE layer XXH64 mismatch"; return false; }
+    if (compact && !kimi::moe_cs::validate_compact_layer(bytes.data(), &why, stride, codes)) return false;
+    output.swap(bytes);
+    why.clear();
+    return true;
+}
 
 bool compact_pack_v6(const std::string& src_path, const std::string& dst_path, CompactPackStats* stats,
                      std::string* err_msg, bool verbose, CompactVerifyFn verify, void* verify_ctx) {

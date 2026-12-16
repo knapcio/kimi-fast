@@ -1,8 +1,10 @@
 // kimi_packer_v6.cpp — Streaming Single-Pass ModelManifest v6 Packer + Exact Math Primitives
 // Strictly self-contained inside kimi-fast/pack/. Zero modifications outside pack/.
 #include "kimi_pack_v6.h"
+#include "kimi_routed_expert_shard.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -621,6 +623,38 @@ bool pack_sign_bits(const std::vector<uint8_t>& raw_i8, uint32_t expected_len,
     return true;
 }
 
+bool make_tp5_compact_signs(uint8_t* tail, const std::vector<uint8_t>& in, const std::vector<uint8_t>& out,
+                           const std::array<const uint16_t*, 3>& scales) {
+    namespace cs = kimi::moe_cs;
+    std::memset(tail, 0, cs::kSignTailBytes);
+    for (uint32_t side = 0u; side < 2u; ++side) {
+        const auto& signs = side == 0u ? in : out;
+        auto* relative = tail + side * cs::kMaskWords * sizeof(uint32_t);
+        for (uint32_t block = 0u; block < cs::kBlocks; ++block) {
+            bool nonzero = false;
+            const uint32_t first_table = side == 0u ? 0u : 2u;
+            const uint32_t end_table = side == 0u ? 2u : 3u;
+            for (uint32_t table = first_table; table < end_table; ++table) {
+                for (uint32_t expert = 0u; expert < KIMI_EXPERTS; ++expert) {
+                    const uint16_t magnitude = scales[table][size_t(expert) * cs::kBlocks + block] & 0x7FFFu;
+                    if (magnitude >= 0x7C00u) return false;
+                    nonzero |= magnitude != 0u;
+                }
+            }
+            constexpr uint32_t block_bytes = 16u;
+            const uint32_t begin = block * block_bytes;
+            const uint8_t polarity = (signs[begin] & 1u) != 0u ? 0xFFu : 0u;
+            for (uint32_t i = begin; i < begin + block_bytes; ++i) {
+                relative[i] = signs[i] ^ polarity;
+                if (!nonzero && relative[i] != 0u) return false;
+            }
+        }
+    }
+    std::memcpy(tail + cs::kTailMagicOff, &cs::kTailMagic, sizeof(cs::kTailMagic));
+    std::memcpy(tail + cs::kTailMagicOff + sizeof(cs::kTailMagic), &cs::kTailVersion, sizeof(cs::kTailVersion));
+    return true;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -987,15 +1021,15 @@ bool decode_ec_mxfp8_blob_to_l1(
 // Permute MLA kv_b_bf16 [H=16, 256, L=512] ->
 //   w_uk [H=16, D=128, L=512] (rows 0..127 of each head)
 //   w_uv_coalesced [H=16][L/2=256][D=128][2 BF16] (rows 128..255 of each head, transposed & paired!)
-void split_and_coalesce_mla_kvb(
+static void split_and_coalesce_mla_kvb_heads(
     const uint16_t* kv_b_bf16,
     uint16_t* dst_w_uk,
-    uint16_t* dst_w_uv_coalesced)
+    uint16_t* dst_w_uv_coalesced,
+    uint32_t heads)
 {
-    constexpr uint32_t H = KIMI_HEADS_TP6;   // 16
     constexpr uint32_t D = KIMI_HEAD_DIM;    // 128
     constexpr uint32_t L = KIMI_KV_LATENT;   // 512
-    for (uint32_t h = 0; h < H; h++) {
+    for (uint32_t h = 0; h < heads; h++) {
         const uint16_t* h_src = kv_b_bf16 + uint64_t(h) * (2u * D) * L;
         // 1. W_uk: rows [0..128) contiguous
         std::memcpy(dst_w_uk + uint64_t(h) * D * L, h_src, uint64_t(D) * L * sizeof(uint16_t));
@@ -1012,6 +1046,11 @@ void split_and_coalesce_mla_kvb(
     }
 }
 
+void split_and_coalesce_mla_kvb(const uint16_t* kv_b_bf16,
+                               uint16_t* dst_w_uk, uint16_t* dst_w_uv_coalesced) {
+    split_and_coalesce_mla_kvb_heads(kv_b_bf16, dst_w_uk, dst_w_uv_coalesced, KIMI_HEADS_TP6);
+}
+
 // ============================================================================
 // 5. Streaming Single-Pass Shard Packer
 // ============================================================================
@@ -1019,16 +1058,31 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     using Clock = std::chrono::steady_clock;
     auto t0 = Clock::now();
 
-    if (opts.world_size != KIMI_TP_WORLD || opts.rank >= opts.world_size) {
+    const bool tp5_probe = opts.world_size == 5u;
+    const bool tp5_compact = opts.tp5_compact_expert_scales;
+    const bool tp5_rotated = opts.tp5_rotate_moe_shards;
+    if ((opts.world_size != KIMI_TP_WORLD && !tp5_probe) || opts.rank >= opts.world_size) {
         std::fprintf(stderr, "[pack_v6] Invalid rank=%u world=%u (expected TP6)\n",
                      opts.rank, opts.world_size);
         return false;
     }
     if (opts.start_layer >= KIMI_NUM_LAYERS ||
         opts.num_layers == 0u ||
-        opts.start_layer + opts.num_layers > KIMI_NUM_LAYERS) {
+        opts.num_layers > KIMI_NUM_LAYERS - opts.start_layer) {
         std::fprintf(stderr, "[pack_v6] Invalid layer range [%u, %u)\n",
                      opts.start_layer, opts.start_layer + opts.num_layers);
+        return false;
+    }
+    if (tp5_probe && opts.compact_scales) {
+        std::fprintf(stderr, "[pack_v6] Experimental TP5 does not support the legacy scale format\n");
+        return false;
+    }
+    if (tp5_compact && (!tp5_probe || !opts.pack_moe)) {
+        std::fprintf(stderr, "[pack_v6] Experimental TP5 compact scales require TP5 MoE packing\n");
+        return false;
+    }
+    if (tp5_rotated && (!tp5_probe || !opts.pack_moe)) {
+        std::fprintf(stderr, "[pack_v6] Rotating expert shards require TP5 MoE packing\n");
         return false;
     }
 #ifdef __linux__
@@ -1044,6 +1098,22 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
 
     const uint32_t num_threads = std::max(1u, opts.num_threads);
     const uint32_t rank = opts.rank;
+    const auto heads = kimi::shards::attention_heads(opts.world_size, rank);
+    const uint32_t padded_heads = kimi::shards::packed_attention_heads(opts.world_size, rank);
+    const uint32_t attn_begin = heads.first * KIMI_HEAD_DIM;
+    const uint32_t attn_rows = heads.count * KIMI_HEAD_DIM;
+    const uint32_t attn_padded = padded_heads * KIMI_HEAD_DIM;
+    const auto dense = kimi::shards::dense_channels(opts.world_size, rank);
+    const uint32_t dense_padded = kimi::shards::packed_dense_channels(opts.world_size, rank);
+    const auto fixed_shard = kimi::shards::routed_units(opts.world_size, rank);
+    const auto fixed_layout = kimi::shards::full_expert_layout(fixed_shard.count);
+    static_assert(kimi::shards::full_expert_layout(4u).record_bytes == KIMI_EXPERT_STRIDE_FULL);
+    static_assert(kimi::shards::compact_expert_layout(4u).record_bytes == KIMI_EXPERT_STRIDE_CS);
+    auto stride_for_units = [&](uint32_t units) -> uint32_t {
+        if (opts.compact_scales) return KIMI_EXPERT_STRIDE_COMP;
+        if (tp5_compact) return static_cast<uint32_t>(kimi::shards::compact_expert_layout(units).record_bytes);
+        return static_cast<uint32_t>(kimi::shards::full_expert_layout(units).record_bytes);
+    };
     std::atomic<uint64_t> ec_bpw_num{0};
     std::atomic<uint64_t> ec_bpw_den{0};
 
@@ -1054,6 +1124,9 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     if (opts.compact_scales) flags |= PACK_V6_FLAG_COMPACT_SCALES;
     if (opts.pack_vocab)     flags |= PACK_V6_FLAG_HAS_VOCAB;
     if (!opts.dspark_dir.empty()) flags |= PACK_V6_FLAG_HAS_DSPARK;
+    if (tp5_probe) flags |= PACK_V6_FLAG_TP5_EXPERIMENT;
+    if (tp5_compact) flags |= PACK_V6_FLAG_COMPACT_EXPERT_SCALES;
+    if (tp5_rotated) flags |= PACK_V6_FLAG_TP5_ROTATED_MOE;
 
     uint32_t sec_idx_map[SEC_MAX];
     for (uint32_t i = 0; i < SEC_MAX; i++) sec_idx_map[i] = 0xFFFFFFFFu;
@@ -1080,27 +1153,27 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         }
 
         if (!pw.begin_section(SEC_VOCAB)) return false;
-        ShardRange vs = tp6_vocab_shard(rank);
+        const auto vs = kimi::shards::vocab_rows(opts.world_size, rank);
 
         // 1. If sharded_embed, place TP6 slice inside SEC_VOCAB; otherwise full embed goes in dedicated SEC_EMBED!
         if (opts.sharded_embed) {
-            std::vector<uint8_t> embed_slice(uint64_t(vs.rows) * KIMI_HIDDEN * 2ull);
-            if (!vf.read_range(it_e->second, uint64_t(vs.row0) * KIMI_HIDDEN * 2ull,
+            std::vector<uint8_t> embed_slice(uint64_t(vs.count) * KIMI_HIDDEN * 2ull);
+            if (!vf.read_range(it_e->second, uint64_t(vs.first) * KIMI_HIDDEN * 2ull,
                                embed_slice.data(), embed_slice.size())) return false;
             if (!pw.append_tensor("vocab.embed_tokens", DTYPE_BF16, LAYOUT_ROW_MAJOR,
                                   0xFFFFFFFEu, embed_slice.data(), embed_slice.size(),
-                                  vs.row0, vs.rows, vs.rows, KIMI_HIDDEN)) return false;
+                                  vs.first, vs.count, vs.count, KIMI_HIDDEN)) return false;
             embed_slice.clear(); embed_slice.shrink_to_fit();
         }
 
         // 2. Sharded lm_head [v_cnt, 7168] -> L1 MXFP8 or EC-MXFP8
-        std::vector<uint16_t> head_slice(uint64_t(vs.rows) * KIMI_HIDDEN);
-        if (!vf.read_range(it_h->second, uint64_t(vs.row0) * KIMI_HIDDEN * 2ull,
+        std::vector<uint16_t> head_slice(uint64_t(vs.count) * KIMI_HIDDEN);
+        if (!vf.read_range(it_h->second, uint64_t(vs.first) * KIMI_HIDDEN * 2ull,
                            head_slice.data(), head_slice.size() * 2ull)) return false;
         std::vector<StagedTensor> head_staged;
         if (!stage_quant_matrix(head_staged, "vocab.lm_head", 0xFFFFFFFEu,
-                                head_slice.data(), vs.rows, KIMI_HIDDEN,
-                                vs.row0, vs.rows, opts.use_ec_mxfp8,
+                                head_slice.data(), vs.count, KIMI_HIDDEN,
+                                vs.first, vs.count, opts.use_ec_mxfp8,
                                 ec_bpw_num, ec_bpw_den)) return false;
         head_slice.clear(); head_slice.shrink_to_fit();
         for (const auto& t : head_staged) {
@@ -1181,12 +1254,12 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         m.has_moe      = (!m.is_dense_ffn && opts.pack_moe) ? 1u : 0u;
         if (m.has_moe) any_moe_layer = true;
         if (!m.is_dense_ffn) {
-            auto dr = tp6_down_proj_shard(rank);
-            auto ur = tp6_up_proj_shard(rank);
-            auto rr = tp6_router_shard(rank);
-            m.down_row0 = dr.row0; m.down_rows = dr.rows;
-            m.up_row0   = ur.row0; m.up_rows   = ur.rows;
-            m.router_row0 = rr.row0; m.router_rows = rr.rows;
+            const auto dr = kimi::shards::routed_down_rows(opts.world_size, rank);
+            const auto ur = kimi::shards::routed_up_rows(opts.world_size, rank);
+            const auto rr = kimi::shards::router_rows(opts.world_size, rank);
+            m.down_row0 = dr.first; m.down_rows = dr.count;
+            m.up_row0   = ur.first; m.up_rows   = ur.count;
+            m.router_row0 = rr.first; m.router_rows = rr.count;
         }
         m.dense_sec  = 0xFFFFFFFFu;
         m.shared_sec = 0xFFFFFFFFu;
@@ -1261,6 +1334,31 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
                                       0u, N, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den);
         };
 
+        auto stage_padded_rows = [&](const char* st_name, const std::string& out_name,
+                                     uint32_t first, uint32_t rows, uint32_t pitch, uint32_t cols) -> bool {
+            if (rows == pitch) return stage_quant_rows(st_name, out_name, first, rows, cols);
+            auto it = df.tensors.find(st_name);
+            if (it == df.tensors.end()) return false;
+            std::vector<uint16_t> padded(uint64_t(pitch) * cols);
+            if (!df.read_range(it->second, uint64_t(first) * cols * 2u,
+                               padded.data(), uint64_t(rows) * cols * 2u)) return false;
+            return stage_quant_matrix(out_tensors, out_name, L, padded.data(), pitch, cols,
+                                      first, rows, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den);
+        };
+
+        auto stage_padded_cols = [&](const char* st_name, const std::string& out_name, uint32_t rows,
+                                     uint32_t full, uint32_t first, uint32_t cols, uint32_t pitch) -> bool {
+            if (cols == pitch) return stage_quant_cols(st_name, out_name, rows, full, first, cols);
+            std::vector<uint16_t> slice;
+            if (!df.read_bf16_col_slice(st_name, rows, full, first, cols, slice)) return false;
+            std::vector<uint16_t> padded(uint64_t(rows) * pitch);
+            for (uint32_t row = 0u; row < rows; ++row) {
+                std::copy_n(slice.data() + uint64_t(row) * cols, cols, padded.data() + uint64_t(row) * pitch);
+            }
+            return stage_quant_matrix(out_tensors, out_name, L, padded.data(), rows, pitch,
+                                      0u, rows, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den);
+        };
+
         // 1. Common layer norms & residuals
         if (!stage_bf16_vec("input_layernorm.weight",         sp + "input_ln",      7168u) ||
             !stage_bf16_vec("post_attention_layernorm.weight", sp + "post_attn_ln", 7168u) ||
@@ -1271,32 +1369,32 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             return false;
         }
 
-        // 2. o_proj TP6 column slice [7168, 12288] -> [7168, 2048]
-        if (!stage_quant_cols("self_attn.o_proj.bf16", sp + "o_proj",
-                              7168u, 12288u, rank * 2048u, 2048u)) return false;
+        // The extra attention slots in the probe have a zero output projection.
+        if (!stage_padded_cols("self_attn.o_proj.bf16", sp + "o_proj",
+                               7168u, 12288u, attn_begin, attn_rows, attn_padded)) return false;
 
         // 3. Attention weights (KDA vs MLA+DSA)
         if (!lm.is_mla) {
-            // Fused qkvg [8192, 7168] from 4 x [2048, 7168] TP6 row slices
+            // Pad Q, K, V and G independently to their local slot widths.
             const char* qnames[4] = {"self_attn.q_proj.bf16", "self_attn.k_proj.bf16",
                                      "self_attn.v_proj.bf16", "self_attn.g_proj.bf16"};
-            std::vector<uint16_t> qkvg(8192ull * 7168ull);
+            std::vector<uint16_t> qkvg(uint64_t(4u * attn_padded) * 7168u);
             for (int s = 0; s < 4; s++) {
                 auto it = df.tensors.find(qnames[s]);
                 if (it == df.tensors.end()) return false;
-                if (!df.read_range(it->second, uint64_t(rank) * 2048ull * 7168ull * 2ull,
-                                   qkvg.data() + uint64_t(s) * 2048ull * 7168ull,
-                                   2048ull * 7168ull * 2ull)) return false;
+                if (!df.read_range(it->second, uint64_t(attn_begin) * 7168u * 2u,
+                                   qkvg.data() + uint64_t(s) * attn_padded * 7168u,
+                                   uint64_t(attn_rows) * 7168u * 2u)) return false;
             }
-            if (!stage_quant_matrix(out_tensors, sp + "qkvg", L, qkvg.data(), 8192u, 7168u,
-                                    rank * 2048u, 8192u, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den)) {
+            if (!stage_quant_matrix(out_tensors, sp + "qkvg", L, qkvg.data(), 4u * attn_padded, 7168u,
+                                    attn_begin, 4u * attn_rows, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den)) {
                 return false;
             }
             qkvg.clear(); qkvg.shrink_to_fit();
 
-            if (!stage_quant_rows("self_attn.f_a_proj.bf16", sp + "f_a", 0u,          128u,  7168u) ||
-                !stage_quant_rows("self_attn.f_b_proj.bf16", sp + "f_b", rank * 2048u, 2048u, 128u) ||
-                !stage_quant_rows("self_attn.b_proj.bf16",   sp + "b",   rank * 16u,   16u,   7168u)) {
+            if (!stage_quant_rows("self_attn.f_a_proj.bf16", sp + "f_a", 0u, 128u, 7168u) ||
+                !stage_padded_rows("self_attn.f_b_proj.bf16", sp + "f_b", attn_begin, attn_rows, attn_padded, 128u) ||
+                !stage_padded_rows("self_attn.b_proj.bf16", sp + "b", heads.first, heads.count, padded_heads, 7168u)) {
                 return false;
             }
 
@@ -1304,14 +1402,14 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             auto stage_conv = [&](const char* st_name, const std::string& out_name) -> bool {
                 auto it = df.tensors.find(st_name);
                 if (it == df.tensors.end()) return false;
-                std::vector<float> ftmp(2048u * 4u);
-                if (!df.read_range(it->second, uint64_t(rank) * 2048ull * 4ull * 4ull,
+                std::vector<float> ftmp(attn_rows * 4u);
+                if (!df.read_range(it->second, uint64_t(attn_begin) * 4u * 4u,
                                    ftmp.data(), ftmp.size() * 4ull)) return false;
                 StagedTensor t{};
                 t.name = out_name; t.dtype = DTYPE_BF16; t.layout = LAYOUT_ROW_MAJOR;
-                t.layer_idx = L; t.rank_row0 = rank * 2048u; t.rank_rows = 2048u;
-                t.dims[0] = 2048u; t.dims[1] = 4u;
-                t.data.resize(2048u * 4u * 2u);
+                t.layer_idx = L; t.rank_row0 = attn_begin; t.rank_rows = attn_rows;
+                t.dims[0] = attn_padded; t.dims[1] = 4u;
+                t.data.resize(attn_padded * 4u * 2u);
                 uint16_t* dst = reinterpret_cast<uint16_t*>(t.data.data());
                 for (size_t i = 0; i < ftmp.size(); i++) dst[i] = f32_to_bf16_rne(ftmp[i]);
                 out_tensors.push_back(std::move(t));
@@ -1329,17 +1427,17 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             {
                 StagedTensor t{};
                 t.name = sp + "dt_bias"; t.dtype = DTYPE_F32; t.layout = LAYOUT_ROW_MAJOR;
-                t.layer_idx = L; t.rank_row0 = rank * 2048u; t.rank_rows = 2048u; t.dims[0] = 2048u;
-                t.data.resize(2048u * 4u);
-                if (!df.read_range(it_dt->second, uint64_t(rank) * 2048ull * 4ull, t.data.data(), t.data.size())) return false;
+                t.layer_idx = L; t.rank_row0 = attn_begin; t.rank_rows = attn_rows; t.dims[0] = attn_padded;
+                t.data.resize(attn_padded * 4u);
+                if (!df.read_range(it_dt->second, uint64_t(attn_begin) * 4u, t.data.data(), attn_rows * 4u)) return false;
                 out_tensors.push_back(std::move(t));
             }
             {
                 StagedTensor t{};
                 t.name = sp + "a_log"; t.dtype = DTYPE_F32; t.layout = LAYOUT_ROW_MAJOR;
-                t.layer_idx = L; t.rank_row0 = rank * 16u; t.rank_rows = 16u; t.dims[0] = 16u;
-                t.data.resize(16u * 4u);
-                if (!df.read_range(it_al->second, uint64_t(rank) * 16ull * 4ull, t.data.data(), t.data.size())) return false;
+                t.layer_idx = L; t.rank_row0 = heads.first; t.rank_rows = heads.count; t.dims[0] = padded_heads;
+                t.data.resize(padded_heads * 4u);
+                if (!df.read_range(it_al->second, uint64_t(heads.first) * 4u, t.data.data(), heads.count * 4u)) return false;
                 out_tensors.push_back(std::move(t));
             }
             if (!stage_bf16_vec("self_attn.o_norm.weight", sp + "o_norm", 128u)) return false;
@@ -1347,42 +1445,43 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             // MLA + DSA Indexer
             if (!stage_quant_rows("self_attn.q_a_proj.bf16",           sp + "q_a",  0u,           1536u, 7168u) ||
                 !stage_bf16_vec  ("self_attn.q_a_layernorm.weight",    sp + "q_ln", 1536u) ||
-                !stage_quant_rows("self_attn.q_b_proj.bf16",           sp + "q_b",  rank * 3072u, 3072u, 1536u) ||
+                !stage_padded_rows("self_attn.q_b_proj.bf16",          sp + "q_b",
+                                   heads.first * 192u, heads.count * 192u, padded_heads * 192u, 1536u) ||
                 !stage_quant_rows("self_attn.kv_a_proj_with_mqa.bf16", sp + "kv_a", 0u,           576u,  7168u) ||
                 !stage_bf16_vec  ("self_attn.kv_a_layernorm.weight",   sp + "kv_ln", 512u)) {
                 return false;
             }
-            // kv_b_proj: BOTH MXFP8/EC-MXFP8 AND split BF16 W_uk [16,128,512] + coalesced W_uv [16][256][128][2]!
+            // Write packed kv_b plus the split and coalesced weights, all with the same padded slots.
             auto it_kvb = df.tensors.find("self_attn.kv_b_proj.bf16");
             if (it_kvb == df.tensors.end()) return false;
-            std::vector<uint16_t> kvb_bf16(4096ull * 512ull);
-            if (!df.read_range(it_kvb->second, uint64_t(rank) * 4096ull * 512ull * 2ull,
-                               kvb_bf16.data(), kvb_bf16.size() * 2ull)) return false;
-            if (!stage_quant_matrix(out_tensors, sp + "kv_b", L, kvb_bf16.data(), 4096u, 512u,
-                                    rank * 4096u, 4096u, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den)) {
+            std::vector<uint16_t> kvb_bf16(uint64_t(padded_heads) * 256u * 512u);
+            if (!df.read_range(it_kvb->second, uint64_t(heads.first) * 256u * 512u * 2u,
+                               kvb_bf16.data(), uint64_t(heads.count) * 256u * 512u * 2u)) return false;
+            if (!stage_quant_matrix(out_tensors, sp + "kv_b", L, kvb_bf16.data(), padded_heads * 256u, 512u,
+                                    heads.first * 256u, heads.count * 256u, opts.use_ec_mxfp8, ec_bpw_num, ec_bpw_den)) {
                 return false;
             }
             {
                 StagedTensor t_uk{}, t_uv{};
                 t_uk.name = sp + "w_uk"; t_uk.dtype = DTYPE_BF16; t_uk.layout = LAYOUT_ROW_MAJOR;
-                t_uk.layer_idx = L; t_uk.rank_row0 = rank * 16u; t_uk.rank_rows = 16u;
-                t_uk.dims[0] = 16u; t_uk.dims[1] = 128u; t_uk.dims[2] = 512u;
-                t_uk.data.resize(16ull * 128ull * 512ull * 2ull);
+                t_uk.layer_idx = L; t_uk.rank_row0 = heads.first; t_uk.rank_rows = heads.count;
+                t_uk.dims[0] = padded_heads; t_uk.dims[1] = 128u; t_uk.dims[2] = 512u;
+                t_uk.data.resize(uint64_t(padded_heads) * 128u * 512u * 2u);
 
                 t_uv.name = sp + "w_uv"; t_uv.dtype = DTYPE_BF16; t_uv.layout = LAYOUT_WUV_COALESCED;
-                t_uv.layer_idx = L; t_uv.rank_row0 = rank * 16u; t_uv.rank_rows = 16u;
-                t_uv.dims[0] = 16u; t_uv.dims[1] = 256u; t_uv.dims[2] = 128u; t_uv.dims[3] = 2u;
-                t_uv.data.resize(16ull * 256ull * 128ull * 2ull * 2ull);
+                t_uv.layer_idx = L; t_uv.rank_row0 = heads.first; t_uv.rank_rows = heads.count;
+                t_uv.dims[0] = padded_heads; t_uv.dims[1] = 256u; t_uv.dims[2] = 128u; t_uv.dims[3] = 2u;
+                t_uv.data.resize(uint64_t(padded_heads) * 256u * 128u * 2u * 2u);
 
-                split_and_coalesce_mla_kvb(kvb_bf16.data(),
-                                           reinterpret_cast<uint16_t*>(t_uk.data.data()),
-                                           reinterpret_cast<uint16_t*>(t_uv.data.data()));
+                split_and_coalesce_mla_kvb_heads(kvb_bf16.data(),
+                                                 reinterpret_cast<uint16_t*>(t_uk.data.data()),
+                                                 reinterpret_cast<uint16_t*>(t_uv.data.data()), padded_heads);
                 out_tensors.push_back(std::move(t_uk));
                 out_tensors.push_back(std::move(t_uv));
             }
             kvb_bf16.clear(); kvb_bf16.shrink_to_fit();
 
-            if (!stage_quant_rows("self_attn.g_proj.bf16",               sp + "g_proj",   rank * 2048u, 2048u, 7168u) ||
+            if (!stage_padded_rows("self_attn.g_proj.bf16",              sp + "g_proj", attn_begin, attn_rows, attn_padded, 7168u) ||
                 !stage_quant_rows("self_attn.indexer.wq_b.bf16",         sp + "idx_wq",   0u,           4096u, 1536u) ||
                 !stage_quant_rows("self_attn.indexer.wk.bf16",           sp + "idx_wk",   0u,           128u,  7168u) ||
                 !stage_quant_rows("self_attn.indexer.weights_proj.bf16", sp + "idx_w",    0u,           32u,   7168u) ||
@@ -1394,9 +1493,10 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
 
         // 4. MLP / MoE Dense projections (TP6 output-row sharded!)
         if (lm.is_dense_ffn) {
-            if (!stage_quant_rows("mlp.gate_proj.bf16", sp + "mlp_gate", rank * 5632u, 5632u, 7168u) ||
-                !stage_quant_rows("mlp.up_proj.bf16",   sp + "mlp_up",   rank * 5632u, 5632u, 7168u) ||
-                !stage_quant_cols("mlp.down_proj.bf16", sp + "mlp_down", 7168u, 33792u, rank * 5632u, 5632u)) {
+            if (!stage_padded_rows("mlp.gate_proj.bf16", sp + "mlp_gate", dense.first, dense.count, dense_padded, 7168u) ||
+                !stage_padded_rows("mlp.up_proj.bf16", sp + "mlp_up", dense.first, dense.count, dense_padded, 7168u) ||
+                !stage_padded_cols("mlp.down_proj.bf16", sp + "mlp_down", 7168u, 33792u,
+                                   dense.first, dense.count, dense_padded)) {
                 return false;
             }
         } else {
@@ -1503,9 +1603,12 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     // ------------------------------------------------------------------------
     if (any_moe_layer) {
         if (!pw.begin_section(SEC_SHARED_K2)) return false;
-        const size_t SH_BLOB_BYTES = 3ull * KIMI_SHARED_CODES_BYTES + KIMI_SHARED_SCALES_BYTES;
+        const auto shared = kimi::shards::shared_channels(opts.world_size, rank);
+        const uint32_t shared_blocks = shared.count / kimi::shards::kRoutedUnitChannels;
+        const size_t shared_code_bytes = kimi::shards::shared_k2_code_bytes(shared.count);
+        const size_t SH_BLOB_BYTES = kimi::shards::shared_k2_weight_bytes(shared.count);
         std::vector<uint8_t> sh_blob(SH_BLOB_BYTES);
-        std::vector<uint8_t> sh_dn_tmp(KIMI_SHARED_CODES_BYTES);
+        std::vector<uint8_t> sh_dn_tmp(shared_code_bytes);
 
         for (uint32_t i = 0; i < opts.num_layers; i++) {
             auto& lm = layer_metas[i];
@@ -1525,15 +1628,15 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             auto it_sd = f_k2.tensors.find("shared.trellis.down.pmul1x-f16");
             if (it_sg == f_k2.tensors.end() || it_su == f_k2.tensors.end() || it_sd == f_k2.tensors.end()) return false;
 
-            uint64_t sh_off = uint64_t(rank) * KIMI_SHARED_CODES_BYTES;
-            if (!f_k2.read_range(it_sg->second, sh_off, sh_blob.data() + 0ull * KIMI_SHARED_CODES_BYTES, KIMI_SHARED_CODES_BYTES)) return false;
-            if (!f_k2.read_range(it_su->second, sh_off, sh_blob.data() + 1ull * KIMI_SHARED_CODES_BYTES, KIMI_SHARED_CODES_BYTES)) return false;
-            if (!f_k2.read_range(it_sd->second, sh_off, sh_dn_tmp.data(), KIMI_SHARED_CODES_BYTES)) return false;
+            const uint64_t sh_off = kimi::shards::shared_k2_code_bytes(shared.first);
+            if (!f_k2.read_range(it_sg->second, sh_off, sh_blob.data(), shared_code_bytes)) return false;
+            if (!f_k2.read_range(it_su->second, sh_off, sh_blob.data() + shared_code_bytes, shared_code_bytes)) return false;
+            if (!f_k2.read_range(it_sd->second, sh_off, sh_dn_tmp.data(), shared_code_bytes)) return false;
 
-            uint8_t* dn_dst = sh_blob.data() + 2ull * KIMI_SHARED_CODES_BYTES;
-            for (uint32_t kb = 0; kb < 8u; kb++) {
+            uint8_t* dn_dst = sh_blob.data() + 2u * shared_code_bytes;
+            for (uint32_t kb = 0; kb < shared_blocks; kb++) {
                 for (uint32_t ob = 0; ob < 56u; ob++) {
-                    std::memcpy(dn_dst + (uint64_t(ob) * 8u + kb) * 4096ull,
+                    std::memcpy(dn_dst + (uint64_t(ob) * shared_blocks + kb) * 4096ull,
                                 sh_dn_tmp.data() + (uint64_t(kb) * 56u + ob) * 4096ull, 4096ull);
                 }
             }
@@ -1563,7 +1666,7 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             const uint16_t* sd_svb  = reinterpret_cast<const uint16_t*>(sd_svb_b.data());
 
             // Bit-exact sign-XOR F16 folding (validate +/-1!)
-            uint16_t* ssc = reinterpret_cast<uint16_t*>(sh_blob.data() + 3ull * KIMI_SHARED_CODES_BYTES);
+            uint16_t* ssc = reinterpret_cast<uint16_t*>(sh_blob.data() + 3u * shared_code_bytes);
             for (uint32_t b = 0; b < 56u; b++) {
                 uint16_t sb = sg_sub[b];
                 for (uint32_t c = 0; c < 128u; c++) {
@@ -1573,8 +1676,8 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
                 }
             }
             ssc += 7168u;
-            std::memcpy(ssc, sg_svh + rank * 1024u, 1024u * 2u);
-            ssc += 1024u;
+            std::memcpy(ssc, sg_svh + shared.first, shared.count * 2u);
+            ssc += shared.count;
             for (uint32_t b = 0; b < 56u; b++) {
                 uint16_t sb = su_sub[b];
                 for (uint32_t c = 0; c < 128u; c++) {
@@ -1583,10 +1686,10 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
                 }
             }
             ssc += 7168u;
-            std::memcpy(ssc, su_svh + rank * 1024u, 1024u * 2u);
-            ssc += 1024u;
-            std::memcpy(ssc, sd_suh + rank * 1024u, 1024u * 2u);
-            ssc += 1024u;
+            std::memcpy(ssc, su_svh + shared.first, shared.count * 2u);
+            ssc += shared.count;
+            std::memcpy(ssc, sd_suh + shared.first, shared.count * 2u);
+            ssc += shared.count;
             for (uint32_t b = 0; b < 56u; b++) {
                 uint16_t sb = sd_svb[b];
                 for (uint32_t c = 0; c < 128u; c++) {
@@ -1602,9 +1705,10 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             lm.shared_sec = pw.cur_sec_idx;
             lm.shared_off = pw.sec_rel_pos;
             lm.shared_bytes = SH_BLOB_BYTES;
-            if (!pw.append_tensor(tname, DTYPE_TRELLIS_K2, LAYOUT_SHARED_K2_TP6,
+            const auto layout = tp5_probe ? LAYOUT_SHARED_K2_TP5_PROBE : LAYOUT_SHARED_K2_TP6;
+            if (!pw.append_tensor(tname, DTYPE_TRELLIS_K2, layout,
                                   L, sh_blob.data(), SH_BLOB_BYTES,
-                                  rank * 1024u, 1024u, uint32_t(SH_BLOB_BYTES))) return false;
+                                  shared.first, shared.count, uint32_t(SH_BLOB_BYTES))) return false;
             f_idx.close();
             f_k2.close();
         }
@@ -1618,14 +1722,21 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         // Section 3: SEC_MOE_K1P5 (parallel 896-expert pack per layer, streamed!)
         // --------------------------------------------------------------------
         if (!pw.begin_section(SEC_MOE_K1P5)) return false;
-        const uint32_t exp_stride = opts.compact_scales ? KIMI_EXPERT_STRIDE_COMP : KIMI_EXPERT_STRIDE_FULL;
-        const uint64_t layer_moe_bytes = uint64_t(KIMI_EXPERTS) * exp_stride;
-        std::vector<uint8_t> moe_layer_buf(layer_moe_bytes);
+        const uint32_t tail_bytes = tp5_compact ? kimi::moe_cs::kSignTailBytes : 0u;
+        std::vector<uint8_t> moe_layer_buf;
+        moe_layer_buf.reserve(uint64_t(KIMI_EXPERTS) * stride_for_units(tp5_rotated ? 5u : fixed_shard.count) + tail_bytes);
 
         for (uint32_t i = 0; i < opts.num_layers; i++) {
             auto& lm = layer_metas[i];
             if (!lm.has_moe) continue;
             uint32_t L = lm.layer_idx;
+            const auto routed = tp5_rotated ? kimi::shards::tp5_routed_units(rank, L) : fixed_shard;
+            const auto routed_layout = kimi::shards::full_expert_layout(routed.count);
+            const auto compact_layout = kimi::shards::compact_expert_layout(routed.count);
+            const uint32_t exp_stride = stride_for_units(routed.count);
+            const uint64_t expert_bytes = uint64_t(KIMI_EXPERTS) * exp_stride;
+            const uint64_t layer_moe_bytes = expert_bytes + tail_bytes;
+            moe_layer_buf.resize(layer_moe_bytes);
 
             char idx_p[512], k1p5_p[512];
             std::snprintf(idx_p,  sizeof(idx_p),  "%s/experts/exlr8-layer-%03u.index.safetensors",
@@ -1667,10 +1778,20 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             const uint16_t* u_sub = reinterpret_cast<const uint16_t*>(u_sub_b.data());
             const uint16_t* d_suh = reinterpret_cast<const uint16_t*>(d_suh_b.data());
             const uint16_t* d_svb = reinterpret_cast<const uint16_t*>(d_svb_b.data());
+            const std::array<const uint16_t*, 3> block_scales{g_sub, u_sub, d_svb};
+            const std::array<const uint16_t*, 3> local_scales{g_svh, u_svh, d_suh};
+            if (tp5_compact && !make_tp5_compact_signs(moe_layer_buf.data() + expert_bytes,
+                                                       sin_bits, sout_bits, block_scales)) {
+                std::fprintf(stderr, "[pack_v6] Layer %u has nonfinite scales or noncanonical signed zeros\n", L);
+                return false;
+            }
 
-            constexpr uint64_t UNIT_BYTES = 28ull * 3072ull;  // 86,016 B
-            constexpr uint64_t EXP_FULL_BYTES = 24ull * UNIT_BYTES;
-            const uint64_t rank_unit_off = uint64_t(rank) * 4ull * UNIT_BYTES;
+            constexpr uint64_t UNIT_BYTES = kimi::shards::kRoutedCodeUnitBytes;
+            constexpr uint64_t EXP_FULL_BYTES = kimi::shards::kRoutedUnits * UNIT_BYTES;
+            const uint64_t rank_unit_off = uint64_t(routed.first) * UNIT_BYTES;
+            const size_t expert_code_bytes = routed_layout.code_bytes;
+            const uint32_t routed_channels = routed.count * kimi::shards::kRoutedUnitChannels;
+            const uint32_t first_channel = routed.first * kimi::shards::kRoutedUnitChannels;
 
             // Parallelize all 896 experts across num_threads (pread is thread-safe!)
             std::atomic<uint32_t> next_e{0};
@@ -1679,26 +1800,50 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             workers.reserve(num_threads);
             for (uint32_t t = 0; t < num_threads; t++) {
                 workers.emplace_back([&]() {
-                    std::vector<uint8_t> down_tmp(KIMI_EXPERT_CODES_BYTES);
+                    std::vector<uint8_t> down_tmp(expert_code_bytes);
                     while (!failed.load(std::memory_order_relaxed)) {
                         uint32_t e = next_e.fetch_add(1u, std::memory_order_relaxed);
                         if (e >= KIMI_EXPERTS) break;
                         uint8_t* blob = moe_layer_buf.data() + uint64_t(e) * exp_stride;
                         uint64_t base_off = uint64_t(e) * EXP_FULL_BYTES + rank_unit_off;
-                        if (!f_k1p5.read_range(tg, base_off, blob + 0u * KIMI_EXPERT_CODES_BYTES, KIMI_EXPERT_CODES_BYTES) ||
-                            !f_k1p5.read_range(tu, base_off, blob + 1u * KIMI_EXPERT_CODES_BYTES, KIMI_EXPERT_CODES_BYTES) ||
-                            !f_k1p5.read_range(td, base_off, down_tmp.data(), KIMI_EXPERT_CODES_BYTES)) {
+                        if (!f_k1p5.read_range(tg, base_off, blob, expert_code_bytes) ||
+                            !f_k1p5.read_range(tu, base_off, blob + expert_code_bytes, expert_code_bytes) ||
+                            !f_k1p5.read_range(td, base_off, down_tmp.data(), expert_code_bytes)) {
                             failed.store(true, std::memory_order_release);
                             break;
                         }
-                        // Pre-transpose down [kb=0..3][ob=0..27] -> [ob=0..27][kb=0..3]
-                        uint8_t* down_dst = blob + 2u * KIMI_EXPERT_CODES_BYTES;
-                        for (uint32_t kb = 0; kb < 4u; kb++) {
-                            for (uint32_t ob = 0; ob < 28u; ob++) {
-                                std::memcpy(down_dst + (uint64_t(ob) * 4u + kb) * 3072ull,
-                                            down_tmp.data() + (uint64_t(kb) * 28u + ob) * 3072ull, 3072ull);
+                        kimi::shards::transpose_routed_down_codes(
+                            routed.count, down_tmp.data(), blob + 2u * expert_code_bytes);
+
+                        if (tp5_probe) {
+                            namespace cs = kimi::moe_cs;
+                            constexpr uint32_t (*compact_mag[])(uint32_t) = {cs::mag_gate, cs::mag_up, cs::mag_down};
+                            auto* record = reinterpret_cast<uint16_t*>(blob + 3u * expert_code_bytes);
+                            if (tp5_compact) std::memset(record, 0, kimi::shards::kRoutedCompactScalePrefixBytes);
+                            for (size_t projection = 0; projection < block_scales.size(); ++projection) {
+                                const auto* signs = projection == 2u ? sout_bits.data() : sin_bits.data();
+                                const auto* blocks = block_scales[projection] + uint64_t(e) * 28u;
+                                size_t dst_local = routed_layout.local_scale_offsets[projection];
+                                if (tp5_compact) {
+                                    for (uint32_t block = 0u; block < cs::kBlocks; ++block) {
+                                        const uint16_t sign = (signs[block * 16u] & 1u) << 15u;
+                                        record[compact_mag[projection](block)] = blocks[block] ^ sign;
+                                    }
+                                    dst_local = compact_layout.local_scale_offsets[projection];
+                                } else {
+                                    auto* wide = reinterpret_cast<uint16_t*>(blob + routed_layout.replica_scale_offsets[projection]);
+                                    for (uint32_t channel = 0u; channel < 3584u; ++channel) {
+                                        const uint16_t sign = ((signs[channel / 8u] >> (channel % 8u)) & 1u) << 15u;
+                                        wide[channel] = blocks[channel / 128u] ^ sign;
+                                    }
+                                }
+                                std::memcpy(blob + dst_local,
+                                            local_scales[projection] + uint64_t(e) * 3072u + first_channel,
+                                            routed_channels * sizeof(uint16_t));
                             }
+                            continue;
                         }
+
                         // Build compact exact scales (4 KiB) — or legacy expanded (24 KiB) if requested
                         CompactExpertScales comp{};
                         std::memcpy(comp.gate_su_block, g_sub + uint64_t(e) * 28u, 28u * 2u);
@@ -1727,9 +1872,12 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
             lm.moe_sec = pw.cur_sec_idx;
             lm.moe_off = pw.sec_rel_pos;
             lm.moe_bytes = layer_moe_bytes;
-            if (!pw.append_tensor(tname, DTYPE_TRELLIS_K1P5, LAYOUT_MOE_COMPACT_TP6,
+            auto layout = tp5_probe ? LAYOUT_MOE_FULL_TP5_PROBE : LAYOUT_MOE_COMPACT_TP6;
+            if (tp5_compact) layout = LAYOUT_MOE_CS_TP5_PROBE;
+            if (!pw.append_tensor(tname, DTYPE_TRELLIS_K1P5, layout,
                                   L, moe_layer_buf.data(), layer_moe_bytes,
-                                  0u, KIMI_EXPERTS, KIMI_EXPERTS, exp_stride)) return false;
+                                  0u, KIMI_EXPERTS, KIMI_EXPERTS, exp_stride,
+                                  tail_bytes)) return false;
             f_idx.close();
             f_k1p5.close();
             if (opts.verbose) {
@@ -1757,17 +1905,11 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
         }
         if (!pw.begin_section(SEC_DSPARK)) return false;
 
-        // Exact GQA KV-group + multiple-of-128 MLP TP6 partition matching src/kimi_loader.cpp!
-        //   KV heads: [3, 3, 3, 3, 2, 2], Q heads: [18, 18, 18, 18, 12, 12]
-        //   MLP inter: [2432, 2432, 2432, 2432, 2304, 2304] (sum = 14336, all %128==0!)
-        const uint32_t kvh_off   = (rank < 4u) ? (rank * 3u) : (12u + (rank - 4u) * 2u);
-        const uint32_t kvh_cnt   = (rank < 4u) ? 3u : 2u;
-        const uint32_t qh_off    = kvh_off * 6u;
-        const uint32_t qh_cnt    = kvh_cnt * 6u;
-        const uint32_t inter_off = (rank < 4u) ? (rank * 2432u) : (9728u + (rank - 4u) * 2304u);
-        const uint32_t inter_cnt = (rank < 4u) ? 2432u : 2304u;
-        const uint32_t q_dim     = qh_cnt * 64u;
-        const uint32_t kv_dim    = kvh_cnt * 64u;
+        const auto kv_heads = kimi::shards::draft_kv_heads(opts.world_size, rank);
+        const auto q_heads = kimi::shards::draft_q_heads(opts.world_size, rank);
+        const auto inter = kimi::shards::draft_intermediate(opts.world_size, rank);
+        const uint32_t q_dim = q_heads.count * 64u;
+        const uint32_t kv_dim = kv_heads.count * 64u;
 
         auto write_ds_raw = [&](const std::string& st_name, const std::string& out_name, bool required) -> bool {
             auto it = sf.tensors.find(st_name);
@@ -1831,13 +1973,13 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
                 !write_ds_raw(s + "post_attention_layernorm.weight", d + "post_ln",  true) ||
                 !write_ds_raw(s + "self_attn.q_norm.weight",         d + "q_norm",   true) ||
                 !write_ds_raw(s + "self_attn.k_norm.weight",         d + "k_norm",   true) ||
-                !write_ds_qrows(s + "self_attn.q_proj.weight", d + "q_proj", qh_off * 64u, q_dim, 7168u) ||
-                !write_ds_qrows(s + "self_attn.k_proj.weight", d + "k_proj", kvh_off * 64u, kv_dim, 7168u) ||
-                !write_ds_qrows(s + "self_attn.v_proj.weight", d + "v_proj", kvh_off * 64u, kv_dim, 7168u) ||
-                !write_ds_qcols(s + "self_attn.o_proj.weight", d + "o_proj", 7168u, 6144u, qh_off * 64u, q_dim) ||
-                !write_ds_qrows(s + "mlp.gate_proj.weight",    d + "gate",   inter_off, inter_cnt, 7168u) ||
-                !write_ds_qrows(s + "mlp.up_proj.weight",      d + "up",     inter_off, inter_cnt, 7168u) ||
-                !write_ds_qcols(s + "mlp.down_proj.weight",    d + "down",   7168u, 14336u, inter_off, inter_cnt)) {
+                !write_ds_qrows(s + "self_attn.q_proj.weight", d + "q_proj", q_heads.first * 64u, q_dim, 7168u) ||
+                !write_ds_qrows(s + "self_attn.k_proj.weight", d + "k_proj", kv_heads.first * 64u, kv_dim, 7168u) ||
+                !write_ds_qrows(s + "self_attn.v_proj.weight", d + "v_proj", kv_heads.first * 64u, kv_dim, 7168u) ||
+                !write_ds_qcols(s + "self_attn.o_proj.weight", d + "o_proj", 7168u, 6144u, q_heads.first * 64u, q_dim) ||
+                !write_ds_qrows(s + "mlp.gate_proj.weight",    d + "gate",   inter.first, inter.count, 7168u) ||
+                !write_ds_qrows(s + "mlp.up_proj.weight",      d + "up",     inter.first, inter.count, 7168u) ||
+                !write_ds_qcols(s + "mlp.down_proj.weight",    d + "down",   7168u, 14336u, inter.first, inter.count)) {
                 return false;
             }
         }
@@ -1883,8 +2025,10 @@ bool pack_shard_v6(const PackV6Options& opts, PackV6Summary* out_summary) {
     hdr.manifest_bytes = manifest_bytes;
     hdr.manifest_xxh64 = xxh64(manifest_buf.data(), manifest_buf.size(), 0);
     hdr.total_file_bytes = align_up(pw.file_pos, PACK_V6_DIRECT_ALIGN);
-    hdr.expert_stride_bytes = opts.compact_scales ? KIMI_EXPERT_STRIDE_COMP : KIMI_EXPERT_STRIDE_FULL;
-    hdr.expert_scales_bytes = opts.compact_scales ? KIMI_EXPERT_SCALES_COMP : KIMI_EXPERT_SCALES_FULL;
+    if (!tp5_rotated) {
+        hdr.expert_stride_bytes = stride_for_units(fixed_shard.count);
+        hdr.expert_scales_bytes = static_cast<uint32_t>(hdr.expert_stride_bytes - 3u * fixed_layout.code_bytes);
+    }
     hdr.header_xxh64 = xxh64(&hdr, offsetof(PackV6Header, header_xxh64), 0);
 
     std::vector<uint8_t> hdr_page(PACK_V6_HEADER_BYTES, 0);

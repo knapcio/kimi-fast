@@ -150,6 +150,11 @@ bool launch_mxfp8_gemv_multi(
     cudaStream_t stream,
     bool is_v7 = false);
 
+// L1-packed projection of up to 16 tokens, with FP32 output for a distributed reduction.
+cudaError_t launch_mxfp8_gemv_root_fp32(
+    const uint8_t* xq, const uint8_t* xs, const uint8_t* weight, const uint8_t* scales,
+    uint32_t n, uint32_t k, float* out, cudaStream_t stream, uint32_t rows = 1u);
+
 // Direct-to-decode_send GEMV epilogue (16B aligned uint4 stores over NVLink-C2C) with
 // race-free dynamic bank resolution and prior NIC DMA send-credit wait (CUDA Graph safe).
 void launch_mxfp8_gemv_direct_stage(
@@ -386,6 +391,17 @@ void launch_kda_fused_decode(
     __nv_bfloat16* conv_tree_hist = nullptr,   // optional [16, 3, 3, 2048] post-node conv history
     float* kda_y_scratch = nullptr);           // optional [16, 2048] FP32 scratch -> enables 64-CTA split-V KDA!
 
+// One target-only decode row at TP5. Per-head buffers have 24 packed heads.
+// The active heads advance in place, and the unused columns produce zero.
+cudaError_t launch_kda_fused_root_tp5(
+    const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
+    const __nv_bfloat16* g_raw, const __nv_bfloat16* fb_raw, const __nv_bfloat16* b_raw,
+    const __nv_bfloat16* conv_q, const __nv_bfloat16* conv_k, const __nv_bfloat16* conv_v,
+    const float* dt_bias, const float* a_log, const __nv_bfloat16* o_norm,
+    __nv_bfloat16* conv_hist_q, __nv_bfloat16* conv_hist_k, __nv_bfloat16* conv_hist_v,
+    float* kda_state, __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
+    uint32_t rank, cudaStream_t stream);
+
 // v8 Heterogeneous Batched Tree-KDA + Fused FP32->MXFP8 Act-Quant (0-ULP match to single-stream KDA!)
 void launch_batched_kda_step_quant(
     const uint32_t* d_row_in_slots,  // [B] KDA slab input slot per row
@@ -551,6 +567,15 @@ cudaError_t launch_mla_post_in_norms_fused(
     const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream);
 
 // Fused v5 coalesced W_uv unabsorb * sigmoid(g) + optional MXFP8 act_quant (supports d_state inside CUDA Graph!)
+// TP5 projections over 24 packed heads, with 19 or 20 live heads by rank.
+cudaError_t launch_mla_tp5_absorb_q(
+    const __nv_bfloat16* qb, const __nv_bfloat16* wuk, __nv_bfloat16* q_abs, __nv_bfloat16* q_rope,
+    uint32_t rows, uint32_t rank, uint32_t wuk_stride_rows, cudaStream_t stream);
+cudaError_t launch_mla_tp5_unabsorb_v(
+    const __nv_bfloat16* latent, const __nv_bfloat162* wuv, const __nv_bfloat16* gate,
+    __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_scales,
+    uint32_t rows, uint32_t rank, cudaStream_t stream);
+
 void launch_mla_unabsorb_v_coalesced_state(
     const __nv_bfloat16* out_latent,      // [M, 16, 512]
     const __nv_bfloat162* wuv_packed,     // [16, 256, 128] bf16x2
@@ -729,7 +754,9 @@ void launch_moe_decode_extract_mags(const uint8_t* moe_blobs, __half* mags, cuda
 constexpr uint32_t KIMI_MOE_WIDE_ROWS       = KIMI_MAX_VERIFY_ROWS;
 constexpr uint32_t KIMI_MOE_XWHT_ROWS       = KIMI_WIDE_DECODE_FAST ? KIMI_MOE_WIDE_ROWS : KIMI_MAX_DECODE_M;
 constexpr uint32_t KIMI_MOE_WIDE_MAX_GROUPS = KIMI_MOE_WIDE_ROWS * KIMI_TOP_K;  // one per pick at most
-constexpr uint64_t KIMI_SHARED_WIDE_PART_FLOATS = (KIMI_MOE_WIDE_ROWS / 8u) * 7ull * 16384ull;
+constexpr uint32_t KIMI_SHARED_K2_SPLIT_K = 7u;
+constexpr uint64_t KIMI_SHARED_K2_PART_FLOATS = KIMI_SHARED_K2_SPLIT_K * 2ull * 8u * 8u * 128u;
+constexpr uint64_t KIMI_SHARED_WIDE_PART_FLOATS = (KIMI_MOE_WIDE_ROWS / 8u) * KIMI_SHARED_K2_PART_FLOATS;
 constexpr uint64_t KIMI_SHARED_WIDE_BTAB_WORDS  = (KIMI_MOE_WIDE_ROWS / 8u) * 8ull * 512ull;
 void launch_moe_group_dispatch_wide(
     const uint32_t* topk_ids,        // [M, 16]
@@ -905,7 +932,15 @@ void launch_shared_k2_mlp(
     const KimiStepState* d_state,
     uint32_t explicit_m,
     cudaStream_t stream,
-    float* partial_scratch = nullptr);  // optional dedicated 64 KiB [16384] FP32 scratch (required for M>8!)
+    float* partial_scratch = nullptr);  // KIMI_SHARED_K2_PART_FLOATS (448 KiB); required for M > 8.
+                                       // With nullptr, out_hidden also serves as the scratch buffer.
+
+// Shared expert contribution for TP5 [rows, 7168], before the FP32 rank reduction.
+// weights is the packed shared_k2 tensor and workspace holds the B tables and split-K partials.
+size_t tp5_shared_k2_workspace_bytes(uint32_t rank);
+cudaError_t launch_tp5_shared_k2_mlp(const __nv_bfloat16* input, const uint8_t* weights, size_t weight_bytes,
+                                    uint32_t rank, uint32_t rows, void* workspace, size_t workspace_bytes,
+                                    float* output, cudaStream_t stream);
 
 // Shared MLP for 1..KIMI_MOE_WIDE_ROWS explicit rows that streams each shared weight once
 // for all rows. Bit-identical per row to launch_shared_k2_mlp. Returns false on bad args

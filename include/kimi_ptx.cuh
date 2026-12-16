@@ -461,4 +461,22 @@ __device__ __forceinline__ void store_bfrag(uint32_t* tab, uint32_t row, uint32_
     p[2] = f32x2_to_f16x2(v[2], v[3]);
 }
 
+// Execute 8 x m16n8k16 FP16 MMAs across one 64-tile (128x128) block for 1..8 rows
+template <uint32_t K2>
+__device__ __forceinline__ void blk_mma_pmul1x(
+    const uint32_t* wtiles, const uint32_t* btab, uint32_t j, uint32_t lane,
+    const WordMap& wm, float acc[4])
+{
+    constexpr uint32_t TW = 4u * K2;  // 12 words for K2=3, 16 words for K2=4
+    const uint32_t* xb = btab + (lane << 1u);
+#pragma unroll
+    for (uint32_t u = 0u; u < 8u; u++) {
+        uint32_t fa[4];
+        decode_tile_pmul1x_f16<K2>(wtiles + (u * 8u + j) * TW, wm, fa);
+        uint2 b2 = *reinterpret_cast<const uint2*>(xb + u * 64u);
+        uint32_t fb[2] = {b2.x, b2.y};
+        mma_m16n8k16_f16(acc, fa, fb);
+    }
+}
+
 }  // namespace kimi

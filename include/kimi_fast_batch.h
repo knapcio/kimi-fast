@@ -62,6 +62,7 @@ extern "C" {
 typedef struct KimiFastHandle KimiFastHandle;
 
 // Runtime capabilities returned by kimi_fast_query_caps() (64 bytes, 64-byte aligned)
+#define KIMI_CAP_SINGLE_NATIVE_CONTEXT UINT64_C(0x8000000000000000)
 typedef struct KimiFastCaps {
     KIMI_BATCH_ALIGN(64) uint32_t abi_version;  // KIMI_BATCH_ABI_VERSION (1)
     uint32_t max_context_tokens;    // Real per-sequence max context (e.g. 262144 or 1048576)
@@ -72,7 +73,7 @@ typedef struct KimiFastCaps {
     uint32_t kv_precision;          // 0 = BF16 exact, 1 = FP8-MLA + BF16-DSA
     uint32_t supports_logprobs;     // 1 = exact full-vocab top-K logprobs (0..20) enabled
     uint64_t kv_pool_tokens;        // Real cluster KV pool capacity in tokens (e.g. 1M..4M BF16 / 7M FP8)
-    uint64_t reserved[3];           // Vision: [0] enabled, [1] preferred rank + 1, [2] loaded rank + 1 (0 = unavailable)
+    uint64_t reserved[3];           // [0] vision bit 0, bit 63 native single-stream context; [1..2] vision ranks + 1
 } KimiFastCaps;
 
 #if KIMI_VISION

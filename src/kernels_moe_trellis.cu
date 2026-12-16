@@ -10,6 +10,7 @@
 #include "moe_fc1_btab.cuh"
 #include "kimi_ptx.cuh"
 #include "slab18.h"
+#include "../pack/kimi_shard_geometry.h"
 #include <type_traits>
 #include <cstdlib>
 
@@ -58,24 +59,6 @@ __device__ __forceinline__ void store_64tile_blk(const uint4& v, uint32_t tid, u
     constexpr uint32_t N_V4 = 64u * K2;
     if (tid < N_V4) {
         reinterpret_cast<uint4*>(smem)[tid] = v;
-    }
-}
-
-// Execute 8 x m16n8k16 FP16 MMAs across one 64-tile (128x128) block for 1..8 rows
-template <uint32_t K2>
-__device__ __forceinline__ void blk_mma_pmul1x(
-    const uint32_t* wtiles, const uint32_t* btab, uint32_t j, uint32_t lane,
-    const WordMap& wm, float acc[4])
-{
-    constexpr uint32_t TW = 4u * K2;  // 12 words for K2=3, 16 words for K2=4
-    const uint32_t* xb = btab + (lane << 1u);
-#pragma unroll
-    for (uint32_t u = 0u; u < 8u; u++) {
-        uint32_t fa[4];
-        decode_tile_pmul1x_f16<K2>(wtiles + (u * 8u + j) * TW, wm, fa);
-        uint2 b2 = *reinterpret_cast<const uint2*>(xb + u * 64u);
-        uint32_t fb[2] = {b2.x, b2.y};
-        mma_m16n8k16_f16(acc, fa, fb);
     }
 }
 
@@ -2997,16 +2980,17 @@ void launch_moe_tp6_k1p5_down_quadob_f32ref(
 // 4. Fast trellis_k2 (K2 = 4, BOOK_PMUL1X_F16) Shared MLP (FFN_TP6 = 1024, H = 7168)
 //    Split-K = 7 across 56 K-blocks -> 8 out_blks x 7 sk = 56 CTAs (saturates ALL 48 GB10 SMs, >= 210 GB/s!)
 // ============================================================================
-static constexpr uint32_t SH_SK = 7u;  // 56 / 7 = 8 K-blocks/CTA exact!
+static constexpr uint32_t SH_SK = KIMI_SHARED_K2_SPLIT_K;
 
+template <uint32_t Blocks>
 __global__ __maxnreg__(56)
 void kimi_shared_k2_fc1_splitk_kernel(
     const __nv_bfloat16* __restrict__ x_ffn,   // [M, 7168]
-    const uint8_t* __restrict__ gate_k2,       // [8 out_blks x 56 in_blks x 4096 B]
-    const uint8_t* __restrict__ up_k2,         // [8 out_blks x 56 in_blks x 4096 B]
-    const __half* __restrict__ scales_f16,     // gate_su[7168], gate_sv[1024], up_su[7168], up_sv[1024], down_su[1024]
-    float* __restrict__ partial_buf,           // [2, 8, 8, 128] FP32 (tiny 64 KB L2-resident!)
-    uint32_t* __restrict__ btab_out,           // [8, 512]
+    const uint8_t* __restrict__ gate_k2,       // [Blocks, 56, 4096 B]
+    const uint8_t* __restrict__ up_k2,         // [Blocks, 56, 4096 B]
+    const __half* __restrict__ scales_f16,     // gate/up/down scales for this local shard
+    float* __restrict__ partial_buf,           // [SH_SK, 2, Blocks, 8, 128] FP32
+    uint32_t* __restrict__ btab_out,           // [Blocks, 512]
     const KimiStepState* __restrict__ d_state,
     uint32_t explicit_m,
     uint32_t row_off)
@@ -3015,7 +2999,7 @@ void kimi_shared_k2_fc1_splitk_kernel(
     if (M <= row_off) return;
     uint32_t nr = min(M - row_off, 8u);
 
-    uint32_t c    = blockIdx.x;   // 0..7 (1024 / 128 = 8 out_blks)
+    uint32_t c    = blockIdx.x;   // local output block
     uint32_t sk   = blockIdx.y;   // 0..6 (Split-K = 7 -> 56 CTAs total!)
     uint32_t tid  = threadIdx.x;
     uint32_t j    = tid >> 5u;
@@ -3028,7 +3012,7 @@ void kimi_shared_k2_fc1_splitk_kernel(
     __shared__ alignas(16) uint32_t sm_wu[1024];  // 4 KB (K2=4)
 
     const __half* gate_su = scales_f16;
-    const __half* up_su   = gate_su + 7168u + 1024u;
+    const __half* up_su   = gate_su + KIMI_HIDDEN + Blocks * 128u;
 
     uint32_t kb0 = sk * 8u;
     uint32_t kb1 = kb0 + 8u;
@@ -3089,11 +3073,11 @@ void kimi_shared_k2_fc1_splitk_kernel(
         if (kb + 1u < kb1) __syncthreads();
     }
 
-    // Deterministic zero-atomicAdd split-K store into L2-resident partial_buf[sk][2][8][8][128] (448 KB)!
+    // Deterministic zero-atomicAdd split-K store into L2-resident partial_buf[sk][2][Blocks][8][128] (448 KB)!
     uint32_t col_o = (j << 4u) + (lane >> 2u);
     uint32_t r2    = (lane & 3u) << 1u;
-    float* pg = partial_buf + uint64_t(sk) * 16384u + uint64_t(c) * 1024u;
-    float* pu = pg + 8192u;
+    float* pg = partial_buf + uint64_t(sk) * (2u * Blocks * 1024u) + uint64_t(c) * 1024u;
+    float* pu = pg + Blocks * 1024u;
     if (r2 < nr) {
         pg[r2 * 128u + col_o]      = acc_g[0] * MUL1_SCALE;
         pg[r2 * 128u + col_o + 8u] = acc_g[2] * MUL1_SCALE;
@@ -3109,7 +3093,7 @@ void kimi_shared_k2_fc1_splitk_kernel(
     (void)btab_out;
 }
 
-template <bool GROUPS>
+template <bool GROUPS, uint32_t Blocks = 8u>
 __global__ __launch_bounds__(256, 4)
 void kimi_shared_k2_situ_prep_kernel(
     const float* __restrict__ partial_buf,
@@ -3120,11 +3104,11 @@ void kimi_shared_k2_situ_prep_kernel(
     uint32_t row_off)
 {
     // GROUPS: blockIdx.y selects an 8-row group of the wide layout
-    // ([group][SH_SK][16384] partials, [group][8][512] btab).
+    // ([group][SH_SK][2 * Blocks * 1024] partials, [group][Blocks][512] btab).
     if constexpr (GROUPS) {
         row_off     += 8u * blockIdx.y;
-        partial_buf += uint64_t(blockIdx.y) * SH_SK * 16384u;
-        btab_out    += uint64_t(blockIdx.y) * 8u * 512u;
+        partial_buf += uint64_t(blockIdx.y) * SH_SK * 2u * Blocks * 1024u;
+        btab_out    += uint64_t(blockIdx.y) * Blocks * 512u;
     }
     uint32_t M = d_state ? d_state->active_rows : explicit_m;
     if (M <= row_off) return;
@@ -3134,19 +3118,19 @@ void kimi_shared_k2_situ_prep_kernel(
     __shared__ alignas(16) uint32_t sm_btab[512];
 
     const __half* gate_sv = scales_f16 + 7168u;
-    const __half* up_sv   = gate_sv + 1024u + 7168u;
-    const __half* down_su = up_sv + 1024u;
+    const __half* up_sv   = gate_sv + Blocks * 128u + KIMI_HIDDEN;
+    const __half* down_su = up_sv + Blocks * 128u;
 
     if (j < nr) {
         uint32_t base = (c << 7u) + (lane << 2u);
         uint64_t off_g = uint64_t(c) * 1024u + j * 128u + (lane << 2u);
-        uint64_t off_u = 8192u + off_g;
+        uint64_t off_u = Blocks * 1024u + off_g;
         float gv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float uv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (uint32_t sk = 0u; sk < SH_SK; sk++) {
-            float4 gf = *reinterpret_cast<const float4*>(partial_buf + uint64_t(sk) * 16384u + off_g);
-            float4 uf = *reinterpret_cast<const float4*>(partial_buf + uint64_t(sk) * 16384u + off_u);
+            float4 gf = *reinterpret_cast<const float4*>(partial_buf + uint64_t(sk) * (2u * Blocks * 1024u) + off_g);
+            float4 uf = *reinterpret_cast<const float4*>(partial_buf + uint64_t(sk) * (2u * Blocks * 1024u) + off_u);
             gv[0] += gf.x; gv[1] += gf.y; gv[2] += gf.z; gv[3] += gf.w;
             uv[0] += uf.x; uv[1] += uf.y; uv[2] += uf.z; uv[3] += uf.w;
         }
@@ -3180,10 +3164,11 @@ void kimi_shared_k2_situ_prep_kernel(
     }
 }
 
+template <uint32_t Blocks>
 __global__ __launch_bounds__(256, 3)
 void kimi_shared_k2_down_kernel(
-    const uint32_t* __restrict__ btab_in,      // [8, 512]
-    const uint8_t* __restrict__ down_k2,       // [56 out_blks x 8 in_blks x 4096 B]
+    const uint32_t* __restrict__ btab_in,      // [Blocks, 512]
+    const uint8_t* __restrict__ down_k2,       // [56, Blocks, 4096 B]
     const __half* __restrict__ down_sv,        // [7168]
     float* __restrict__ out_hidden,            // [M, 7168]
     const KimiStepState* __restrict__ d_state,
@@ -3206,7 +3191,7 @@ void kimi_shared_k2_down_kernel(
         alignas(16) float    out[8][132];
     } sm;
 
-    const uint8_t* dw = down_k2 + uint64_t(ob) * 8u * 4096u;
+    const uint8_t* dw = down_k2 + uint64_t(ob) * Blocks * 4096u;
     uint64_t pol = l2_evict_first_policy();
     WordMap wm = map_word_pair<4u>(lane);
 
@@ -3214,7 +3199,7 @@ void kimi_shared_k2_down_kernel(
     uint4 reg_w;
     load_64tile_blk<4u>(dw, tid, pol, reg_w);
 
-    for (uint32_t kb = 0u; kb < 8u; kb++) {
+    for (uint32_t kb = 0u; kb < Blocks; kb++) {
         if (tid < 128u) {
             reinterpret_cast<uint4*>(sm_btab)[tid] =
                 __ldg(reinterpret_cast<const uint4*>(btab_in + uint64_t(kb) * 512u) + tid);
@@ -3222,7 +3207,7 @@ void kimi_shared_k2_down_kernel(
         store_64tile_blk<4u>(reg_w, tid, sm.wt);
         __syncthreads();
 
-        if (kb + 1u < 8u) {
+        if (kb + 1u < Blocks) {
             load_64tile_blk<4u>(dw + uint64_t(kb + 1u) * 4096u, tid, pol, reg_w);
         }
         blk_mma_pmul1x<4u>(sm.wt, sm_btab, j, lane, wm, acc);
@@ -3256,6 +3241,35 @@ void kimi_shared_k2_down_kernel(
     }
 }
 
+template <uint32_t Blocks>
+static void launch_shared_k2_mlp_impl(
+    const __nv_bfloat16* x_ffn,
+    const uint8_t* gate_k2, const uint8_t* up_k2, const uint8_t* down_k2,
+    const __half* scales_f16, uint32_t* btab_scratch, float* out_hidden,
+    const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
+    float* partial_scratch)
+{
+    const __half* down_sv = scales_f16 + 2u * KIMI_HIDDEN + 3u * Blocks * 128u;
+    dim3 g_fc1(Blocks, SH_SK);
+    // Pass 0: rows 0..7 (zero memset, zero atomicAdd — deterministic 7-way L2 reduction!)
+    float* pbuf = partial_scratch ? partial_scratch : out_hidden;
+    kimi_shared_k2_fc1_splitk_kernel<Blocks><<<g_fc1, 256, 0, stream>>>(
+        x_ffn, gate_k2, up_k2, scales_f16, pbuf, btab_scratch, d_state, explicit_m, 0u);
+    kimi_shared_k2_situ_prep_kernel<false, Blocks><<<Blocks, 256, 0, stream>>>(
+        pbuf, scales_f16, btab_scratch, d_state, explicit_m, 0u);
+    kimi_shared_k2_down_kernel<Blocks><<<56u, 256, 0, stream>>>(
+        btab_scratch, down_k2, down_sv, out_hidden, d_state, explicit_m, 0u);
+    // Pass 1: rows 8..15 (only when dedicated partial_scratch is provided & graph supports M > 8!)
+    if (partial_scratch && (explicit_m == 0u || explicit_m > 8u)) {
+        kimi_shared_k2_fc1_splitk_kernel<Blocks><<<g_fc1, 256, 0, stream>>>(
+            x_ffn, gate_k2, up_k2, scales_f16, pbuf, btab_scratch, d_state, explicit_m, 8u);
+        kimi_shared_k2_situ_prep_kernel<false, Blocks><<<Blocks, 256, 0, stream>>>(
+            pbuf, scales_f16, btab_scratch, d_state, explicit_m, 8u);
+        kimi_shared_k2_down_kernel<Blocks><<<56u, 256, 0, stream>>>(
+            btab_scratch, down_k2, down_sv, out_hidden, d_state, explicit_m, 8u);
+    }
+}
+
 void launch_shared_k2_mlp(
     const __nv_bfloat16* x_ffn,
     const uint8_t* gate_k2, const uint8_t* up_k2, const uint8_t* down_k2,
@@ -3263,25 +3277,39 @@ void launch_shared_k2_mlp(
     const KimiStepState* d_state, uint32_t explicit_m, cudaStream_t stream,
     float* partial_scratch)
 {
-    const __half* down_sv = scales_f16 + 7168u + 1024u + 7168u + 1024u + 1024u;
-    dim3 g_fc1(8u, SH_SK);  // 56 CTAs saturating ALL 48 GB10 SMs!
-    // Pass 0: rows 0..7 (zero memset, zero atomicAdd — deterministic 7-way L2 reduction!)
-    float* pbuf = partial_scratch ? partial_scratch : out_hidden;
-    kimi_shared_k2_fc1_splitk_kernel<<<g_fc1, 256, 0, stream>>>(
-        x_ffn, gate_k2, up_k2, scales_f16, pbuf, btab_scratch, d_state, explicit_m, 0u);
-    kimi_shared_k2_situ_prep_kernel<false><<<8u, 256, 0, stream>>>(
-        pbuf, scales_f16, btab_scratch, d_state, explicit_m, 0u);
-    kimi_shared_k2_down_kernel<<<56u, 256, 0, stream>>>(
-        btab_scratch, down_k2, down_sv, out_hidden, d_state, explicit_m, 0u);
-    // Pass 1: rows 8..15 (only when dedicated partial_scratch is provided & graph supports M > 8!)
-    if (partial_scratch && (explicit_m == 0u || explicit_m > 8u)) {
-        kimi_shared_k2_fc1_splitk_kernel<<<g_fc1, 256, 0, stream>>>(
-            x_ffn, gate_k2, up_k2, scales_f16, pbuf, btab_scratch, d_state, explicit_m, 8u);
-        kimi_shared_k2_situ_prep_kernel<false><<<8u, 256, 0, stream>>>(
-            pbuf, scales_f16, btab_scratch, d_state, explicit_m, 8u);
-        kimi_shared_k2_down_kernel<<<56u, 256, 0, stream>>>(
-            btab_scratch, down_k2, down_sv, out_hidden, d_state, explicit_m, 8u);
+    launch_shared_k2_mlp_impl<8u>(x_ffn, gate_k2, up_k2, down_k2, scales_f16,
+                                  btab_scratch, out_hidden, d_state, explicit_m, stream, partial_scratch);
+}
+
+size_t tp5_shared_k2_workspace_bytes(uint32_t rank) {
+    const uint32_t blocks = shards::shared_channels(5u, rank).count / 128u;
+    return size_t(blocks) * (512u * sizeof(uint32_t) + SH_SK * 2u * 8u * 128u * sizeof(float));
+}
+
+cudaError_t launch_tp5_shared_k2_mlp(const __nv_bfloat16* input, const uint8_t* weights, size_t weight_bytes,
+                                    uint32_t rank, uint32_t rows, void* workspace, size_t workspace_bytes,
+                                    float* output, cudaStream_t stream) {
+    const uint32_t channels = shards::shared_channels(5u, rank).count;
+    const uint32_t blocks = channels / 128u;
+    const size_t codes = shards::shared_k2_code_bytes(channels);
+    const size_t expected = shards::shared_k2_weight_bytes(channels);
+    if (!input || !weights || !workspace || !output || blocks == 0u || rows == 0u || rows > 16u ||
+        weight_bytes != expected || workspace_bytes < tp5_shared_k2_workspace_bytes(rank) ||
+        ((reinterpret_cast<uintptr_t>(weights) | reinterpret_cast<uintptr_t>(workspace) |
+          reinterpret_cast<uintptr_t>(output)) & 15u) != 0u) {
+        return cudaErrorInvalidValue;
     }
+    auto* table = static_cast<uint32_t*>(workspace);
+    auto* partials = reinterpret_cast<float*>(table + blocks * 512u);
+    const auto* scales = reinterpret_cast<const __half*>(weights + 3u * codes);
+    if (blocks == 10u) {
+        launch_shared_k2_mlp_impl<10u>(input, weights, weights + codes, weights + 2u * codes, scales,
+                                      table, output, nullptr, rows, stream, partials);
+    } else {
+        launch_shared_k2_mlp_impl<9u>(input, weights, weights + codes, weights + 2u * codes, scales,
+                                     table, output, nullptr, rows, stream, partials);
+    }
+    return cudaPeekAtLastError();
 }
 
 // ============================================================================

@@ -20,6 +20,7 @@ sched/extra_cxxflags.stamp
 nvme_cache/test_nvme_cache
 pack/kimi_pack_v6
 pack/test_pack_v6
+pack/test_tp5_routed_layer
 sched/coalesce_flags.stamp
 sched/test_sched_v7
 sched/extra_cxxflags.stamp

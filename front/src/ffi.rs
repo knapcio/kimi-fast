@@ -65,8 +65,7 @@ const BATCH_EVENT_CHANNEL_CAPACITY: usize = 256;
 /// How often an idle scheduler retries terminal events that found their channel full.
 const UNDELIVERED_DONE_RETRY: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// Shared atomic counters incremented immediately upon native `kimi_fast_seq_acquire`
-/// prefix-cache hits so Prometheus metrics always reflect engine state directly.
+/// Shared atomic counters updated when the native engine checks a request's prefix.
 #[derive(Default)]
 pub struct PrefixCacheCounters {
     pub queries_total: AtomicU64,
@@ -329,12 +328,15 @@ const SINGLE_STREAM_MAX_CONTEXT: u32 = 262_144;
 /// Single-stream context of an engine that shards the batched KV cache across ranks. Whether it
 /// does is not reported to the front, so every multi-rank engine is held to this limit.
 const SINGLE_STREAM_MULTI_RANK_CONTEXT: u32 = 4_096;
+const CAP_SINGLE_NATIVE_CONTEXT: u64 = 1 << 63;
 
 impl EngineCaps {
     /// Capabilities of the single-stream serving path, which decodes one greedy request at a
     /// time without the batched prefix cache, within its own (smaller) KV cache.
-    fn single_stream(self, supports_logprobs: bool, world_size: u32) -> Self {
-        let context_cap = if world_size > 1 {
+    fn single_stream(self, supports_logprobs: bool, world_size: u32, native_context: bool) -> Self {
+        let context_cap = if native_context {
+            self.max_context_tokens
+        } else if world_size > 1 {
             SINGLE_STREAM_MULTI_RANK_CONTEXT
         } else {
             SINGLE_STREAM_MAX_CONTEXT
@@ -392,6 +394,15 @@ type FnFree = unsafe extern "C" fn(*mut KimiFastHandle);
 type FnSetTopLogprobs = unsafe extern "C" fn(*mut KimiFastHandle, u32) -> c_int;
 type FnHistogram = unsafe extern "C" fn(*mut KimiFastHandle, *mut u64) -> c_int;
 type FnSetSampling = unsafe extern "C" fn(*mut KimiFastHandle, f32, u64) -> c_int;
+type FnLookupPrefix = unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, *mut u32, *mut u32) -> c_int;
+type FnSavePrefix = unsafe extern "C" fn(*mut KimiFastHandle, *const u32, u32, u32) -> c_int;
+
+#[derive(Clone, Copy)]
+struct SinglePrefixVtable {
+    lookup: FnLookupPrefix,
+    save: FnSavePrefix,
+}
+
 type FnGetStepLogprobs =
     unsafe extern "C" fn(*mut KimiFastHandle, *mut KimiTokenLogprob, u32, *mut u32) -> c_int;
 
@@ -553,6 +564,7 @@ pub struct KimiFastLib {
     run_follower: FnFollower,
     free: FnFree,
     single_logprobs: Option<SingleLogprobsVtable>,
+    single_prefix: Option<SinglePrefixVtable>,
     /// `kimi_fast_set_sampling`: the single-stream sampling mode. A library without it has no
     /// sampling control and decodes greedily.
     set_sampling: Option<FnSetSampling>,
@@ -737,6 +749,16 @@ impl KimiFastLib {
                         _ => None,
                     };
 
+                    let single_prefix = match (
+                        opt_sym("kimi_fast_single_lookup_prefix"),
+                        opt_sym("kimi_fast_single_save_prefix"),
+                    ) {
+                        (Some(lookup), Some(save)) => Some(SinglePrefixVtable {
+                            lookup: unsafe { std::mem::transmute::<*mut c_void, FnLookupPrefix>(lookup) },
+                            save: unsafe { std::mem::transmute::<*mut c_void, FnSavePrefix>(save) },
+                        }),
+                        _ => None,
+                    };
                     return Ok(Self {
                         #[cfg(feature = "KIMI_VISION")]
                         upload_images: opt_sym("kimi_fast_upload_images").map(|p| unsafe {
@@ -764,6 +786,7 @@ impl KimiFastLib {
                         run_follower,
                         free,
                         single_logprobs,
+                        single_prefix,
                         set_sampling,
                         query_caps,
                         dynk_histogram,
@@ -926,6 +949,8 @@ pub struct SpecStats {
     pub steps: u64,
     pub drafted: u64,
     pub accepted: u64,
+    #[serde(skip)]
+    pub cached_prompt_tokens: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub accepted_hist: Vec<u64>,
 }
@@ -2521,6 +2546,9 @@ impl FastEngine {
                 supports_logprobs: lib.single_logprobs.is_some(),
             }
         };
+        let native_single_context = has_valid_caps
+            && raw_caps.max_context_tokens != 0
+            && (raw_caps.reserved[0] & CAP_SINGLE_NATIVE_CONTEXT) != 0;
 
         #[cfg(feature = "KIMI_VISION")]
         let vision_api = if !force_single && caps.supports_batching {
@@ -2529,13 +2557,14 @@ impl FastEngine {
             lib.single_images.is_some()
         };
         #[cfg(feature = "KIMI_VISION")]
-        let vision = vision_api.then_some(has_valid_caps && raw_caps.reserved[0] == 1 && p.rank == 0 &&
+        let vision = vision_api.then_some(has_valid_caps && (raw_caps.reserved[0] & 1) != 0 && p.rank == 0 &&
             (raw_caps.reserved[2] <= 1 || (lib.upload_images.is_some() && lib.set_image_upload.is_some())));
         let aligned_chunk = {
             let m = (p.max_batch_rows as usize).max(6);
             m - (m % 6)
         };
-        let single_logprobs = lib.single_logprobs.is_some();
+        let single_logprobs = lib.single_logprobs.is_some() && (!native_single_context || raw_caps.supports_logprobs != 0);
+        let single_prefix = native_single_context && raw_caps.supports_prefix_cache != 0 && lib.single_prefix.is_some();
 
         let native = Arc::new(NativeHandle { lib, handle });
         #[cfg(feature = "KIMI_VISION")]
@@ -2570,7 +2599,10 @@ impl FastEngine {
         } else {
             (
                 EngineMode::SingleStream(Mutex::new(guard)),
-                caps.single_stream(single_logprobs, p.world_size),
+                EngineCaps {
+                    supports_prefix_cache: single_prefix,
+                    ..caps.single_stream(single_logprobs, p.world_size, native_single_context)
+                },
             )
         };
 
@@ -2873,6 +2905,10 @@ impl FastEngine {
             return Err("engine handle is null".into());
         }
         eng.ensure_greedy_sampling(&self.healthy)?;
+        let prefix_allowed = self.caps.supports_prefix_cache && top_logprobs.is_none() && forced_tokens.is_none();
+        #[cfg(feature = "KIMI_VISION")]
+        let prefix_allowed = prefix_allowed && images.is_empty();
+        let prefix_vt = eng.lib.single_prefix.filter(|_| prefix_allowed);
 
         #[cfg(feature = "KIMI_VISION")]
         let _image_guard = {
@@ -2890,9 +2926,23 @@ impl FastEngine {
         let mut next_tok: u32 = *prompt.last().unwrap_or(&0);
         let mut pos: u32 = 0;
         let prompt_len = u32::try_from(prompt.len()).map_err(|_| "prompt length exceeds u32")?;
-        let chunks: Vec<&[u32]> = prompt.chunks(self.max_batch_rows).collect();
+        if let Some(vt) = prefix_vt {
+            // Safety: prompt and the output variables outlive the call under the locked handle.
+            let rc = unsafe {
+                (vt.lookup)(lp_guard.eng.handle, prompt.as_ptr(), prompt_len, &mut pos, &mut next_tok)
+            };
+            if rc != 0 || pos > prompt_len {
+                if rc <= -2 || pos > prompt_len {
+                    self.healthy.store(false, Ordering::Release);
+                }
+                return Err(format!("native prefix lookup failed: rc={rc}, cached={pos}, prompt={prompt_len}"));
+            }
+            self.prefix_counters.record_acquire(u64::from(pos));
+        }
+        let cached_prompt_tokens = pos as usize;
+        let chunks = prompt[cached_prompt_tokens..].chunks(self.max_batch_rows);
         let last_chunk_idx = chunks.len().saturating_sub(1);
-        for (cidx, chunk) in chunks.into_iter().enumerate() {
+        for (cidx, chunk) in chunks.enumerate() {
             if is_cancelled() {
                 return Ok((0, true, SpecStats::default()));
             }
@@ -2922,6 +2972,16 @@ impl FastEngine {
             pos = pos.saturating_add(chunk.len() as u32);
             next_tok = out_tok;
         }
+        if let Some(vt) = prefix_vt.filter(|_| cached_prompt_tokens < prompt.len()) {
+            // Safety: the prompt belongs to this request and the handle is locked.
+            let rc = unsafe { (vt.save)(lp_guard.eng.handle, prompt.as_ptr(), prompt_len, next_tok) };
+            if rc != 0 {
+                if rc <= -2 {
+                    self.healthy.store(false, Ordering::Release);
+                }
+                return Err(format!("native prefix checkpoint failed: {rc}"));
+            }
+        }
 
         let forced = forced_tokens.filter(|ft| !ft.is_empty());
         let max_tokens = match forced {
@@ -2929,7 +2989,7 @@ impl FastEngine {
             None => max_tokens.max(1),
         };
         let mut generated: usize = 0;
-        let mut stats = SpecStats::default();
+        let mut stats = SpecStats { cached_prompt_tokens, ..SpecStats::default() };
 
         let mut prefill_lps: Vec<TokenLogprob> = Vec::new();
         if let (Some(vt), Some(req_k)) = (lp_vt, top_logprobs) {
@@ -3408,6 +3468,7 @@ mod tests {
                 run_follower: follower,
                 free,
                 single_logprobs: None,
+                single_prefix: None,
                 set_sampling: None,
                 query_caps: None,
                 dynk_histogram: None,
@@ -3821,6 +3882,33 @@ mod tests {
                 let batched = FastEngine::open_mode(batch_capable_lib(), &p, false, false, false, None, None).unwrap();
                 assert_eq!(batched.caps.max_context_tokens, 1_048_576);
             }
+
+            unsafe extern "C" fn native_single(
+                _: *mut KimiFastHandle,
+                caps: *mut KimiFastCaps,
+            ) -> i32 {
+                unsafe {
+                    *caps = KimiFastCaps {
+                        abi_version: KIMI_BATCH_ABI_VERSION,
+                        max_context_tokens: 524_288,
+                        max_concurrency: 1,
+                        kv_pool_tokens: 524_288,
+                        reserved: [CAP_SINGLE_NATIVE_CONTEXT, 0, 0],
+                        ..KimiFastCaps::default()
+                    };
+                }
+                0
+            }
+            let lib = KimiFastLib {
+                query_caps: Some(native_single),
+                ..mock_lib(resolve_absent)
+            };
+            let p = InitParams { world_size: 5, max_context: 524_288, ..params(0) };
+            let engine = FastEngine::open_mode(lib, &p, false, false, false, None, None).unwrap();
+            assert!(!engine.supports_batching());
+            assert!(!engine.caps.supports_logprobs);
+            assert_eq!(engine.caps.max_context_tokens, 524_288);
+            assert_eq!(engine.caps.kv_pool_tokens, 524_288);
         }
 
         fn active_seq(tx: tokio_mpsc::Sender<BatchEvent>, top_logprobs: Option<usize>) -> ActiveBatchSeq {

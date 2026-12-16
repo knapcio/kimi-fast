@@ -98,8 +98,8 @@ __device__ __forceinline__ void softmax_update(float d, const float (&kv)[16], f
 }
 
 // Attends keys [k0, k1) in order. resolve(ki) returns the key's 576-dim BF16 row (16-byte aligned) or nullptr to
-// skip it. Called by all 256 threads with CTA-uniform k0, k1.
-template <bool Gated, typename Resolve>
+// skip it. Called by all CTA threads with uniform k0, k1.
+template <bool Gated, uint32_t CtaThreads = THREADS, typename Resolve>
 __device__ __forceinline__ void attend(Smem& sm, uint32_t k0, uint32_t k1, Resolve&& resolve, float scale,
                                        const float (&q0_lat)[16], const float (&q1_lat)[16],
                                        const float (&q0_pe)[2], const float (&q1_pe)[2],
@@ -119,7 +119,7 @@ __device__ __forceinline__ void attend(Smem& sm, uint32_t k0, uint32_t k1, Resol
     auto load_tile = [&](uint32_t t) {
         uint4 (*dst)[ROW_CHUNKS] = sm.tile[t & 1u];
         const __nv_bfloat16* const* rows = sm.key[t % 3u];
-        for (uint32_t q = tid; q < TILE_KEYS * ROW_CHUNKS; q += THREADS) {
+        for (uint32_t q = tid; q < TILE_KEYS * ROW_CHUNKS; q += CtaThreads) {
             const uint32_t k = q / ROW_CHUNKS, c = q % ROW_CHUNKS;
             const __nv_bfloat16* src = rows[k];
             if (src != nullptr) cp_async_16(&dst[k][chunk_slot(c)], src + c * 8u);

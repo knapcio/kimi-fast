@@ -1,9 +1,12 @@
 // kernels_kda_mla.cu — Fused KDA (Conv1d + SiLU + L2-RMS + Vector Decay + Tree-KDA
 // Delta-Rule + O-Norm * Sigmoid(G) + MXFP8 act_quant) and Fused MLA-DSA Tree Attention.
 #include "kimi_kda_tree.cuh"
+#include "kimi_kda_fused_decode.cuh"
+#include "../pack/kimi_shard_geometry.h"
 #include "kimi_ptx.cuh"
 #include "kimi_mla_smem.cuh"
 #include "kimi_mla_key_tiles.cuh"
+#include "kimi_mla_projection.cuh"
 #include "kimi_mla_tc.cuh"
 #include <atomic>
 #if KIMI_AST_TIDE
@@ -14,226 +17,6 @@
 #include <math.h>
 
 namespace kimi {
-
-// ============================================================================
-// 1. Fused KDA Decode/Tree-Verify Kernel (1 CTA per head = 16 CTAs/rank, 128 threads/CTA)
-//    Kimi-K3.1-Pro KDA delta-rule recurrence:
-//      q = silu(conv(q_raw, conv_q)) -> rms(L2_EPS / 128)
-//      k = silu(conv(k_raw, conv_k)) -> rms(L2_EPS / 128) * (1 / sqrt(128))
-//      v = silu(conv(v_raw, conv_v))
-//      decay = sigmoid((fb + dt_bias) * exp(a_log)) * gate_lower_bound (-5.0)
-//      rate  = sigmoid(b)
-//      S_new = exp(decay) * S_parent + rate * outer(k, v - k^T (exp(decay) * S_parent))
-//      y     = rms_norm(q^T S_new, o_norm, eps) * sigmoid(g)
-//      (+ fused MXFP8 act_quant directly into out_fp8 for o_proj!)
-//
-//    Each CTA (128 threads = 4 warps) keeps 1 row of S[128, 128] per thread (128 floats in
-//    register/L1 or 32-element tile in registers -> 4 passes of 32 V-cols = ZERO spill!).
-//    Supports arbitrary SpecTree topology via d_state->tree_parent[r]!
-// ============================================================================
-__device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
-}
-
-__global__ __launch_bounds__(128, 2)
-void kimi_kda_fused_decode_kernel(
-    const __nv_bfloat16* __restrict__ q_raw,
-    const __nv_bfloat16* __restrict__ k_raw,
-    const __nv_bfloat16* __restrict__ v_raw,
-    const __nv_bfloat16* __restrict__ g_raw,
-    const __nv_bfloat16* __restrict__ fb_raw,
-    const __nv_bfloat16* __restrict__ b_raw,
-    const __nv_bfloat16* __restrict__ conv_q,
-    const __nv_bfloat16* __restrict__ conv_k,
-    const __nv_bfloat16* __restrict__ conv_v,
-    const float* __restrict__ dt_bias,
-    const float* __restrict__ a_log,
-    const __nv_bfloat16* __restrict__ o_norm,
-    const __nv_bfloat16* __restrict__ conv_hist_q,  // [3, 2048]
-    const __nv_bfloat16* __restrict__ conv_hist_k,  // [3, 2048]
-    const __nv_bfloat16* __restrict__ conv_hist_v,  // [3, 2048]
-    const float* __restrict__ kda_state,            // [16, 128, 128] committed root
-    float* __restrict__ kda_tree_states,            // [16, 16, 128, 128] per-node scratch
-    __nv_bfloat16* __restrict__ out_bf16,
-    uint8_t* __restrict__ out_fp8,
-    uint8_t* __restrict__ out_fp8_scales,
-    const KimiStepState* __restrict__ d_state,
-    uint32_t explicit_m,
-    __nv_bfloat16* __restrict__ conv_tree_hist)
-{
-    uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    if (M == 0u) return;
-
-    uint32_t h   = blockIdx.x;    // 0..15 head on this rank
-    uint32_t tid = threadIdx.x;   // 0..127 dimension index (d = tid)
-    uint32_t warp = tid >> 5u;
-    uint32_t lane = tid & 31u;
-    uint32_t ch   = h * KIMI_HEAD_DIM + tid;
-
-    __shared__ float sm_q[KIMI_HEAD_DIM];
-    __shared__ float sm_k[KIMI_HEAD_DIM];
-    __shared__ float sm_v[KIMI_HEAD_DIM];
-    __shared__ float sm_dec[KIMI_HEAD_DIM];
-    __shared__ float sm_red[4];
-    __shared__ float sm_q_inv;
-    __shared__ float sm_k_inv;
-    __shared__ float sm_y_inv;
-
-    // Load depthwise conv taps [4] and head constants once
-    float cq[4], ck[4], cv[4];
-#pragma unroll
-    for (uint32_t w = 0u; w < 4u; w++) {
-        cq[w] = __bfloat162float(conv_q[uint64_t(ch) * 4u + w]);
-        ck[w] = __bfloat162float(conv_k[uint64_t(ch) * 4u + w]);
-        cv[w] = __bfloat162float(conv_v[uint64_t(ch) * 4u + w]);
-    }
-    float dtb    = dt_bias[ch];
-    float a_exp  = expf(a_log[h]);
-    float on_w   = __bfloat162float(o_norm[tid]);
-    pdl_wait();
-    pdl_launch_dependents();
-
-    // Walk candidate nodes r = 0..M-1 in topological tree order (parent < r, -1 = committed root)
-    for (uint32_t r = 0u; r < M; r++) {
-        // Gather 3 preceding raw inputs along this node's tree ancestor chain (causal window=4)
-        float hq[3], hk[3], hv[3];
-        int32_t cur = d_state ? d_state->tree_parent[r] : (int32_t(r) - 1);
-        int32_t hist_pos = 2;
-        for (int32_t lag = 2; lag >= 0; lag--) {
-            if (cur >= 0) {
-                hq[lag] = __bfloat162float(q_raw[uint64_t(cur) * KIMI_KDA_OUT_TP6 + ch]);
-                hk[lag] = __bfloat162float(k_raw[uint64_t(cur) * KIMI_KDA_OUT_TP6 + ch]);
-                hv[lag] = __bfloat162float(v_raw[uint64_t(cur) * KIMI_KDA_OUT_TP6 + ch]);
-                cur = d_state ? d_state->tree_parent[cur] : (cur - 1);
-            } else {
-                hq[lag] = __bfloat162float(conv_hist_q[uint64_t(hist_pos) * KIMI_KDA_OUT_TP6 + ch]);
-                hk[lag] = __bfloat162float(conv_hist_k[uint64_t(hist_pos) * KIMI_KDA_OUT_TP6 + ch]);
-                hv[lag] = __bfloat162float(conv_hist_v[uint64_t(hist_pos) * KIMI_KDA_OUT_TP6 + ch]);
-                hist_pos--;
-            }
-        }
-        float rq = __bfloat162float(q_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch]);
-        float rk = __bfloat162float(k_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch]);
-        float rv = __bfloat162float(v_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch]);
-
-        // Record exact post-node 3-step conv history for winning leaf commit (zero extra reads!)
-        if (conv_tree_hist) {
-            __nv_bfloat16* ch_dst = conv_tree_hist + uint64_t(r) * (9ull * KIMI_KDA_OUT_TP6);
-            ch_dst[0u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hq[1]);
-            ch_dst[1u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hq[2]);
-            ch_dst[2u * KIMI_KDA_OUT_TP6 + ch] = q_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch];
-            ch_dst[3u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hk[1]);
-            ch_dst[4u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hk[2]);
-            ch_dst[5u * KIMI_KDA_OUT_TP6 + ch] = k_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch];
-            ch_dst[6u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hv[1]);
-            ch_dst[7u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hv[2]);
-            ch_dst[8u * KIMI_KDA_OUT_TP6 + ch] = v_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch];
-        } else if (kda_tree_states == nullptr && M == 1u) {
-            // In-place M=1 commit (0-byte extra copy — hq/hk/hv already in registers!)
-            const_cast<__nv_bfloat16*>(conv_hist_q)[0u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hq[1]);
-            const_cast<__nv_bfloat16*>(conv_hist_q)[1u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hq[2]);
-            const_cast<__nv_bfloat16*>(conv_hist_q)[2u * KIMI_KDA_OUT_TP6 + ch] = q_raw[ch];
-            const_cast<__nv_bfloat16*>(conv_hist_k)[0u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hk[1]);
-            const_cast<__nv_bfloat16*>(conv_hist_k)[1u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hk[2]);
-            const_cast<__nv_bfloat16*>(conv_hist_k)[2u * KIMI_KDA_OUT_TP6 + ch] = k_raw[ch];
-            const_cast<__nv_bfloat16*>(conv_hist_v)[0u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hv[1]);
-            const_cast<__nv_bfloat16*>(conv_hist_v)[1u * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(hv[2]);
-            const_cast<__nv_bfloat16*>(conv_hist_v)[2u * KIMI_KDA_OUT_TP6 + ch] = v_raw[ch];
-        }
-
-        float qv = silu_f32(hq[0] * cq[0] + hq[1] * cq[1] + hq[2] * cq[2] + rq * cq[3]);
-        float kv = silu_f32(hk[0] * ck[0] + hk[1] * ck[1] + hk[2] * ck[2] + rk * ck[3]);
-        float vv = silu_f32(hv[0] * cv[0] + hv[1] * cv[1] + hv[2] * cv[2] + rv * cv[3]);
-
-        // Head-wise L2-RMS normalization: q.rms(L2_EPS / 128), k.rms(L2_EPS / 128) * inv_sqrt(128)
-        // [P0-2 FIX] Dedicated sm_q_inv / sm_k_inv + barrier before reusing sm_red!
-        float qsq = warp_sum_f32(qv * qv);
-        float ksq = warp_sum_f32(kv * kv);
-        if (lane == 0u) sm_red[warp] = qsq;
-        __syncthreads();
-        if (warp == 0u) {
-            float t = (lane < 4u) ? sm_red[lane] : 0.0f;
-            t = warp_sum_f32(t);
-            if (lane == 0u) sm_q_inv = rsqrtf(t * (1.0f / 128.0f) + (KIMI_L2_EPS / 128.0f));
-        }
-        __syncthreads();
-        float q_inv = sm_q_inv;
-
-        if (lane == 0u) sm_red[warp] = ksq;
-        __syncthreads();
-        if (warp == 0u) {
-            float t = (lane < 4u) ? sm_red[lane] : 0.0f;
-            t = warp_sum_f32(t);
-            if (lane == 0u) sm_k_inv = rsqrtf(t * (1.0f / 128.0f) + (KIMI_L2_EPS / 128.0f)) * INV_SQRT128;
-        }
-        __syncthreads();
-        float k_inv = sm_k_inv;
-
-        // Exact KDA per-channel decay & scalar beta rate
-        float fb = __bfloat162float(fb_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch]) + dtb;
-        float dec_log = (1.0f / (1.0f + expf(-(fb * a_exp)))) * KIMI_GATE_LB;
-        float rate    = 1.0f / (1.0f + expf(-__bfloat162float(b_raw[uint64_t(r) * KIMI_HEADS_TP6 + h])));
-
-        sm_q[tid]   = qv * q_inv * (1.0f / 128.0f);  // fold delta scale (1/width) into q
-        sm_k[tid]   = kv * k_inv;
-        sm_v[tid]   = vv;
-        sm_dec[tid] = expf(dec_log);
-        __syncthreads();
-
-        // Delta-rule state update: S[k_dim][v_dim] where thread tid owns column v_dim = tid!
-        // State stored row-major [128_k][128_v] -> coalesced 128-thread loads across v_dim!
-        // When kda_tree_states == nullptr (M=1 fast path), updates kda_state IN-PLACE (zero 143 MiB commit copy!)
-        int32_t par = d_state ? d_state->tree_parent[r] : (int32_t(r) - 1);
-        const float* s_in = (par < 0 || kda_tree_states == nullptr)
-            ? (kda_state + uint64_t(h) * 16384u)
-            : (kda_tree_states + (uint64_t(par) * KIMI_HEADS_TP6 + h) * 16384u);
-        float* s_out = (kda_tree_states == nullptr)
-            ? (const_cast<float*>(kda_state) + uint64_t(h) * 16384u)
-            : (kda_tree_states + (uint64_t(r) * KIMI_HEADS_TP6 + h) * 16384u);
-
-        // Pass 1: compute pred_v[tid] = sum_i (k[i] * dec[i] * S_in[i, tid])
-        float pred_v = 0.0f;
-        for (uint32_t i = 0u; i < KIMI_HEAD_DIM; i++) {
-            float s_ij = s_in[i * KIMI_HEAD_DIM + tid] * sm_dec[i];
-            pred_v = fmaf(sm_k[i], s_ij, pred_v);
-        }
-        float delta_v = (sm_v[tid] - pred_v) * rate;
-
-        // Pass 2: update S_out[i, tid] and accumulate y[tid] = sum_i (q[i] * S_out[i, tid])
-        float y_val = 0.0f;
-        for (uint32_t i = 0u; i < KIMI_HEAD_DIM; i++) {
-            float s_new = fmaf(sm_k[i], delta_v, s_in[i * KIMI_HEAD_DIM + tid] * sm_dec[i]);
-            s_out[i * KIMI_HEAD_DIM + tid] = s_new;
-            y_val = fmaf(sm_q[i], s_new, y_val);
-        }
-
-        // Fused o_norm (per-head RMSNorm) * sigmoid(g)
-        float ysq = warp_sum_f32(y_val * y_val);
-        if (lane == 0u) sm_red[warp] = ysq;
-        __syncthreads();
-        if (warp == 0u) {
-            float t = (lane < 4u) ? sm_red[lane] : 0.0f;
-            t = warp_sum_f32(t);
-            if (lane == 0u) sm_y_inv = rsqrtf(t * (1.0f / 128.0f) + KIMI_RMS_EPS);
-        }
-        __syncthreads();
-        float g_sig = 1.0f / (1.0f + expf(-__bfloat162float(g_raw[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch])));
-        float final_y = (y_val * sm_y_inv * on_w) * g_sig;
-
-        out_bf16[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(final_y);
-
-        // Fused MXFP8 act_quant (each warp = 32 contiguous channels!) directly for o_proj!
-        if (out_fp8) {
-            float amax = warp_max_f32(fabsf(final_y));
-            uint32_t sb = act_scale_ue8m0(amax);
-            out_fp8[uint64_t(r) * KIMI_KDA_OUT_TP6 + ch] = quant_e4m3_byte(final_y, sb);
-            if (lane == 0u) {
-                out_fp8_scales[uint64_t(r) * (KIMI_KDA_OUT_TP6 / 32u) + h * 4u + warp] = static_cast<uint8_t>(sb);
-            }
-        }
-        __syncthreads();
-    }
-}
 
 // ============================================================================
 // 1b. v6 High-Occupancy 64-CTA Split-V KDA Decode (4 CTAs/head x 16 heads = 64 CTAs)
@@ -537,12 +320,33 @@ void launch_kda_fused_decode(
                          inplace_m1_conv, d_state, explicit_m);
         return;
     }
-    (void)launch_pdl(dim3(KIMI_HEADS_TP6), dim3(128u), 0u, stream, kimi_kda_fused_decode_kernel,
+    (void)launch_pdl(dim3(KIMI_HEADS_TP6), dim3(128u), 0u, stream,
+                     kimi_kda_fused_decode_kernel<KIMI_HEADS_TP6>,
                      q_raw, k_raw, v_raw, g_raw, fb_raw, b_raw,
                      conv_q, conv_k, conv_v, dt_bias, a_log, o_norm,
                      conv_hist_q, conv_hist_k, conv_hist_v,
                      kda_state, kda_tree_states, out_bf16, out_fp8, out_fp8_scales,
-                     d_state, explicit_m, conv_tree_hist);
+                     d_state, explicit_m, conv_tree_hist, KIMI_HEADS_TP6);
+}
+
+cudaError_t launch_kda_fused_root_tp5(
+    const __nv_bfloat16* q_raw, const __nv_bfloat16* k_raw, const __nv_bfloat16* v_raw,
+    const __nv_bfloat16* g_raw, const __nv_bfloat16* fb_raw, const __nv_bfloat16* b_raw,
+    const __nv_bfloat16* conv_q, const __nv_bfloat16* conv_k, const __nv_bfloat16* conv_v,
+    const float* dt_bias, const float* a_log, const __nv_bfloat16* o_norm,
+    __nv_bfloat16* conv_hist_q, __nv_bfloat16* conv_hist_k, __nv_bfloat16* conv_hist_v,
+    float* kda_state, __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_fp8_scales,
+    uint32_t rank, cudaStream_t stream)
+{
+    const auto heads = shards::attention_heads(5u, rank).count;
+    constexpr uint32_t packed = shards::packed_attention_heads(5u, 0u);
+    if (heads == 0u || (out_fp8 && !out_fp8_scales)) return cudaErrorInvalidValue;
+    return launch_pdl(dim3(packed), dim3(KIMI_HEAD_DIM), 0u, stream, kimi_kda_fused_decode_kernel<packed>,
+                      q_raw, k_raw, v_raw, g_raw, fb_raw, b_raw,
+                      conv_q, conv_k, conv_v, dt_bias, a_log, o_norm,
+                      conv_hist_q, conv_hist_k, conv_hist_v,
+                      kda_state, nullptr, out_bf16, out_fp8, out_fp8_scales,
+                      nullptr, 1u, nullptr, heads);
 }
 
 // ============================================================================
@@ -1362,47 +1166,6 @@ void kimi_rms_norm_quant_kernel(
     }
 }
 
-// Absorb q_nope[M, 16, 128] @ W_uk[16, 128, 512] -> q_abs[M, 16, 512] + copy q_pe -> q_rope[M, 16, 64]
-// Grid: (16_heads, M), 256 threads (each thread computes 2 latent dims of 512!)
-__global__ __launch_bounds__(256, 2)
-void kimi_mla_absorb_q_kernel(
-    const __nv_bfloat16* __restrict__ q_b_out,  // [M, 16, 192] (128 nope + 64 pe)
-    const __nv_bfloat16* __restrict__ kv_b_w,   // [16, wuk_stride_rows, 512] (first 128 rows = W_uk)
-    __nv_bfloat16* __restrict__ out_q_abs,      // [M, 16, 512]
-    __nv_bfloat16* __restrict__ out_q_pe,       // [M, 16, 64]
-    const KimiStepState* __restrict__ d_state,
-    uint32_t explicit_m,
-    uint32_t wuk_stride_rows)
-{
-    uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    uint32_t row = blockIdx.y;
-    uint32_t h   = blockIdx.x;
-    if (row >= M || h >= KIMI_HEADS_TP6) return;
-    pdl_wait();
-    pdl_launch_dependents();
-    uint32_t tid = threadIdx.x;
-
-    __shared__ float sm_qn[KIMI_NOPE_DIM];
-    const __nv_bfloat16* qb = q_b_out + (uint64_t(row) * KIMI_HEADS_TP6 + h) * (KIMI_NOPE_DIM + KIMI_ROPE_DIM);
-    if (tid < KIMI_NOPE_DIM) sm_qn[tid] = __bfloat162float(qb[tid]);
-    if (tid < KIMI_ROPE_DIM) {
-        out_q_pe[(uint64_t(row) * KIMI_HEADS_TP6 + h) * KIMI_ROPE_DIM + tid] = qb[KIMI_NOPE_DIM + tid];
-    }
-    __syncthreads();
-
-    const __nv_bfloat16* wuk = kv_b_w + uint64_t(h) * (uint64_t(wuk_stride_rows) * KIMI_KV_LATENT);
-    float a0 = 0.0f, a1 = 0.0f;
-    uint32_t d0 = tid * 2u;
-    for (uint32_t i = 0u; i < KIMI_NOPE_DIM; i++) {
-        float qv = sm_qn[i];
-        __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(wuk + uint64_t(i) * KIMI_KV_LATENT + d0);
-        a0 = fmaf(qv, __bfloat162float(w2.x), a0);
-        a1 = fmaf(qv, __bfloat162float(w2.y), a1);
-    }
-    __nv_bfloat16* dst = out_q_abs + (uint64_t(row) * KIMI_HEADS_TP6 + h) * KIMI_KV_LATENT + d0;
-    *reinterpret_cast<uint32_t*>(dst) = f32x2_to_bf16x2(a0, a1);
-}
-
 static std::atomic<int> g_mla_multirow_mode{1};
 
 void set_mla_multirow_enabled(bool enabled) {
@@ -1742,53 +1505,6 @@ void kimi_dsa_k_norm_append_kernel(
     dst[tid] = __float2bfloat16_rn(y);
 }
 
-// Coalesced W_uv unabsorb * sigmoid(g) + optional MXFP8 act_quant (331x faster W_uv, d_state Graph-safe!)
-// Reads wuv_packed[h][lp=0..255][d=0..127] as contiguous 128-thread coalesced 32-bit bf16x2 loads!
-__global__ __launch_bounds__(128, 4)
-void kimi_mla_unabsorb_v_coalesced_state_kernel(
-    const __nv_bfloat16* __restrict__ out_latent,
-    const __nv_bfloat162* __restrict__ wuv_packed,
-    const __nv_bfloat16* __restrict__ g_raw,
-    __nv_bfloat16* __restrict__ out_bf16,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_s,
-    const KimiStepState* __restrict__ d_state,
-    uint32_t explicit_m)
-{
-    uint32_t M = d_state ? d_state->active_rows : explicit_m;
-    uint32_t row = blockIdx.y;
-    uint32_t h   = blockIdx.x;
-    if (row >= M || h >= KIMI_HEADS_TP6) return;
-    uint32_t tid = threadIdx.x;   // 0..127
-    uint32_t warp = tid >> 5u, lane = tid & 31u;
-    pdl_wait();
-    pdl_launch_dependents();
-
-    __shared__ float sm_lat[KIMI_KV_LATENT];
-    const __nv_bfloat16* lp = out_latent + (uint64_t(row) * KIMI_HEADS_TP6 + h) * KIMI_KV_LATENT;
-    for (uint32_t i = tid; i < KIMI_KV_LATENT; i += 128u) sm_lat[i] = __bfloat162float(lp[i]);
-    __syncthreads();
-
-    const __nv_bfloat162* wbase = wuv_packed + uint64_t(h) * (256ull * 128ull) + tid;
-    float acc = 0.0f;
-#pragma unroll 8
-    for (uint32_t p = 0u; p < 256u; p++) {
-        __nv_bfloat162 w2 = wbase[uint64_t(p) * 128u];
-        acc = fmaf(sm_lat[p * 2u],      __bfloat162float(w2.x), acc);
-        acc = fmaf(sm_lat[p * 2u + 1u], __bfloat162float(w2.y), acc);
-    }
-    uint32_t ch = h * KIMI_HEAD_DIM + tid;
-    float gs = 1.0f / (1.0f + expf(-__bfloat162float(g_raw[uint64_t(row) * KIMI_KDA_OUT_TP6 + ch])));
-    float y = acc * gs;
-    if (out_bf16) out_bf16[uint64_t(row) * KIMI_KDA_OUT_TP6 + ch] = __float2bfloat16_rn(y);
-    if (out_q && out_s) {
-        float amax = warp_max_f32(fabsf(y));
-        uint32_t sb = act_scale_ue8m0(amax);
-        out_q[uint64_t(row) * KIMI_KDA_OUT_TP6 + ch] = quant_e4m3_byte(y, sb);
-        if (lane == 0u) out_s[uint64_t(row) * (KIMI_KDA_OUT_TP6 / 32u) + h * 4u + warp] = static_cast<uint8_t>(sb);
-    }
-}
-
 // Multi-row register-reused coalesced W_uv unabsorb * sigmoid(g) + optional MXFP8 act_quant:
 //   Grid: (16_heads, 4_slices) = 64 CTAs saturating all 48 SMs; 32 threads/CTA (1 warp = 1 exact MXFP8 block).
 //   Preloads up to TILE_M rows of out_latent[r, h, 0..511] via uint4 into SMEM, then streams wuv_packed ONCE
@@ -1945,8 +1661,9 @@ void launch_mla_absorb_q(
         return;
     }
     dim3 g(KIMI_HEADS_TP6, gm);
-    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream, kimi_mla_absorb_q_kernel,
-                        q_b_out, kv_b_w, out_q_abs, out_q_pe, d_state, explicit_m, wuk_stride_rows);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(256u), 0u, stream,
+                        kimi_mla_absorb_q_kernel<KIMI_HEADS_TP6>,
+                        q_b_out, kv_b_w, out_q_abs, out_q_pe, d_state, explicit_m, wuk_stride_rows, KIMI_HEADS_TP6);
 }
 
 void launch_dsa_k_norm_append(
@@ -2304,8 +2021,35 @@ void launch_mla_unabsorb_v_coalesced_state(
         return;
     }
     dim3 g(KIMI_HEADS_TP6, gm);
-    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(128u), 0u, stream, kimi_mla_unabsorb_v_coalesced_state_kernel,
-                        out_latent, wuv_packed, g_raw, out_bf16, out_q, out_s, d_state, explicit_m);
+    (void)launch_pdl_if(gm <= KIMI_MAX_DECODE_M, g, dim3(128u), 0u, stream,
+                        kimi_mla_unabsorb_v_coalesced_state_kernel<KIMI_HEADS_TP6>,
+                        out_latent, wuv_packed, g_raw, out_bf16, out_q, out_s, d_state, explicit_m, KIMI_HEADS_TP6);
+}
+
+cudaError_t launch_mla_tp5_absorb_q(
+    const __nv_bfloat16* qb, const __nv_bfloat16* wuk, __nv_bfloat16* q_abs, __nv_bfloat16* q_rope,
+    uint32_t rows, uint32_t rank, uint32_t wuk_stride_rows, cudaStream_t stream)
+{
+    const uint32_t heads = shards::attention_heads(5u, rank).count;
+    constexpr uint32_t packed = shards::packed_attention_heads(5u, 0u);
+    if (heads == 0u || rows == 0u || rows > KIMI_MAX_DECODE_M ||
+        (wuk_stride_rows != 128u && wuk_stride_rows != 256u)) return cudaErrorInvalidValue;
+    return launch_pdl(dim3(packed, rows), dim3(256u), 0u, stream, kimi_mla_absorb_q_kernel<packed>,
+                      qb, wuk, q_abs, q_rope, nullptr, rows, wuk_stride_rows, heads);
+}
+
+cudaError_t launch_mla_tp5_unabsorb_v(
+    const __nv_bfloat16* latent, const __nv_bfloat162* wuv, const __nv_bfloat16* gate,
+    __nv_bfloat16* out_bf16, uint8_t* out_fp8, uint8_t* out_scales,
+    uint32_t rows, uint32_t rank, cudaStream_t stream)
+{
+    const uint32_t heads = shards::attention_heads(5u, rank).count;
+    constexpr uint32_t packed = shards::packed_attention_heads(5u, 0u);
+    if (heads == 0u || rows == 0u || rows > KIMI_MAX_DECODE_M ||
+        (out_fp8 == nullptr) != (out_scales == nullptr)) return cudaErrorInvalidValue;
+    return launch_pdl(dim3(packed, rows), dim3(128u), 0u, stream,
+                      kimi_mla_unabsorb_v_coalesced_state_kernel<packed>,
+                      latent, wuv, gate, out_bf16, out_fp8, out_scales, nullptr, rows, heads);
 }
 
 #if KIMI_AST_TIDE

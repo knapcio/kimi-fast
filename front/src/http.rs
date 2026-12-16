@@ -299,6 +299,10 @@ impl ReqLog {
         self.with_state(|st| st.active = Some(1));
     }
 
+    fn cached(&self, tokens: usize) {
+        self.with_state(|st| st.cached = st.cached.max(tokens));
+    }
+
     /// Records what a scheduler event tells about the request.
     fn observe(&self, ev: &BatchEvent) {
         match ev {
@@ -845,6 +849,7 @@ fn make_usage(
     stats: SpecStats,
     include_spec: bool,
 ) -> Usage {
+    let cached_tokens = cached_tokens.max(stats.cached_prompt_tokens);
     let step_stats = (include_spec && stats.steps > 0).then_some(StepStats {
         steps: stats.steps,
         draft_tokens: stats.drafted,
@@ -1897,6 +1902,7 @@ async fn handle_chat(
         })) => {
             let has_calls = !calls.is_empty();
             let finish_reason = chat_finish_reason(has_calls, calls.has_incomplete(), hit_stop);
+            log.cached(cached_tokens);
             log.finish(completion_tokens, finish_reason);
             let include_spec = stats.steps > 0;
             let usage = make_usage(
@@ -2480,6 +2486,7 @@ fn run_chat_stream(
     match result {
         Ok((_engine_tokens, hit_stop, stats)) => {
             let finish_reason = tool_calls.finish_reason(hit_stop || pipeline.stop_matched());
+            log.cached(stats.cached_prompt_tokens);
             log.finish(generated_local, finish_reason);
             let done_chunk = json!({
                 "id": req_id,
@@ -3000,7 +3007,7 @@ fn run_chat_sync(
         calls,
         logprobs: all_logprobs,
         completion_tokens: generated_local,
-        cached_tokens: 0,
+        cached_tokens: stats.cached_prompt_tokens,
         hit_stop: hit_stop || pipeline.stop_matched(),
         stats,
     })
@@ -3352,6 +3359,7 @@ async fn handle_completion(
                             } else {
                                 "length"
                             };
+                            log.cached(stats.cached_prompt_tokens);
                             log.finish(generated_local, finish_reason);
                             let done = text_chunk(&req_id, created, &model_name, "", Some(finish_reason));
                             if !send_sse(&tx, sse_frame(&done)) {
@@ -3534,7 +3542,7 @@ async fn handle_completion(
             Ok::<_, String>(CompletionOut {
                 text: out,
                 completion_tokens: generated_local,
-                cached_tokens: 0,
+                cached_tokens: stats.cached_prompt_tokens,
                 hit_stop: hit_stop || stop_filter.matched(),
                 stats,
             })
@@ -3555,6 +3563,7 @@ async fn handle_completion(
             stats,
         }) => {
             let finish_reason = if hit_stop { "stop" } else { "length" };
+            log.cached(cached_tokens);
             log.finish(completion_tokens, finish_reason);
             let include_spec = stats.steps > 0;
             let usage = make_usage(

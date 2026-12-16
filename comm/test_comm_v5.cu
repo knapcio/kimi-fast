@@ -1,6 +1,6 @@
 // test_comm_v5.cu — Full Hardware Verification, Stress, Protocol & CUDA Graph Benchmark Suite
 // Runs directly on DGX Spark GB10 (sm_121a) with real ConnectX-7 RoCEv2 HCAs + 6-rank SimMesh!
-#include "kimi_comm_v5.h"
+#include "kimi_router_geometry.h"
 #include "comm_decode_v5.cuh"
 #include "comm_prefill_v5.cuh"
 #include "router_rows.h"
@@ -669,8 +669,8 @@ static void test_6rank_ar_and_fused_rmsnorm() {
 
 // Fill every Test 4 output with 0xFF so a row or field the kernel skips cannot match the reference.
 static void t4_poison_outputs(__nv_bfloat16* const* down, float* const* b, float* const* s, float* const* g,
-                              uint32_t* const* id, uint32_t rows, uint32_t K) {
-    for (int r = 0; r < 6; r++) {
+                              uint32_t* const* id, uint32_t rows, uint32_t K, uint32_t ranks) {
+    for (uint32_t r = 0; r < ranks; r++) {
         CHECK_CUDA(cudaMemset(down[r], 0xFF, rows * 3584 * 2));
         CHECK_CUDA(cudaMemset(b[r], 0xFF, rows * K * 4));
         CHECK_CUDA(cudaMemset(s[r], 0xFF, rows * K * 4));
@@ -684,34 +684,31 @@ static void t4_poison_outputs(__nv_bfloat16* const* down, float* const* b, float
 //         Tests 608/576 ragged split, 1-ULP ties, NaN handling, top_k=0 default, AND sig normalization!
 //         Split send/wait and fused kernels at 1..64 rows against the CPU merge.
 // ============================================================================
-static void test_6rank_down_router_allgather() {
-    std::printf("\n[Test 4] 6-Rank Fused Decode: Ragged down_proj + 3-Field (biased, sig, id) Top-16 Router...\n");
+static void test_down_router_allgather(uint32_t ranks) {
+    std::printf("\n[Test 4] %u-rank fused decode: ragged down_proj and Top-16 router...\n", ranks);
     CommV5SimMesh* mesh = nullptr;
-    CHECK_TRUE(kimi_comm_v5_sim_create(6, 256 * 1024, 0, 22528, &mesh) == COMM_V5_OK, "sim_create failed");
+    CHECK_TRUE(kimi_comm_v5_sim_create(ranks, 256 * 1024, 0, 22528, &mesh) == COMM_V5_OK, "sim_create failed");
 
     cudaStream_t streams[6];
-    check_nonblocking_streams(streams, 6);
+    check_nonblocking_streams(streams, ranks);
 
-    CommV5DownRouterDesc desc{};
-    const uint32_t cols[6] = {608, 608, 608, 608, 576, 576};
-    uint32_t off = 0;
-    for (int r = 0; r < 6; r++) {
-        desc.down_cols[r] = cols[r];
-        desc.down_offs[r] = off;
-        off += cols[r];
+    auto desc = kimi::make_kimi_down_router_desc(ranks);
+    desc.top_k = 0u;  // Exercise default top_k=0 -> 16.
+    const uint32_t* cols = desc.down_cols;
+    CHECK_TRUE(desc.total_down_cols == 3584u, "incomplete down_proj distribution");
+    if (ranks == 5u) {
+        CHECK_TRUE(cols[0] == 736u && cols[1] == 736u && cols[2] == 704u &&
+                   cols[3] == 704u && cols[4] == 704u, "wrong TP5 down_proj partition");
     }
-    desc.total_down_cols = off;      // 3584
-    desc.top_k           = 0;        // Exercise default top_k=0 -> 16!
-    desc.route_scale     = 1.0f;     // Exact Kimi-K3.1-Pro KIMI_ROUTE_SCALE = 1.0f!
     const uint32_t K     = COMM_V5_ROUTER_TOP_K;
 
     // 32..64 rows: one fused all-gather per wide verify step (multi-CTA staging above 32 KiB).
     for (uint32_t rows : {1u, 4u, 16u, 32u, 48u, 64u}) {
-        std::vector<std::vector<uint16_t>> h_down(6);
-        std::vector<std::vector<CommV5RouterCand>> h_cands(6);
+        std::vector<std::vector<uint16_t>> h_down(ranks);
+        std::vector<std::vector<CommV5RouterCand>> h_cands(ranks);
         std::vector<uint16_t> ref_down(rows * 3584);
 
-        for (uint32_t r = 0; r < 6; r++) {
+        for (uint32_t r = 0; r < ranks; r++) {
             h_down[r].resize(rows * cols[r]);
             h_cands[r].resize(rows * K);
             for (uint32_t m = 0; m < rows; m++) {
@@ -724,8 +721,8 @@ static void test_6rank_down_router_allgather() {
                     uint32_t gid = r * 50u + k * 2u;
                     float biased = 1.0f - 0.01f * float(k) - 0.0007f * float(r) + 0.003f * float(m);
                     float sig    = 0.5f + 0.005f * float(r) + 0.001f * float(k);
-                    if (k == 0 && (r == 0 || r == 3 || r == 5)) {
-                        // Exact 1-ULP + equal-score tie test across ranks 0, 3, 5!
+                    if (k == 0 && (r == 0u || r == 3u || r == ranks - 1u)) {
+                        // Exact 1-ULP + equal-score tie test across two equal scores and a higher score!
                         float base = 2.5f + 0.01f * float(m);
                         if (r == 3) biased = std::nextafterf(base, base + 1.0f);  // +1 ULP beats base!
                         else if (r == 0) biased = base;                     // id=0 beats id=300 on tie!
@@ -744,7 +741,7 @@ static void test_6rank_down_router_allgather() {
         CommV5RouterCand* d_lc[6];
         float *d_out_b[6], *d_out_s[6], *d_out_g[6];
         uint32_t* d_out_id[6];
-        for (int r = 0; r < 6; r++) {
+        for (uint32_t r = 0; r < ranks; r++) {
             CHECK_CUDA(cudaMalloc(&d_ld[r], rows * cols[r] * 2));
             CHECK_CUDA(cudaMalloc(&d_lc[r], rows * K * sizeof(CommV5RouterCand)));
             CHECK_CUDA(cudaMalloc(&d_out_down[r], rows * 3584 * 2));
@@ -761,7 +758,7 @@ static void test_6rank_down_router_allgather() {
         std::vector<uint32_t> ref_id(rows * K);
         for (uint32_t m = 0; m < rows; m++) {
             std::vector<CommV5RouterCand> all;
-            for (int r = 0; r < 6; r++) {
+            for (uint32_t r = 0; r < ranks; r++) {
                 for (uint32_t k = 0; k < K; k++) all.push_back(h_cands[r][m * K + k]);
             }
             std::sort(all.begin(), all.end(), [](const CommV5RouterCand& a, const CommV5RouterCand& b) {
@@ -790,8 +787,8 @@ static void test_6rank_down_router_allgather() {
         std::vector<uint32_t> got_id(rows * K);
         // mode 0: split send/wait; mode 1: fused (the decode and wide verify path).
         for (int mode = 0; mode < 2; mode++) {
-            t4_poison_outputs(d_out_down, d_out_b, d_out_s, d_out_g, d_out_id, rows, K);
-            for (int r = 0; r < 6; r++) {
+            t4_poison_outputs(d_out_down, d_out_b, d_out_s, d_out_g, d_out_id, rows, K, ranks);
+            for (uint32_t r = 0; r < ranks; r++) {
                 CommV5DevMem m = kimi_comm_v5_sim_dev_mem(mesh, r);
                 if (mode == 0) {
                     kimi_comm_v5_allgather_down_router_send(&m, &desc, d_ld[r], d_lc[r], rows, COMM_V5_SLOT_DOWN_ROUTER_AG, streams[r]);
@@ -802,8 +799,8 @@ static void test_6rank_down_router_allgather() {
                                                       d_out_g[r], d_out_id[r], rows, COMM_V5_SLOT_DOWN_ROUTER_AG, streams[r]);
                 }
             }
-            for (int r = 0; r < 6; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
-            for (int r = 0; r < 6; r++) {
+            for (uint32_t r = 0; r < ranks; r++) CHECK_CUDA(cudaStreamSynchronize(streams[r]));
+            for (uint32_t r = 0; r < ranks; r++) {
                 CHECK_TRUE(kimi_comm_v5_sim_get_error(mesh, r) == COMM_V5_OK, "sim error in test 4");
                 CHECK_CUDA(cudaMemcpy(got_down.data(), d_out_down[r], rows * 3584 * 2, cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(got_b.data(), d_out_b[r], rows * K * 4, cudaMemcpyDeviceToHost));
@@ -818,12 +815,18 @@ static void test_6rank_down_router_allgather() {
             }
         }
 
-        for (int r = 0; r < 6; r++) {
+        for (uint32_t r = 0; r < ranks; r++) {
             CHECK_CUDA(cudaFree(d_ld[r])); CHECK_CUDA(cudaFree(d_lc[r]));
             CHECK_CUDA(cudaFree(d_out_down[r])); CHECK_CUDA(cudaFree(d_out_b[r]));
             CHECK_CUDA(cudaFree(d_out_s[r])); CHECK_CUDA(cudaFree(d_out_g[r])); CHECK_CUDA(cudaFree(d_out_id[r]));
         }
         std::printf("  PASS: M=%2u — split + fused 0-byte diff ragged 3584-col down_proj + 3-field (biased,sig,id) & normalized gates!\n", rows);
+    }
+
+    if (ranks == 5u) {
+        for (uint32_t rank = 0u; rank < ranks; ++rank) CHECK_CUDA(cudaStreamDestroy(streams[rank]));
+        kimi_comm_v5_sim_destroy(mesh);
+        return;
     }
 
         // 4b. Subnormal sig (2^-130) + sparse valid candidates (< top_k) + empty shards (nullptr!)
@@ -5411,6 +5414,11 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
 #endif
         }
+        if (std::strcmp(argv[i], "--down-router") == 0) {
+            test_down_router_allgather(6u);
+            test_down_router_allgather(5u);
+            return 0;
+        }
         if (std::strcmp(argv[i], "--bench-grid") == 0) {
             bench_decode_grid(argc, argv);
             return 0;
@@ -5422,7 +5430,8 @@ int main(int argc, char** argv) {
     test_real_cx7_small_sq_stress();
     test_64bit_seq_wraparound();
     test_6rank_ar_and_fused_rmsnorm();
-    test_6rank_down_router_allgather();
+    test_down_router_allgather(6u);
+    test_down_router_allgather(5u);
     test_6rank_prefill_owner_reduce();
     test_fail_stop_error_injection();
     test_cuda_graph_overlap_benchmark();
@@ -5437,7 +5446,7 @@ int main(int argc, char** argv) {
     test_6rank_wide_slot_and_grid();
     test_6rank_turbo_bf16_wire_cms();
     std::printf("\n==========================================================================\n");
-    std::printf(" ALL 17 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
+    std::printf(" ALL 18 COMM_V5 HARDWARE & PARITY TESTS PASSED (0 ERRORS, 0-BYTE DIFF!)\n");
     std::printf("==========================================================================\n");
     return 0;
 }

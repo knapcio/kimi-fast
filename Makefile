@@ -440,6 +440,9 @@ CU_SRCS := \
 	src/z2b_boot.cu \
 	src/kernels_kda_mla.cu \
 	src/kernels_moe_trellis.cu \
+	src/tp5_moe_decode.cu \
+	src/target_root_decode.cu \
+	src/tp5_root_decoder.cu \
 	src/moe_decode_wht.cu \
 	src/kimi_glp_runtime.cu \
 	src/kernels_extra_dspark.cu \
@@ -548,6 +551,12 @@ src/engine_api.o: src/ast_rate.h dspark_tree/ast_resident_head.h
 src/engine_batch.o src/engine_decode.o src/kernels_z2b_mxfp8.o: src/ast_jet_scope.h src/l18_finch.h
 src/engine_api.o: src/l18_finch.h src/c18_credit.h dspark_tree/ast_resident_head.h
 src/engine_api.o src/engine_decode.o src/kernels_moe_trellis.o src/kernels_extra_dspark.o: src/slab18.h
+src/tp5_moe_decode.o: src/tp5_moe_decode.h pack/kimi_routed_expert_shard.h pack/kimi_shard_geometry.h
+src/target_root_decode.o: src/target_root_decode.h pack/kimi_shard_geometry.h
+src/tp5_root_decoder.o: src/tp5_root_decoder.h src/target_root_decode.h src/tp5_moe_decode.h pack/kimi_shard_geometry.h
+src/kernels_moe_trellis.o: pack/kimi_shard_geometry.h
+src/engine_api.o src/kimi_comm_v5_ext.o: comm/kimi_router_geometry.h pack/kimi_shard_geometry.h
+src/kernels_kda_mla.o: include/kimi_kda_fused_decode.cuh include/kimi_mla_projection.cuh pack/kimi_shard_geometry.h
 src/kernels_z2b_mxfp8.o: src/ast_jet.cuh src/ast_weft_live.cuh
 src/engine_api.o src/engine_batch.o src/kernels_z2b_mxfp8.o: src/b18_batch.h
 src/kernels_z2b_mxfp8.o: src/b18_finch.cuh
@@ -573,7 +582,7 @@ src/engine_prefill.o src/kimi_prefill_v7_bridge.o: src/prefill_moe_dispatch.cuh
 src/engine_batch.o src/engine_prefill.o src/kimi_prefill_v7_bridge.o: include/kimi_prefill_dynk.cuh
 $(CU_SRCS:.cu=.o): include/kimi_dspark_shortlist.h src/packed_prefill.h comm/prefill_comm_opt.h
 src/kimi_comm_v5_ext.o: src/dspark_shortlist.cuh
-src/engine_api.o: include/kimi_retained_memory.h src/engine_ctrl.h dspark_tree/d2_sibling.h sched/prefill_pick.h sched/draft_tip.hpp dspark_tree/tip_window.hpp sched/sched_internal.h sched/packed_roots.h sched/prefill_plan.h sched/cold_prefix.h spec_boost/spec_horizon.hpp dspark_tree/dspark_passes.h
+src/engine_api.o: include/kimi_retained_memory.h src/engine_ctrl.h src/verbs_rails.h dspark_tree/d2_sibling.h sched/prefill_pick.h sched/draft_tip.hpp dspark_tree/tip_window.hpp sched/sched_internal.h sched/packed_roots.h sched/prefill_plan.h sched/cold_prefix.h spec_boost/spec_horizon.hpp dspark_tree/dspark_passes.h
 $(CU_SRCS:.cu=.o): src/s18_shared.h
 src/engine_decode.o: src/decode_l2_weights.cuh src/decode_pipeline_layout.h src/decode_l2_check.cuh src/decode_l2_replay.cuh
 src/engine_api.o: src/batch_step_control.h sched/restore_ancestors.h sched/tip_retry.h
@@ -595,7 +604,7 @@ $(V5K_LIB): kernels/kda_mla_v5.cu kernels/kda_mla_v5.cuh kernels/moe_prefill_ful
 
 # Always recurses: ctx keeps its own flag stamp, so the kernel layout switches in EXTRA_CXXFLAGS reach its objects.
 $(CTX_LIB): FORCE ctx/kimi_ctx_v6.h ctx/ctx_v6_bounds.cuh ctx/dsa_indexer.cu ctx/tree_mla_paged.cu include/kimi_mla_smem.cuh \
-	include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh include/kimi_turbo_tc.h
+	include/kimi_mla_key_tiles.cuh include/kimi_mla_tc.cuh include/kimi_turbo_tc.h pack/kimi_shard_geometry.h
 	$(MAKE) -C ctx CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_LIB="$(CUDA_LIB)" $(SUB_EXTRA) libkimi_ctx_v6.a
 
 # The routed c_ms fold reads the decode MoE Down accumulators, so comm is built with the same
@@ -604,7 +613,7 @@ $(CTX_LIB): FORCE ctx/kimi_ctx_v6.h ctx/ctx_v6_bounds.cuh ctx/dsa_indexer.cu ctx
 $(COMM_LIB): FORCE comm/router_rows.h sched/sched_page.h comm/kimi_comm_v5.h comm/comm_ptx_v5.cuh comm/comm_prefill_v5.cuh comm/comm_proxy_v5.cpp include/kimi_vision_switch.h comm/comm_decode_v5.cu comm/comm_prefill_v5.cu include/kimi_ptx.cuh include/kimi_postwht_pack.cuh
 	$(MAKE) -C comm CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" $(SUB_EXTRA) build/libkimi_comm_v5.a
 
-$(PACK_LIB): pack/kimi_pack_v6.h pack/kimi_packer_v6.cpp pack/kimi_fast_load_v6.cpp pack/kimi_pack_compact.cpp include/kimi_moe_compact_scales.h
+$(PACK_LIB): pack/kimi_pack_v6.h pack/kimi_packer_v6.cpp pack/kimi_fast_load_v6.cpp pack/kimi_pack_compact.cpp pack/kimi_shard_geometry.h pack/kimi_routed_expert_shard.h pack/kimi_routed_expert_shard.cpp include/kimi_moe_compact_scales.h
 	$(MAKE) -C pack CUDA_HOME="$(CUDA_HOME)" NVCC="$(NVCC)" CUDA_INC="$(CUDA_INC)" CUDA_LIB="$(CUDA_LIB)" libkimi_pack_v6.a
 
 # The Tree-DFS schedule switches also reach the batched Tree-KDA in sched, which keeps its own flag stamp.
@@ -624,6 +633,7 @@ src/kernels_kda_mla.o: include/kimi_kda_tree.cuh include/kimi_kda_tree_dfs.cuh i
 src/engine_decode.o: src/decode_pipeline.cuh src/ast_glint.cuh
 src/engine_decode.o src/engine_batch.o src/engine_api.o src/engine_prefill.o: src/decode_pipeline.h src/decode_pipeline_layout.h
 src/kimi_loader.o: kernels/kda_mla_v5.cuh
+src/kimi_pack_bridge.o: pack/kimi_shard_geometry.h pack/kimi_routed_expert_shard.h
 src/kimi_glp.o: include/kimi_glp.h
 
 Z2B_HDRS := include/kimi_z2b_mxfp8.h include/kimi_z2b_mxfp8_cuda.h include/kimi_z2b_hooks.cuh include/kimi_l1_gemm_fused.cuh src/gb10_carveout.h src/z2b_boot.h src/dense_slab_plan.h
@@ -682,11 +692,29 @@ build/kimi_pack_compact: pack/kimi_pack_compact_main.cpp $(PACK_LIB) | build
 build/test_compact_expert_scales: bench/test_compact_expert_scales.cu $(LIB_OBJS) $(ALL_LIBS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_compact_expert_scales.cu $(LIB_OBJS) $(ALL_LIBS) $(LDFLAGS) -o $@
 
+build/test_tp5_up_residual: bench/test_tp5_up_residual.cu src/kimi_comm_v5_ext.o $(COMM_LIB) | build
+	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
+
+build/test_tp5_embeddings: bench/test_tp5_embeddings.cu $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
+
+build/test_target_root_decode: bench/test_target_root_decode.cu $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
+
+build/test_tp5_pack_boot: bench/test_tp5_pack_boot.cpp $(LIB_OBJS) $(ALL_LIBS) | build
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -lcudart -o $@
+
+build/test_tp5_root_decoder: bench/test_tp5_root_decoder.cu $(LIB_OBJS) $(ALL_LIBS) | build
+	$(NVCC) $(NVCCFLAGS) $^ $(LDFLAGS) -o $@
+
 # The short unfused C=1 parity test (--short-unfused) also needs the routed norm / quant and comm objects.
 SHORT_FOLD_TEST_DEPS := src/kernels_extra_dspark.o src/kernels_attnres_router.o $(COMM_LIB)
 src/engine_api.o src/engine_batch.o src/engine_decode.o build/test_decode_moe_wht: src/short_routed.cuh
 build/test_decode_moe_wht: bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(SHORT_FOLD_TEST_DEPS) | build
 	$(NVCC) $(NVCCFLAGS) bench/test_decode_moe_wht.cu src/kernels_moe_trellis.o src/moe_decode_wht.o $(PREFILL_V7_LIB) $(SHORT_FOLD_TEST_DEPS) $(LDFLAGS) -o $@
+
+build/test_tp5_moe_contract: bench/test_tp5_moe_contract.cu src/tp5_moe_decode.o | build
+	$(NVCC) $(NVCCFLAGS) $^ -o $@
 
 build/test_fc1_btab_ab: bench/test_fc1_btab_ab.cu src/kernels_moe_trellis.cu src/moe_fc1_btab.cuh src/moe_decode_wht.o $(PREFILL_V7_LIB) $(FLAGS_STAMP) | build
 	$(NVCC) $(NVCCFLAGS) -Isrc bench/test_fc1_btab_ab.cu src/moe_decode_wht.o $(PREFILL_V7_LIB) $(LDFLAGS) -o $@
